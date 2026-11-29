@@ -13,6 +13,7 @@ struct Config {
   unsigned port = 8080;
   unsigned fps = 60;
   bool virtual_display = false, virtual_display_main = false;
+  double point_scale = 1.0;
   unsigned virtual_width = 1512, virtual_height = 982, virtual_scale = 2;
   uint64_t bitrate_min = 1000000, bitrate_start = 8000000, bitrate_max = 40000000;
   bool proxy = false, insecure_local = false, check = false;

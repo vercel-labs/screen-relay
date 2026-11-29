@@ -1,5 +1,8 @@
 #include "server.hpp"
 #include "backend.hpp"
+#ifdef RELAY_BACKEND_macos
+#include "backends/macos/clip-recorder.hpp"
+#endif
 #include <csignal>
 #include <iostream>
 #include <unistd.h>
@@ -34,6 +37,7 @@ int main(int argc, char** argv) {
   native.virtual_spec.scale = int(config.virtual_scale);
   native.virtual_spec.main = config.virtual_display_main;
   if (!backend.initialize(native)) { std::cerr << "Native backend initialization failed\n"; return 1; }
+  config.point_scale = native.point_scale;
   if (config.check) return 0;
   std::signal(SIGINT, signalStop); std::signal(SIGTERM, signalStop);
   relay::Server s(config);
@@ -85,6 +89,9 @@ int main(int argc, char** argv) {
     }
     s.expireGrants();
   }
+#ifdef RELAY_BACKEND_macos
+  relay::macos::stopAllClips();
+#endif
   s.end(); s.streams[0]->capture.stop(); s.screenshot.stop(); s.clipboard.stop(); s.input.reset();
   const auto stats=s.streams[0]->capture.stats();
   std::cerr << "capture_stats captures=" << stats.captures << " encoded=" << stats.encoded

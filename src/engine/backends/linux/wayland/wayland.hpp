@@ -57,5 +57,5 @@ struct Connection {
   void cleanup();
 };
 
-bool initializeNativeBackend(const NativeOptions& options);
+bool initializeNativeBackend(NativeOptions& options);
 }

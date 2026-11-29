@@ -28,17 +28,24 @@ struct Resources {
     height = dimensions.second;
   }
 
-  std::vector<uint8_t> capture() {
+  std::vector<uint8_t> capture(const CropRect& rect) {
     source->drainDamage();
     const auto image = source->capture();
     require(image.data && image.width == width && image.height == height && image.stride >= width * 4 &&
             image.stride <= width * 8 && (image.format == PixelFormat::BGRA || image.format == PixelFormat::ARGB),
             "unsupported screenshot frame");
-    auto encoded = encodeBoundedPng(image, max_png_bytes);
+    std::vector<uint8_t> cropped;
+    FrameView view = image;
+    if (!rect.empty()) {
+      require(validCrop(rect, image.width, image.height), "region is outside the captured frame");
+      cropped = cropBgra(image.data, size_t(image.stride), rect);
+      view = FrameView{cropped.data(), rect.width * 4, rect.width, rect.height, image.format};
+    }
+    auto encoded = encodeBoundedPng(view, max_png_bytes);
     if (!encoded.ok()) throw std::runtime_error(encoded.error);
     if (encoded.state == PngFitState::encoded_scaled) {
       std::fprintf(stderr, "screenshot: scaled %dx%d to %dx%d to fit 8 MiB PNG limit\n",
-                   width, height, encoded.width, encoded.height);
+                   view.width, view.height, encoded.width, encoded.height);
     }
     return std::move(encoded.png);
   }
@@ -49,10 +56,11 @@ void Screenshot::start(lws_context* context) {
   worker_ = std::thread([this, context] { run(context); });
 }
 
-bool Screenshot::request() {
+bool Screenshot::request(const CropRect& rect) {
   std::lock_guard<std::mutex> lock(mutex_);
   if (busy_ || stopping_) return false;
   busy_ = requested_ = true;
+  rect_ = rect;
   ready_.notify_one();
   return true;
 }
@@ -86,11 +94,13 @@ void Screenshot::run(lws_context* context) {
   const unsigned fps = server->config.fps;
   std::unique_ptr<Resources> resources;
   for (;;) {
+    CropRect rect;
     {
       std::unique_lock<std::mutex> lock(mutex_);
       ready_.wait(lock, [this] { return stopping_ || requested_; });
       if (stopping_) return;
       requested_ = false;
+      rect = rect_;
     }
     std::vector<uint8_t> result;
     std::string error;
@@ -99,7 +109,7 @@ void Screenshot::run(lws_context* context) {
         resources = std::make_unique<Resources>();
         resources->init(backend, fps);
       }
-      result = resources->capture();
+      result = resources->capture(rect);
     } catch (const std::exception& failure) {
       error = failure.what();
       resources.reset();

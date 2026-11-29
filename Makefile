@@ -18,7 +18,7 @@ BACKEND_LIBS_windows = -ld3d11 -ldxgi -lbcrypt
 BACKEND_FLAGS_windows = -DNOMINMAX -D_WIN32_WINNT=0x0A00
 BACKEND_DIR_macos = macos
 BACKEND_FLAGS_macos = -mmacosx-version-min=12.3 -Werror=unguarded-availability-new
-BACKEND_LIBS_macos = -framework ScreenCaptureKit -framework CoreMedia -framework CoreVideo -framework CoreGraphics -framework ApplicationServices -framework AppKit -framework Foundation
+BACKEND_LIBS_macos = -framework ScreenCaptureKit -framework CoreMedia -framework CoreVideo -framework CoreGraphics -framework ApplicationServices -framework AppKit -framework Foundation -framework AVFoundation -framework VideoToolbox
 ifneq ($(filter-out $(AVAILABLE_BACKENDS),$(BACKENDS)),)
 $(error Unknown BACKENDS '$(filter-out $(AVAILABLE_BACKENDS),$(BACKENDS))'; available: $(AVAILABLE_BACKENDS))
 endif
@@ -43,7 +43,7 @@ ENGINE_SRCS = $(CORE_SRCS) $(wildcard src/engine/server/*.cpp) $(BACKEND_SRCS)
 HEADERS = $(wildcard src/engine/*/*.hpp src/engine/backends/linux/*.hpp) $(foreach dir,$(BACKEND_DIRS),$(wildcard src/engine/backends/$(dir)/*.hpp))
 
 WAYLAND_PROTOCOLS = wlr-data-control-unstable-v1 wlr-screencopy-unstable-v1 wlr-virtual-pointer-unstable-v1 virtual-keyboard-unstable-v1
-.PHONY: all deps install test test-color test-flow test-capture-bucket test-cpu-budget test-surface-budget test-virtual-display-spec test-png-fit test-input test-backend test-server test-keymap test-macos-keys clean FORCE
+.PHONY: all deps install test test-color test-flow test-capture-bucket test-cpu-budget test-surface-budget test-image-crop test-screenshot-query test-clip-id test-clip-request test-virtual-display-spec test-png-fit test-input test-backend test-server test-keymap test-macos-keys clean FORCE
 all: relay-engine
 
 ifeq ($(HAS_WAYLAND),wayland)
@@ -124,6 +124,34 @@ build/surface-budget-test: tests/unit/surface-budget-test.cpp src/engine/core/su
 test-surface-budget: build/surface-budget-test
 	./build/surface-budget-test
 
+build/image-crop-test: tests/unit/image-crop-test.cpp src/engine/core/image-crop.hpp
+	mkdir -p build
+	$(CXX) -Isrc/engine $(CXXFLAGS) tests/unit/image-crop-test.cpp -o $@
+
+test-image-crop: build/image-crop-test
+	./build/image-crop-test
+
+build/screenshot-query-test: tests/unit/screenshot-query-test.cpp src/engine/core/screenshot-query.hpp src/engine/core/image-crop.hpp
+	mkdir -p build
+	$(CXX) -Isrc/engine $(CXXFLAGS) tests/unit/screenshot-query-test.cpp -o $@
+
+test-screenshot-query: build/screenshot-query-test
+	./build/screenshot-query-test
+
+build/clip-request-test: tests/unit/clip-request-test.cpp src/engine/core/clip-request.hpp src/engine/core/image-crop.hpp
+	mkdir -p build
+	$(CXX) -Isrc/engine $(CXXFLAGS) tests/unit/clip-request-test.cpp -o $@
+
+test-clip-request: build/clip-request-test
+	./build/clip-request-test
+
+build/clip-id-test: tests/unit/clip-id-test.cpp src/engine/core/clip-id.hpp
+	mkdir -p build
+	$(CXX) -Isrc/engine $(CXXFLAGS) tests/unit/clip-id-test.cpp -o $@
+
+test-clip-id: build/clip-id-test
+	./build/clip-id-test
+
 build/virtual-display-spec-test: tests/unit/virtual-display-spec-test.cpp src/engine/core/virtual-display-spec.hpp
 	mkdir -p build
 	$(CXX) -Isrc/engine $(CXXFLAGS) tests/unit/virtual-display-spec-test.cpp -o $@
@@ -180,7 +208,7 @@ build/macos-keys-test: tests/unit/macos-keys-test.cpp src/engine/backends/macos/
 test-macos-keys: build/macos-keys-test
 	./build/macos-keys-test
 
-test: test-color test-flow test-capture-bucket test-cpu-budget test-surface-budget test-virtual-display-spec test-png-fit test-input test-backend test-server $(if $(HAS_WAYLAND),test-keymap) $(if $(filter macos,$(BACKENDS)),test-macos-keys)
+test: test-color test-flow test-capture-bucket test-cpu-budget test-surface-budget test-image-crop test-screenshot-query test-clip-id test-clip-request test-virtual-display-spec test-png-fit test-input test-backend test-server $(if $(HAS_WAYLAND),test-keymap) $(if $(filter macos,$(BACKENDS)),test-macos-keys)
 
 clean:
 	rm -rf build relay-engine

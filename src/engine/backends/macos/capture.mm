@@ -1,14 +1,17 @@
 #include "core/capture-source.hpp"
 #include "core/wait.hpp"
 #include "backends/macos/display.hpp"
+#include "backends/macos/frame-tap.hpp"
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 #import <CoreVideo/CoreVideo.h>
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
 #include <cstring>
 #include <iostream>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -77,11 +80,17 @@ struct CaptureState {
     requireSurfaceSize(display.width, display.height);
     image.resize(size_t(display.width) * display.height * 4);
   }
+  struct TapEntry {
+    int id;
+    TapRect rect;
+    FrameTap callback;
+  };
   Display display;
   std::mutex mutex;
   std::condition_variable arrived;
   std::vector<uint8_t> image;
   std::vector<MacCapture*> sources;
+  std::vector<TapEntry> taps;
   bool haveFrame = false;
   std::string failure;
 
@@ -91,6 +100,9 @@ struct CaptureState {
 };
 
 namespace {
+std::mutex tapStateMutex;
+std::weak_ptr<CaptureState> tapState;
+
 /// Shares one screen capture stream across capture sources.
 class SharedCapture {
  public:
@@ -108,7 +120,10 @@ class SharedCapture {
     return existing;
   }
 
-  SharedCapture() : state(std::make_shared<CaptureState>(findDisplay())) {}
+  SharedCapture() : state(std::make_shared<CaptureState>(findDisplay())) {
+    std::lock_guard<std::mutex> lock(tapStateMutex);
+    tapState = state;
+  }
   ~SharedCapture() { stop(); }
   void stop() {
     @autoreleasepool {
@@ -339,21 +354,70 @@ void CaptureState::frame(CMSampleBufferRef sample) {
   const size_t stride = CVPixelBufferGetBytesPerRow(buffer);
   if (!pixels || stride < size_t(display.width) * 4)
     throw std::runtime_error("Screen capture returned an invalid image stride");
-  std::lock_guard<std::mutex> lock(mutex);
-  if (!failure.empty()) return;
-  full = full || !haveFrame;
-  if (full) rects = {{0, 0, display.width, display.height}};
-  for (const auto& rect : rects)
-    for (int y = rect.y; y < rect.y + rect.height; ++y)
-      std::memcpy(image.data() + (size_t(y) * display.width + rect.x) * 4,
-                  pixels + size_t(y) * stride + size_t(rect.x) * 4, size_t(rect.width) * 4);
+  std::vector<TapEntry> active;
+  {
+    std::lock_guard<std::mutex> lock(mutex);
+    if (!failure.empty()) return;
+    full = full || !haveFrame;
+    if (full) rects = {{0, 0, display.width, display.height}};
+    for (const auto& rect : rects)
+      for (int y = rect.y; y < rect.y + rect.height; ++y)
+        std::memcpy(image.data() + (size_t(y) * display.width + rect.x) * 4,
+                    pixels + size_t(y) * stride + size_t(rect.x) * 4, size_t(rect.width) * 4);
+    haveFrame = true;
+    arrived.notify_all();
+    for (auto* source : sources) source->damaged(rects, full);
+    active = taps;
+  }
+  const CMTime pts = CMSampleBufferGetPresentationTimeStamp(sample);
+  for (const auto& tap : active) {
+    const TapRect& rect = tap.rect;
+    if (rect.x < 0 || rect.y < 0 || rect.width <= 0 || rect.height <= 0 || rect.x + rect.width > display.width ||
+        rect.y + rect.height > display.height)
+      continue;
+    try {
+      tap.callback(pixels + size_t(rect.y) * stride + size_t(rect.x) * 4, int(stride), rect.width, rect.height, pts);
+    } catch (...) {
+    }
+  }
   pixelsLock.unlock();
-  haveFrame = true;
-  arrived.notify_all();
-  for (auto* source : sources) source->damaged(rects, full);
 }
 
 std::unique_ptr<CaptureSource> makeCaptureSource() { return std::make_unique<MacCapture>(); }
+
+int addFrameTap(TapRect rect, FrameTap tap) {
+  std::shared_ptr<CaptureState> state;
+  {
+    std::lock_guard<std::mutex> lock(tapStateMutex);
+    state = tapState.lock();
+  }
+  if (!state) {
+    state = SharedCapture::shared()->state;
+    std::lock_guard<std::mutex> lock(tapStateMutex);
+    tapState = state;
+  }
+  std::lock_guard<std::mutex> lock(state->mutex);
+  if (rect.width <= 0 || rect.height <= 0 || rect.x < 0 || rect.y < 0 || rect.x + rect.width > state->display.width ||
+      rect.y + rect.height > state->display.height)
+    return 0;
+  static std::atomic<int> next{1};
+  const int id = next++;
+  state->taps.push_back({id, rect, std::move(tap)});
+  return id;
+}
+
+void removeFrameTap(int id) {
+  std::shared_ptr<CaptureState> state;
+  {
+    std::lock_guard<std::mutex> lock(tapStateMutex);
+    state = tapState.lock();
+  }
+  if (!state) return;
+  std::lock_guard<std::mutex> lock(state->mutex);
+  state->taps.erase(std::remove_if(state->taps.begin(), state->taps.end(),
+                                   [id](const CaptureState::TapEntry& entry) { return entry.id == id; }),
+                    state->taps.end());
+}
 }
 }
 

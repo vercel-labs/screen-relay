@@ -29,7 +29,7 @@ struct HttpResponse {
   size_t offset;
   Socket socket;
   uint64_t upload_expected, grant_id;
-  bool image_headers, clipboard, input_reply, input_headers, closing;
+  bool image_headers, clipboard, input_reply, input_headers, clip_request, closing;
   unsigned reply_status, image_status;
   const char* image_type;
 };

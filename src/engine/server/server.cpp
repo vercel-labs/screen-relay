@@ -1,6 +1,13 @@
 #include "server.hpp"
 #include "backend.hpp"
 #include "core/capture-source.hpp"
+#include "core/screenshot-query.hpp"
+#ifdef RELAY_BACKEND_macos
+#include "backends/macos/clip-recorder.hpp"
+#include "backends/macos/windows.hpp"
+#endif
+#include <fstream>
+#include <iterator>
 #include "metrics.hpp"
 #include <algorithm>
 #include <chrono>
@@ -429,6 +436,20 @@ int jsonResponse(lws* wsi, HttpResponse* response, unsigned status, const std::s
 int errorResponse(lws* wsi, HttpResponse* response, unsigned status, const char* error) {
   return jsonResponse(wsi, response, status, "{\"error\":\"" + std::string(error) + "\"}");
 }
+/// Reads the URI's query into name/value pairs; false when a fragment is too long to be valid.
+bool queryArguments(lws* wsi, std::vector<std::pair<std::string, std::string>>& args) {
+  char fragment[256];
+  for (int index = 0; lws_hdr_fragment_length(wsi, WSI_TOKEN_HTTP_URI_ARGS, index) > 0; ++index) {
+    const int length = lws_hdr_copy_fragment(wsi, fragment, sizeof(fragment), WSI_TOKEN_HTTP_URI_ARGS, index);
+    if (length < 0) return false;
+    const std::string pair(fragment, size_t(length));
+    const auto equals = pair.find('=');
+    if (equals == std::string::npos) args.emplace_back(pair, std::string{});
+    else args.emplace_back(pair.substr(0, equals), pair.substr(equals + 1));
+  }
+  return true;
+}
+constexpr unsigned accepted_status = 202;
 constexpr char fileCloseHeaders[] = "connection: close\r\n";
 constexpr char viewerHtmlHeaders[] =
     "connection: close\r\n"
@@ -466,6 +487,30 @@ int clipboardWrite(lws* wsi, HttpResponse* response, Server* s) {
   if (!s->clipboard.submit(wsi, std::move(text))) return errorResponse(wsi, response, HTTP_STATUS_SERVICE_UNAVAILABLE, "clipboard_busy");
   return 0;
 }
+#ifdef RELAY_BACKEND_macos
+/// Finishes a `POST /clips` body: resolves a window, validates the rectangle, and starts the recording.
+int clipsStart(lws* wsi, HttpResponse* response, Server* s) {
+  std::string body = response->upload ? std::move(*response->upload) : std::string{};
+  delete response->upload;
+  response->upload = nullptr;
+  response->clip_request = false;
+  ClipRequest request;
+  std::string error;
+  if (!parseClipRequest(body, request, error))
+    return errorResponse(wsi, response, HTTP_STATUS_BAD_REQUEST, "invalid_clip");
+  if (request.window && !macos::windowRect(request.window, s->config.point_scale, int(s->width), int(s->height),
+                                           request.rect.x, request.rect.y, request.rect.width, request.rect.height))
+    return errorResponse(wsi, response, HTTP_STATUS_NOT_FOUND, "window_not_found");
+  if (!validCrop(request.rect, int(s->width), int(s->height)) || request.rect.width % 2 || request.rect.height % 2)
+    return errorResponse(wsi, response, HTTP_STATUS_BAD_REQUEST, "invalid_clip");
+  const std::string id = macos::startClip(request, error);
+  if (id.empty()) {
+    std::cerr << "Clip start failed: " << error << '\n';
+    return errorResponse(wsi, response, HTTP_STATUS_SERVICE_UNAVAILABLE, error == "clip_busy" ? "clip_busy" : "clip_failed");
+  }
+  return jsonResponse(wsi, response, accepted_status, macos::clipStatusJson(id));
+}
+#endif
 int metricsResponse(lws* wsi, HttpResponse* response, Server* server) {
   if (!response) return -1;
   std::string json;
@@ -486,7 +531,7 @@ int callback(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t
     case LWS_CALLBACK_HTTP: {
       const std::string path(static_cast<const char*>(in), len);
       auto* response = static_cast<HttpResponse*>(user);
-      if (response) { response->input_reply = false; response->input_headers = false; response->reply_status = 0; }
+      if (response) { response->input_reply = false; response->input_headers = false; response->clip_request = false; response->reply_status = 0; }
       if (path == "/input") {
         if (!response) return -1;
         if (lws_hdr_total_length(wsi, WSI_TOKEN_POST_URI) <= 0) {
@@ -524,6 +569,65 @@ int callback(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t
         response->upload->reserve(size_t(length));
         response->upload_expected = length;
         return length ? 0 : clipboardWrite(wsi, response, s);
+      }
+      if (path == "/clips" || path.rfind("/clips/", 0) == 0) {
+        if (!response) return -1;
+        if (!localRequest(s->config, wsi)) return errorResponse(wsi, response, HTTP_STATUS_FORBIDDEN, "forbidden");
+        if (!authenticated(s->config, wsi)) return errorResponse(wsi, response, HTTP_STATUS_UNAUTHORIZED, "unauthorized");
+#ifdef RELAY_BACKEND_macos
+        if (path == "/clips") {
+          if (lws_hdr_total_length(wsi, WSI_TOKEN_POST_URI) <= 0)
+            return errorResponse(wsi, response, HTTP_STATUS_METHOD_NOT_ALLOWED, "method_not_allowed");
+          uint64_t length = 0;
+          const std::string text = header(wsi, WSI_TOKEN_HTTP_CONTENT_LENGTH);
+          if (text.empty()) return errorResponse(wsi, response, HTTP_STATUS_LENGTH_REQUIRED, "length_required");
+          if (!unsignedNumber(text, length) || length > 16384)
+            return errorResponse(wsi, response, HTTP_STATUS_REQ_ENTITY_TOO_LARGE, "too_large");
+          response->upload = new std::string();
+          response->upload->reserve(size_t(length));
+          response->upload_expected = length;
+          response->clip_request = true;
+          return length ? 0 : clipsStart(wsi, response, s);
+        }
+        const std::string name = path.substr(7);
+        if (name.rfind("clip", 0) != 0) return errorResponse(wsi, response, HTTP_STATUS_NOT_FOUND, "not_found");
+        std::string id = name;
+        if (name.size() > 4 && name.compare(name.size() - 4, 4, ".mp4") == 0) {
+          if (lws_hdr_total_length(wsi, WSI_TOKEN_GET_URI) <= 0)
+            return errorResponse(wsi, response, HTTP_STATUS_METHOD_NOT_ALLOWED, "method_not_allowed");
+          const std::string file = macos::clipFilePath(name.substr(0, name.size() - 4));
+          if (file.empty()) return errorResponse(wsi, response, HTTP_STATUS_NOT_FOUND, "clip_not_ready");
+          std::ifstream input(file, std::ios::binary);
+          if (!input) return errorResponse(wsi, response, HTTP_STATUS_NOT_FOUND, "clip_not_ready");
+          std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
+          response->image = new std::vector<uint8_t>(std::move(bytes));
+          response->image_status = HTTP_STATUS_OK;
+          response->image_type = "video/mp4";
+          response->image_headers = false;
+          response->offset = 0;
+          lws_callback_on_writable(wsi);
+          return 0;
+        }
+        if (name.size() > 5 && name.compare(name.size() - 5, 5, "/stop") == 0) {
+          if (lws_hdr_total_length(wsi, WSI_TOKEN_POST_URI) <= 0)
+            return errorResponse(wsi, response, HTTP_STATUS_METHOD_NOT_ALLOWED, "method_not_allowed");
+          std::string error;
+          if (!macos::stopClip(name.substr(0, name.size() - 5), error))
+            return errorResponse(wsi, response, HTTP_STATUS_NOT_FOUND, "not_found");
+          return jsonResponse(wsi, response, HTTP_STATUS_OK, macos::clipStatusJson(name.substr(0, name.size() - 5)));
+        }
+        if (lws_hdr_total_length(wsi, WSI_TOKEN_DELETE_URI) > 0) {
+          if (!macos::deleteClip(id)) return errorResponse(wsi, response, HTTP_STATUS_NOT_FOUND, "not_found");
+          return jsonResponse(wsi, response, HTTP_STATUS_OK, "{\"deleted\":true}");
+        }
+        if (lws_hdr_total_length(wsi, WSI_TOKEN_GET_URI) <= 0)
+          return errorResponse(wsi, response, HTTP_STATUS_METHOD_NOT_ALLOWED, "method_not_allowed");
+        const std::string status = macos::clipStatusJson(id);
+        if (status.empty()) return errorResponse(wsi, response, HTTP_STATUS_NOT_FOUND, "not_found");
+        return jsonResponse(wsi, response, HTTP_STATUS_OK, status);
+#else
+        return errorResponse(wsi, response, HTTP_STATUS_BAD_REQUEST, "unsupported");
+#endif
       }
       if (path.rfind("/grants/", 0) == 0) {
         if (!response) return -1;
@@ -577,15 +681,46 @@ int callback(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t
         s->expireGrants();
         return jsonResponse(wsi, response, HTTP_STATUS_OK, "{\"revoked\":true}");
       }
-      if (path == "/metrics" || path == "/capabilities" || path == "/screenshot.png") {
+      if (path == "/metrics" || path == "/capabilities" || path == "/screenshot.png" || path == "/windows") {
         if (lws_hdr_total_length(wsi, WSI_TOKEN_GET_URI) <= 0) {
           return errorResponse(wsi, response, HTTP_STATUS_METHOD_NOT_ALLOWED, "method_not_allowed");
         }
         if (!localRequest(s->config, wsi)) return errorResponse(wsi, response, HTTP_STATUS_FORBIDDEN, "forbidden");
         if (!authenticated(s->config, wsi)) return errorResponse(wsi, response, HTTP_STATUS_UNAUTHORIZED, "unauthorized");
         if (path == "/metrics") return metricsResponse(wsi, response, s);
+        if (path == "/windows") {
+#ifdef RELAY_BACKEND_macos
+          return jsonResponse(wsi, response, HTTP_STATUS_OK, macos::windowsJson(s->config.point_scale));
+#else
+          return errorResponse(wsi, response, HTTP_STATUS_BAD_REQUEST, "unsupported");
+#endif
+        }
         if (path == "/screenshot.png") {
-          if (s->screenshot_client || !s->screenshot.request()) {
+          std::vector<std::pair<std::string, std::string>> args;
+          if (!queryArguments(wsi, args)) return errorResponse(wsi, response, HTTP_STATUS_BAD_REQUEST, "invalid_query");
+          CropRect rect;
+          std::string regionError;
+          const std::string* window = nullptr;
+          const std::string* isolated = nullptr;
+          for (const auto& arg : args) {
+            if (arg.first == "window") window = &arg.second;
+            else if (arg.first == "isolated") isolated = &arg.second;
+          }
+          if (isolated && *isolated == "1") return errorResponse(wsi, response, HTTP_STATUS_BAD_REQUEST, "unsupported");
+          if (window) {
+#ifdef RELAY_BACKEND_macos
+            uint64_t id = 0;
+            if (!unsignedNumber(*window, id) || !id) return errorResponse(wsi, response, HTTP_STATUS_BAD_REQUEST, "invalid_region");
+            if (!macos::windowRect(uint32_t(id), s->config.point_scale, int(s->width), int(s->height), rect.x, rect.y,
+                                   rect.width, rect.height))
+              return errorResponse(wsi, response, HTTP_STATUS_NOT_FOUND, "window_not_found");
+#else
+            return errorResponse(wsi, response, HTTP_STATUS_BAD_REQUEST, "unsupported");
+#endif
+          } else if (!parseRegionQuery(args, s->config.point_scale, int(s->width), int(s->height), rect, regionError)) {
+            return errorResponse(wsi, response, HTTP_STATUS_BAD_REQUEST, "invalid_region");
+          }
+          if (s->screenshot_client || !s->screenshot.request(rect)) {
             return errorResponse(wsi, response, HTTP_STATUS_SERVICE_UNAVAILABLE, "busy");
           }
           s->screenshot_client = wsi; response->image_headers = false; response->offset = 0;
@@ -596,7 +731,7 @@ int callback(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t
             "\",\"width\":" + std::to_string(s->width) + ",\"height\":" + std::to_string(s->height) +
             ",\"fps\":" + std::to_string(s->config.fps) +
             ",\"input\":{\"keyboard\":true,\"pointer\":true,\"buttons\":true,\"wheel\":true}," +
-            "\"screenshot\":\"/screenshot.png\",\"control\":\"/control\",\"wayland\":" +
+            "\"screenshot\":\"/screenshot.png\",\"screenshot_region\":true,\"windows\":\"/windows\",\"clips\":\"/clips\",\"control\":\"/control\",\"wayland\":" +
             (backend == "wayland" ? "true" : "false") +
             ",\"max_input_pending\":32,\"cursor\":" + (s->streams[0]->capture.stats().cursor_supported ? "true" : "false") +
             ",\"input_endpoint\":\"/input\",\"max_input_batch\":" + std::to_string(max_input_batch) +
@@ -664,6 +799,9 @@ int callback(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t
     }
     case LWS_CALLBACK_HTTP_BODY_COMPLETION: {
       auto* response = static_cast<HttpResponse*>(user);
+#ifdef RELAY_BACKEND_macos
+      if (response && response->clip_request) return clipsStart(wsi, response, s);
+#endif
       if (response && response->upload) return clipboardWrite(wsi, response, s);
       return response && response->input_expected ? inputResponse(wsi, response, s) : 0;
     }

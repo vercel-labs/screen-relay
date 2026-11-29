@@ -159,7 +159,7 @@ void Connection::cleanup() {
   display = nullptr;
 }
 
-bool initializeNativeBackend(const NativeOptions& options) {
+bool initializeNativeBackend(NativeOptions& options) {
   selectedOutputName = options.output;
   return true;
 }

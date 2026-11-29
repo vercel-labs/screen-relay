@@ -53,7 +53,7 @@ Output findOutput() {
   throw std::runtime_error(chosen.empty() ? "No primary display is attached to the desktop"
                                           : "Display " + chosen + " not found; attached displays: " + names);
 }
-bool initializeNativeBackend(const NativeOptions& options) {
+bool initializeNativeBackend(NativeOptions& options) {
   static std::once_flag once;
   static bool initialized = false;
   std::call_once(once, [&] {

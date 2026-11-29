@@ -57,7 +57,7 @@ Display findDisplay() {
                            "; online displays: " + names);
 }
 /// Checks screen capture and event posting permissions, requests each missing one once, and validates --output.
-bool initializeNativeBackend(const NativeOptions& options) {
+bool initializeNativeBackend(NativeOptions& options) {
   chosen = options.output;
   target_fps = options.fps ? options.fps : 60u;
   const bool screen = CGPreflightScreenCaptureAccess();
@@ -83,10 +83,10 @@ bool initializeNativeBackend(const NativeOptions& options) {
     std::cerr << "Owned virtual display " << id << " (" << options.virtual_spec.width << 'x' << options.virtual_spec.height
               << " points at " << options.virtual_spec.scale << "x, 60 Hz)\n";
   }
-  if (!chosen.empty()) {
-    try { findDisplay(); }
-    catch (const std::exception& error) { std::cerr << error.what() << '\n'; return false; }
-  }
+  try {
+    const Display display = findDisplay();
+    if (display.bounds.size.width > 0) options.point_scale = double(display.native_width) / display.bounds.size.width;
+  } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return false; }
   return true;
 }
 }

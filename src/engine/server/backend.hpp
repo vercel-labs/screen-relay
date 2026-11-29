@@ -10,7 +10,7 @@
 namespace relay {
 struct Backend {
   const char* name;
-  bool (*initialize)(const NativeOptions& options);
+  bool (*initialize)(NativeOptions& options);
   std::unique_ptr<CaptureSource> (*capture)();
   std::unique_ptr<InputBackend> (*input)();
   /// The desktop clipboard, or null when this desktop has none the engine can use.
