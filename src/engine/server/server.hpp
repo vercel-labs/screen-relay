@@ -98,6 +98,10 @@ struct Server {
   std::unique_ptr<InputController> input;
   uint32_t nextGeneration = 0;
   uint16_t width = 0, height = 0;
+  bool owned_virtual_display = false, reboot_recommended = false;
+  int recovery_tier = 0;
+  std::string recovery_reason = "healthy";
+  uint64_t stream_recreates = 0, display_recreates = 0;
   explicit Server(Config settings);
   Stream* streamFor(lws* wsi);
   ConnectionPlan planConnection(Socket socket, bool grant);
@@ -113,6 +117,10 @@ struct Server {
   bool streamMessage(Stream& stream);
   bool controlMessage();
   std::string metrics();
+  /// Capture and recovery fields for /metrics, each prefixed with a comma; empty on backends without them.
+  std::string captureMetrics();
+  /// The /health body.
+  std::string healthJson();
   /// Holds the HTTP response until the backend applied or dropped the batch; posted counts records that reached it.
   int deferInput(lws* wsi, InputStatus status, size_t applied, size_t posted);
   std::vector<std::shared_ptr<InputReply>> readyInputs();

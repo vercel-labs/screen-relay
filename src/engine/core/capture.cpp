@@ -492,6 +492,40 @@ struct CaptureEncoder::Impl {
 CaptureEncoder::CaptureEncoder(Publish publish, CaptureSettings settings, CaptureSourceFactory factory, PublishCursor cursor)
     : impl_(std::make_unique<Impl>(std::move(publish), settings, std::move(factory), std::move(cursor))) {}
 CaptureEncoder::~CaptureEncoder() { stop(); }
+bool CaptureEncoder::restart(std::string& error) {
+  auto& i = *impl_;
+  {
+    std::lock_guard<std::mutex> lock(i.mutex);
+    i.stopping = true;
+    i.wake();
+  }
+  if (i.worker.joinable()) i.worker.join();
+  struct Session {
+    uint32_t generation = 0, sequence = 0, acknowledged = 0;
+    unsigned window = 1;
+    uint64_t bitrate = 0, admit_until_us = 0;
+    bool paused = false, active = false;
+  } saved;
+  {
+    // Snapshot only after the worker has joined: a frame finishing while the stop is observed may still bump
+    // the sequence, and restoring an older value would make the next frame reuse a sequence number.
+    std::lock_guard<std::mutex> lock(i.mutex);
+    saved.generation = i.generation;
+    saved.sequence = i.sequence;
+    saved.acknowledged = i.acknowledged;
+    saved.window = i.window;
+    saved.bitrate = i.bitrate;
+    saved.paused = i.paused;
+    saved.admit_until_us = i.admit_until_us;
+    saved.active = i.generation != 0;
+    i.stopping = false;
+    i.active = saved.active;
+    ++i.revision;
+    i.wake();
+  }
+  return start(error);
+}
+
 bool CaptureEncoder::start(std::string& error) {
   auto& i = *impl_;
   std::unique_lock<std::mutex> lock(i.mutex);

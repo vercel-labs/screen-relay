@@ -51,6 +51,8 @@ constexpr double refresh_hz = 60.0;
 constexpr double pixels_per_inch = 128.0;
 
 std::mutex ownerMutex;
+VirtualDisplaySpec ownerSpec;
+bool haveOwnerSpec = false;
 CGVirtualDisplay* owned = nil;
 CGVirtualDisplayDescriptor* ownerDescriptor = nil;
 dispatch_queue_t ownerQueue = nil;
@@ -113,8 +115,14 @@ bool placeDisplay(uint32_t id, const VirtualDisplaySpec& spec) {
 
 bool virtualDisplayAvailable() { return classesAvailable(); }
 
+uint32_t createLocked(const VirtualDisplaySpec& spec, std::string& error);
+
 uint32_t createVirtualDisplay(const VirtualDisplaySpec& spec, std::string& error) {
   std::lock_guard<std::mutex> lock(ownerMutex);
+  return createLocked(spec, error);
+}
+
+uint32_t createLocked(const VirtualDisplaySpec& spec, std::string& error) {
   if (owned) {
     error = "This engine already owns a virtual display";
     return 0;
@@ -128,7 +136,10 @@ uint32_t createVirtualDisplay(const VirtualDisplaySpec& spec, std::string& error
     descriptor.name = @"Screen Relay Virtual Display";
     descriptor.vendorID = 0x1e6d;
     descriptor.productID = 0x5b11;
-    descriptor.serialNum = 1;
+    // A fresh serial per create keeps WindowServer from restoring saved settings for a display it just removed;
+    // reusing one made the replacement fail to settle at its mode.
+    static uint32_t nextSerial = 1;
+    descriptor.serialNum = nextSerial++;
     descriptor.sizeInMillimeters = CGSizeMake(double(spec.width) * 25.4 / pixels_per_inch,
                                              double(spec.height) * 25.4 / pixels_per_inch);
     descriptor.maxPixelsWide = uint32_t(spec.pixelWidth());
@@ -173,11 +184,44 @@ uint32_t createVirtualDisplay(const VirtualDisplaySpec& spec, std::string& error
       return 0;
     }
     owned = display;
+    ownerSpec = spec;
+    haveOwnerSpec = true;
     static bool registered = false;
     if (!registered) { std::atexit(destroyVirtualDisplay); registered = true; }
     placeDisplay(id, spec);
     return id;
   }
+}
+
+uint32_t replaceVirtualDisplay(std::string& error) {
+  std::lock_guard<std::mutex> lock(ownerMutex);
+  if (!haveOwnerSpec) {
+    error = "This engine does not own a virtual display";
+    return 0;
+  }
+  const VirtualDisplaySpec spec = ownerSpec;
+  // A second display can be created while the old one is still alive; doing it after the old one is removed
+  // leaves WindowServer reporting no mode for the replacement. Keep the old objects alive until the new
+  // display has settled, and restore them if it does not.
+  CGVirtualDisplay* previous = owned;
+  CGVirtualDisplayDescriptor* previousDescriptor = ownerDescriptor;
+  dispatch_queue_t previousQueue = ownerQueue;
+  NSArray* previousModes = ownerModes;
+  id previousHandler = ownerTerminationHandler;
+  owned = nil;
+  ownerDescriptor = nil;
+  ownerQueue = nil;
+  ownerModes = nil;
+  ownerTerminationHandler = nil;
+  const uint32_t id = createLocked(spec, error);
+  if (!id) {
+    owned = previous;
+    ownerDescriptor = previousDescriptor;
+    ownerQueue = previousQueue;
+    ownerModes = previousModes;
+    ownerTerminationHandler = previousHandler;
+  }
+  return id;
 }
 
 void destroyVirtualDisplay() {

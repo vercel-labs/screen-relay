@@ -1,5 +1,6 @@
 #pragma once
 #include <CoreGraphics/CoreGraphics.h>
+#include <cstdint>
 
 namespace relay {
 namespace macos {
@@ -20,5 +21,7 @@ struct Display {
 };
 /// Finds the display chosen with --output by CGDirectDisplayID, or the main display when none was chosen.
 Display findDisplay();
+/** Points later findDisplay() calls at another display, used after a tier-2 display recreate. */
+void selectDisplay(uint32_t id);
 }
 }

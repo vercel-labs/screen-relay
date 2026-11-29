@@ -2,6 +2,8 @@
 #include "core/wait.hpp"
 #include "backends/macos/display.hpp"
 #include "backends/macos/frame-tap.hpp"
+#include "backends/macos/health.hpp"
+#include "core/capture-telemetry.hpp"
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 #import <CoreVideo/CoreVideo.h>
 #include <algorithm>
@@ -34,6 +36,10 @@ namespace relay {
 namespace macos {
 namespace {
 constexpr size_t max_pending_rects = 256;
+
+double nowSeconds() {
+  return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
 
 std::string errorMessage(NSError* error, const char* action) {
   if (error.code == SCStreamErrorUserDeclined)
@@ -79,6 +85,7 @@ struct CaptureState {
   explicit CaptureState(Display selected) : display(selected) {
     requireSurfaceSize(display.width, display.height);
     image.resize(size_t(display.width) * display.height * 4);
+    telemetry.start(nowSeconds());
   }
   struct TapEntry {
     int id;
@@ -91,6 +98,9 @@ struct CaptureState {
   std::vector<uint8_t> image;
   std::vector<MacCapture*> sources;
   std::vector<TapEntry> taps;
+  std::mutex telemetryMutex;
+  CaptureTelemetry telemetry;
+  std::atomic<bool> retired{false};
   bool haveFrame = false;
   std::string failure;
 
@@ -106,16 +116,21 @@ std::weak_ptr<CaptureState> tapState;
 /// Shares one screen capture stream across capture sources.
 class SharedCapture {
  public:
+  static std::weak_ptr<SharedCapture> live;
+  static std::mutex liveMutex;
+
   static std::shared_ptr<SharedCapture> shared() {
     static std::mutex mutex;
     static std::weak_ptr<SharedCapture> current;
     std::lock_guard<std::mutex> lock(mutex);
     auto existing = current.lock();
-    if (!existing || existing->failed()) {
+    if (!existing || existing->failed() || existing->retired()) {
       if (existing) existing->stop();
       existing = std::make_shared<SharedCapture>();
       existing->start();
       current = existing;
+      std::lock_guard<std::mutex> liveLock(liveMutex);
+      live = existing;
     }
     return existing;
   }
@@ -148,6 +163,13 @@ class SharedCapture {
     std::lock_guard<std::mutex> lock(state->mutex);
     return !state->failure.empty();
   }
+  /// Marks this capture as replaced, so a source created later starts a new stream even if another consumer
+  /// still holds this one.
+  void retire() {
+    retired_ = true;
+    if (auto current = state) current->retired = true;
+  }
+  bool retired() const { return retired_; }
   void start() {
     @autoreleasepool {
       auto contentResult = std::make_shared<ContentResult>();
@@ -215,6 +237,7 @@ class SharedCapture {
   RelayCaptureOutput* output = nil;
   dispatch_queue_t queue = nil;
   dispatch_source_t timer = nil;
+  std::atomic<bool> retired_{false};
 };
 
 /// Provides frames and damage notifications to one capture consumer.
@@ -243,6 +266,7 @@ class MacCapture final : public CaptureSource {
   WaitHandle fd() const override { return ready.handle(); }
   std::pair<int, int> dimensions() const override { return {width, height}; }
   PixelFormat pixelFormat() const override { return PixelFormat::BGRA; }
+  bool stale() const override { return state->retired.load(); }
   bool drainDamage() override {
     std::lock_guard<std::mutex> lock(mutex);
     ready.consume();
@@ -314,6 +338,26 @@ bool dirtyRects(id value, int width, int height, std::vector<DamageRect>& rects)
 }
 }
 
+namespace {
+std::weak_ptr<SharedCapture> SharedCapture::live;
+std::mutex SharedCapture::liveMutex;
+}  // namespace
+
+void resetCapture() {
+  std::shared_ptr<SharedCapture> capture;
+  {
+    std::lock_guard<std::mutex> lock(SharedCapture::liveMutex);
+    capture = SharedCapture::live.lock();
+    SharedCapture::live.reset();
+  }
+  if (capture) {
+    capture->retire();
+    capture->stop();
+  }
+  std::lock_guard<std::mutex> lock(tapStateMutex);
+  tapState.reset();
+}
+
 void CaptureState::fail(const std::string& message) {
   std::lock_guard<std::mutex> lock(mutex);
   if (!failure.empty()) return;
@@ -338,7 +382,18 @@ void CaptureState::frame(CMSampleBufferRef sample) {
   if (!attachments || CFArrayGetCount(attachments) == 0) return;
   NSDictionary* info = (__bridge NSDictionary*)CFArrayGetValueAtIndex(attachments, 0);
   NSNumber* status = info[SCStreamFrameInfoStatus];
-  if (!status || (status.integerValue != SCFrameStatusComplete && status.integerValue != SCFrameStatusStarted)) return;
+  if (!status) return;
+  const auto frameStatus = status.integerValue;
+  if (frameStatus == SCFrameStatusIdle) {
+    std::lock_guard<std::mutex> lock(telemetryMutex);
+    telemetry.idle(nowSeconds());
+    return;
+  }
+  if (frameStatus != SCFrameStatusComplete && frameStatus != SCFrameStatusStarted) return;
+  {
+    std::lock_guard<std::mutex> lock(telemetryMutex);
+    telemetry.complete(nowSeconds());
+  }
   CVPixelBufferRef buffer = CMSampleBufferGetImageBuffer(sample);
   if (!buffer || CVPixelBufferGetWidth(buffer) != size_t(display.width) ||
       CVPixelBufferGetHeight(buffer) != size_t(display.height) || CVPixelBufferGetPixelFormatType(buffer) != kCVPixelFormatType_32BGRA) {
@@ -404,6 +459,28 @@ int addFrameTap(TapRect rect, FrameTap tap) {
   const int id = next++;
   state->taps.push_back({id, rect, std::move(tap)});
   return id;
+}
+
+CaptureTelemetry::WindowStats captureWindow(double seconds) {
+  std::shared_ptr<CaptureState> state;
+  {
+    std::lock_guard<std::mutex> lock(tapStateMutex);
+    state = tapState.lock();
+  }
+  if (!state) return {};
+  std::lock_guard<std::mutex> lock(state->telemetryMutex);
+  return state->telemetry.window(nowSeconds(), seconds);
+}
+
+TelemetrySnapshot captureTelemetry() {
+  std::shared_ptr<CaptureState> state;
+  {
+    std::lock_guard<std::mutex> lock(tapStateMutex);
+    state = tapState.lock();
+  }
+  if (!state) return {};
+  std::lock_guard<std::mutex> lock(state->telemetryMutex);
+  return state->telemetry.snapshot(nowSeconds());
 }
 
 void removeFrameTap(int id) {

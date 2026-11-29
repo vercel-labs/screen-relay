@@ -28,6 +28,8 @@ struct Resources {
     height = dimensions.second;
   }
 
+  bool stale() const { return source && source->stale(); }
+
   std::vector<uint8_t> capture(const CropRect& rect) {
     source->drainDamage();
     const auto image = source->capture();
@@ -105,6 +107,7 @@ void Screenshot::run(lws_context* context) {
     std::vector<uint8_t> result;
     std::string error;
     try {
+      if (resources && resources->stale()) resources.reset();
       if (!resources) {
         resources = std::make_unique<Resources>();
         resources->init(backend, fps);

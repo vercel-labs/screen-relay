@@ -16,6 +16,10 @@ namespace macos {
 namespace {
 std::string chosen;
 unsigned target_fps = 60;
+// The display the user consented to share. Pinned on the first lookup so a change of the main display
+// cannot silently move sharing onto a different physical display.
+bool pinned = false;
+CGDirectDisplayID pinned_id = 0;
 }
 Display findDisplay() {
   uint32_t count = 0;
@@ -27,7 +31,9 @@ Display findDisplay() {
   displays.resize(count);
   CGDirectDisplayID selected = CGMainDisplayID();
   bool valid = true;
-  if (!chosen.empty()) {
+  if (pinned) {
+    selected = pinned_id;
+  } else if (!chosen.empty()) {
     const auto result = std::from_chars(chosen.data(), chosen.data() + chosen.size(), selected);
     valid = result.ec == std::errc{} && result.ptr == chosen.data() + chosen.size();
   }
@@ -49,12 +55,22 @@ Display findDisplay() {
                                  std::to_string(height) + " for H.264 level 5.2 at " +
                                  std::to_string(target_fps) + " fps");
       }
+      if (!pinned) {
+        pinned = true;
+        pinned_id = id;
+      }
       return {id, bounds, width, height, plan.stream_width, plan.stream_height};
     }
   }
   if (names.empty()) names = "none";
-  throw std::runtime_error((chosen.empty() ? "Main display not found" : "Display " + chosen + " not found") +
+  const std::string wanted = !chosen.empty() ? chosen : (pinned ? std::to_string(pinned_id) : std::string{});
+  throw std::runtime_error((wanted.empty() ? "Main display not found" : "Display " + wanted + " not found") +
                            "; online displays: " + names);
+}
+void selectDisplay(uint32_t id) {
+  chosen = std::to_string(id);
+  pinned = true;
+  pinned_id = id;
 }
 /// Checks screen capture and event posting permissions, requests each missing one once, and validates --output.
 bool initializeNativeBackend(NativeOptions& options) {

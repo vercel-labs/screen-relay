@@ -43,6 +43,8 @@ class CaptureEncoder {
   CaptureEncoder(const CaptureEncoder&) = delete;
   CaptureEncoder& operator=(const CaptureEncoder&) = delete;
   bool start(std::string& error);
+  /** Stops the capture worker and starts a fresh source from the same factory, for recovery. */
+  bool restart(std::string& error);
   void beginSession(uint32_t generation);
   void endSession(uint32_t generation);
   void acknowledge(uint32_t generation, uint32_t sequence);
