@@ -14,12 +14,13 @@ export type ConfigSettings = {
   server: { port: number; bind: string; public: string | null; allow_origin: string | null; tls_cert: string | null; tls_key: string | null; ice_servers: string[] | null };
   keyboard: { layout: string };
   audio: { output: 'auto' | 'off'; mic: 'on-demand' | 'off'; background: 'continue' | 'pause'; echo_cancellation: boolean; noise_suppression: boolean; auto_gain_control: boolean };
+  viewer: { title: string | null; icon: string | null };
   desktop: string;
   backend?: string;
 };
 
 type Mapping = Record<string, unknown>;
-type ConfigSection = 'display' | 'stream' | 'server' | 'keyboard' | 'audio';
+type ConfigSection = 'display' | 'stream' | 'server' | 'keyboard' | 'audio' | 'viewer';
 
 const SECTIONS: Record<ConfigSection, readonly string[]> = {
   display: ['resolution', 'compositor'],
@@ -27,8 +28,9 @@ const SECTIONS: Record<ConfigSection, readonly string[]> = {
   server: ['port', 'bind', 'public', 'allow_origin', 'tls_cert', 'tls_key', 'ice_servers'],
   keyboard: ['layout'],
   audio: ['output', 'mic', 'background', 'echo_cancellation', 'noise_suppression', 'auto_gain_control'],
+  viewer: ['title', 'icon'],
 };
-const ROOT_KEYS = ['display', 'stream', 'server', 'keyboard', 'audio', 'desktop', 'backend'];
+const ROOT_KEYS = ['display', 'stream', 'server', 'keyboard', 'audio', 'viewer', 'desktop', 'backend'];
 const BITRATE_KEYS = ['min', 'start', 'max'];
 const AUDIO_BOOLEAN_PATHS = new Set(['audio.echo_cancellation', 'audio.noise_suppression', 'audio.auto_gain_control']);
 const RESOLUTION = /^([0-9]+)x([0-9]+)$/;
@@ -373,6 +375,16 @@ const validators = {
   'audio.echo_cancellation': booleanValue,
   'audio.noise_suppression': booleanValue,
   'audio.auto_gain_control': booleanValue,
+  'viewer.title': (value: unknown, path: string) => {
+    const title = textValue(value, path);
+    if (title.length > 120 || /[\u0000-\u001f\u007f]/.test(title)) wrong(path, value, 'a title of at most 120 characters without control characters');
+    return title;
+  },
+  'viewer.icon': (value: unknown, path: string) => {
+    const icon = textValue(value, path);
+    if (!/\.(svg|png|ico|webp)$/i.test(icon)) wrong(path, value, 'a path to an .svg, .png, .ico or .webp file');
+    return expandUser(icon);
+  },
   backend: backendValue,
 } satisfies Record<string, Validator>;
 const validatorFor: Record<string, Validator> = validators;
@@ -395,6 +407,8 @@ const assign: Record<string, (settings: ConfigSettings, value: unknown, path: st
   'audio.echo_cancellation': (settings, value, path) => { settings.audio.echo_cancellation = validators['audio.echo_cancellation'](value, path); },
   'audio.noise_suppression': (settings, value, path) => { settings.audio.noise_suppression = validators['audio.noise_suppression'](value, path); },
   'audio.auto_gain_control': (settings, value, path) => { settings.audio.auto_gain_control = validators['audio.auto_gain_control'](value, path); },
+  'viewer.title': (settings, value, path) => { settings.viewer.title = validators['viewer.title'](value, path); },
+  'viewer.icon': (settings, value, path) => { settings.viewer.icon = validators['viewer.icon'](value, path); },
 };
 
 export function loadConfig(path?: string): [ConfigSettings, string | null, Set<string>] {
@@ -406,6 +420,7 @@ export function loadConfig(path?: string): [ConfigSettings, string | null, Set<s
     server: { port: 8080, bind: '127.0.0.1', public: null, allow_origin: null, tls_cert: null, tls_key: null, ice_servers: null },
     keyboard: { layout: 'us' },
     audio: { output: 'auto', mic: 'on-demand', background: 'continue', echo_cancellation: true, noise_suppression: true, auto_gain_control: true },
+    viewer: { title: null, icon: null },
     desktop: 'xfce',
   };
   const present = new Set<string>();
@@ -474,6 +489,8 @@ export function applyTo(args: Record<string, unknown>, settings: ConfigSettings,
     ['echo-cancellation', 'SCREEN_RELAY_AUDIO_ECHO_CANCELLATION', 'audio.echo_cancellation', settings.audio.echo_cancellation],
     ['noise-suppression', 'SCREEN_RELAY_AUDIO_NOISE_SUPPRESSION', 'audio.noise_suppression', settings.audio.noise_suppression],
     ['auto-gain-control', 'SCREEN_RELAY_AUDIO_AUTO_GAIN_CONTROL', 'audio.auto_gain_control', settings.audio.auto_gain_control],
+    ['viewerTitle', 'SCREEN_RELAY_VIEWER_TITLE', 'viewer.title', settings.viewer.title],
+    ['viewerIcon', 'SCREEN_RELAY_VIEWER_ICON', 'viewer.icon', settings.viewer.icon],
   ];
   const resolved: Mapping = {};
   const errors: Failure[] = [];
