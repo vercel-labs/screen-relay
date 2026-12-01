@@ -34,6 +34,8 @@ Precedence, highest first:
 | `audio.echo_cancellation` | `true` | `true` or `false`; a browser microphone default the viewer can change | `SCREEN_RELAY_AUDIO_ECHO_CANCELLATION` |
 | `audio.noise_suppression` | `true` | `true` or `false`; a browser microphone default the viewer can change | `SCREEN_RELAY_AUDIO_NOISE_SUPPRESSION` |
 | `audio.auto_gain_control` | `true` | `true` or `false`; a browser microphone default the viewer can change | `SCREEN_RELAY_AUDIO_AUTO_GAIN_CONTROL` |
+| `viewer.title` | `screen-relay` | text, at most 120 characters; the viewer page's title | `SCREEN_RELAY_VIEWER_TITLE` |
+| `viewer.icon` | none | path to an `.svg`, `.png`, `.ico` or `.webp` file, at most 64 KiB; the viewer page's icon | `SCREEN_RELAY_VIEWER_ICON` |
 | `backend` | Linux: `x11` when the engine has it, else `wayland` or `android`. macOS: `macos`. Windows: `windows` | `x11`, `wayland`, `android`, `macos` or `windows`; `--backend` overrides it | `SCREEN_RELAY_BACKEND` |
 | `desktop` | `xfce` (x11), `foot` (wayland), or `none` (android) | `xfce`, `none`, or a desktop command; defaults to `none` with `--display`; ignored on `android`, macOS and Windows, which start no desktop | `SCREEN_RELAY_DESKTOP` |
 
