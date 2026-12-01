@@ -13,6 +13,7 @@ enum class SurfaceFitState : uint8_t {
   clamped_even,
   scaled_axis_limit,
   scaled_level_budget,
+  scaled_requested,
   rejected,
 };
 
@@ -23,6 +24,7 @@ inline const char* surfaceFitStateName(SurfaceFitState state) {
     case SurfaceFitState::clamped_even: return "clamped_even";
     case SurfaceFitState::scaled_axis_limit: return "scaled_axis_limit";
     case SurfaceFitState::scaled_level_budget: return "scaled_level_budget";
+    case SurfaceFitState::scaled_requested: return "scaled_requested";
     case SurfaceFitState::rejected: return "rejected";
   }
   return "unknown";
@@ -46,11 +48,14 @@ struct SurfaceBudget {
   uint64_t max_macroblocks_per_sec = level52_max_macroblocks_per_sec;
   unsigned fps = 60;
   uint8_t max_h264_level_idc = level52_idc;
+  /** Largest stream-to-source size ratio, in (0, 1]; below 1 the stream is downscaled even when the source fits. */
+  double max_scale = 1.0;
 
   /** Returns the default H.264 Level 5.2 surface budget for the requested stream frame rate. */
-  static constexpr SurfaceBudget forFps(unsigned target_fps) {
+  static constexpr SurfaceBudget forFps(unsigned target_fps, double scale = 1.0) {
     SurfaceBudget budget;
     budget.fps = target_fps ? target_fps : 60u;
+    budget.max_scale = scale > 0.0 && scale < 1.0 ? scale : 1.0;
     return budget;
   }
 };
@@ -152,7 +157,8 @@ inline SurfacePlan planSurface(int source_width, int source_height, const Surfac
     return plan;
   };
 
-  if (fitsSurfaceBudget(even_w, even_h, budget)) {
+  const double requested = budget.max_scale > 0.0 && budget.max_scale < 1.0 ? budget.max_scale : 1.0;
+  if (requested == 1.0 && fitsSurfaceBudget(even_w, even_h, budget)) {
     const SurfaceFitState state = (even_w == source_width && even_h == source_height)
         ? SurfaceFitState::native
         : SurfaceFitState::clamped_even;
@@ -164,15 +170,19 @@ inline SurfacePlan planSurface(int source_width, int source_height, const Surfac
   const bool level_exceeded = even_mb > budget.max_macroblocks ||
                               even_mbps > budget.max_macroblocks_per_sec ||
                               h264LevelIdc(even_w, even_h, safe_fps) > budget.max_h264_level_idc;
-  const SurfaceFitState scaled_state = level_exceeded
+  const bool source_over_budget = !fitsSurfaceBudget(even_w, even_h, budget);
+  SurfaceFitState scaled_state = level_exceeded
       ? SurfaceFitState::scaled_level_budget
       : SurfaceFitState::scaled_axis_limit;
+  if (requested < 1.0 && !source_over_budget) scaled_state = SurfaceFitState::scaled_requested;
 
   if (mode == SurfaceScaleMode::power_of_two) {
     for (unsigned shift = 1; shift <= 8; ++shift) {
       const int w = (source_width >> shift) & ~1;
       const int h = (source_height >> shift) & ~1;
       if (w < min_frame_width || h < min_frame_height) return plan;
+      // Power-of-two backends round a requested scale down to the next shift: 1 / 2^shift <= requested.
+      if (double(1u << shift) * requested < 1.0 - 1e-9) continue;
       if (fitsSurfaceBudget(w, h, budget)) {
         return finalize(scaled_state, w, h, shift);
       }
@@ -184,7 +194,7 @@ inline SurfacePlan planSurface(int source_width, int source_height, const Surfac
   const uint64_t effective_max_mb = std::min(budget.max_macroblocks, budget.max_macroblocks_per_sec / uint64_t(safe_fps));
   if (!effective_max_mb) return plan;
 
-  double scale = 1.0;
+  double scale = requested;
   if (source_width > axis_cap) scale = std::min(scale, double(axis_cap) / double(source_width));
   if (source_height > axis_cap) scale = std::min(scale, double(axis_cap) / double(source_height));
   const double pixel_budget = double(effective_max_mb) * 256.0;

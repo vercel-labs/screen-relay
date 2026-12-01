@@ -35,6 +35,7 @@ export type SessionArgs = HostArgs & {
   bind?: string;
   resolution: string;
   fps: number;
+  streamScale?: number;
   bitrateMin: number;
   bitrateStart: number;
   bitrateMax: number;
@@ -446,6 +447,7 @@ export class Session {
     const bind = this.args.bind || '127.0.0.1';
     let token: string | null = null;
     const engineCommand = [engine, '--bind', bind, '--port', String(this.args.port), '--fps', String(this.args.fps), '--bitrate-min', String(this.args.bitrateMin), '--bitrate-start', String(this.args.bitrateStart), '--bitrate-max', String(this.args.bitrateMax)];
+    if (this.args.streamScale !== undefined && this.args.streamScale < 1) engineCommand.push('--stream-scale', String(this.args.streamScale));
     engineCommand.push('--backend', backend);
     if (this.args.encoder && this.args.encoder !== 'auto') engineCommand.push('--encoder', this.args.encoder);
     const iceServersFile = this.args['ice-servers-file'] ?? join(this.dir, 'ice-servers');

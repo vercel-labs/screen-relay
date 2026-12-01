@@ -146,6 +146,34 @@ int main() {
             "odd dimensions must clamp even");
   }
   {
+    const auto p = planSurface(5120, 2160, SurfaceBudget::forFps(60, 0.5), SurfaceScaleMode::exact);
+    require(p.state == SurfaceFitState::scaled_level_budget || p.state == SurfaceFitState::scaled_axis_limit,
+            "5K2K over the axis limit keeps its budget state when also scaled on request");
+    require(p.stream_width == 2560 && p.stream_height == 1080, "5120x2160 at scale 0.5 must stream 2560x1080");
+  }
+  {
+    const auto p = planSurface(3024, 1964, SurfaceBudget::forFps(60, 0.5), SurfaceScaleMode::exact);
+    require(p.state == SurfaceFitState::scaled_requested && p.scaled(), "a requested scale must scale a display that fits");
+    require(p.stream_width == 1512 && p.stream_height == 982, "Retina 3024x1964 at scale 0.5 must stream 1512x982");
+  }
+  {
+    const auto p = planSurface(3840, 2160, SurfaceBudget::forFps(60, 1.0), SurfaceScaleMode::exact);
+    require(p.state == SurfaceFitState::native && !p.scaled(), "scale 1 must leave a fitting display native");
+    const auto clamped = SurfaceBudget::forFps(60, 1.5);
+    require(clamped.max_scale == 1.0, "a scale above 1 must not upscale");
+  }
+  {
+    const auto p = planSurface(6016, 3384, SurfaceBudget::forFps(60, 0.25), SurfaceScaleMode::exact);
+    require(p.stream_width == 1504 && p.stream_height == 846, "6K at scale 0.25 must stream 1504x846");
+  }
+  {
+    const auto win = planSurface(3840, 2160, SurfaceBudget::forFps(60, 0.5), SurfaceScaleMode::power_of_two);
+    require(win.ok() && win.shift == 1 && win.stream_width == 1920 && win.stream_height == 1080,
+            "power-of-two backends must shift once for scale 0.5");
+    const auto rounded = planSurface(3840, 2160, SurfaceBudget::forFps(60, 0.75), SurfaceScaleMode::power_of_two);
+    require(rounded.ok() && rounded.shift == 1, "power-of-two backends round 0.75 down to a single shift");
+  }
+  {
     const auto p = planSurface(5120, 1440, SurfaceBudget::forFps(60), SurfaceScaleMode::exact);
     require(p.state == SurfaceFitState::scaled_axis_limit && p.stream_width == 4096 && p.stream_height == 1152,
             "5120x1440 ultrawide must scale to 4096 axis limit");
