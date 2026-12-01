@@ -167,10 +167,11 @@ class ScaledCaptureSource final : public CaptureSource {
 
 /** Wraps source with ScaledCaptureSource only when its dimensions exceed the H.264 Level 5.2 budget for fps. */
 inline std::unique_ptr<CaptureSource> fitCaptureSourceToBudget(std::unique_ptr<CaptureSource> source,
-                                                               unsigned fps, SurfacePlan* out_plan = nullptr) {
+                                                               unsigned fps, SurfacePlan* out_plan = nullptr,
+                                                               double scale = 1.0) {
   if (!source) throw std::runtime_error("capture source unavailable");
   const auto dims = source->dimensions();
-  const SurfaceBudget budget = SurfaceBudget::forFps(fps);
+  const SurfaceBudget budget = SurfaceBudget::forFps(fps, scale);
   const SurfacePlan plan = planSurface(dims.first, dims.second, budget, SurfaceScaleMode::exact);
   if (out_plan) *out_plan = plan;
   if (!plan.ok()) {
