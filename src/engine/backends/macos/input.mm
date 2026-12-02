@@ -24,6 +24,10 @@ namespace {
 constexpr CGEventTapLocation eventTap = kCGHIDEventTap;
 /// Sign that turns a positive relay notch into a line step down or right; flip it if the VM scrolls backwards.
 constexpr int scrollSign = -1;
+/// Pixels one wheel notch scrolls. A posted line event gets none of the acceleration macOS gives a
+/// real wheel, and most apps scroll about ten pixels a line, so a line a notch crawled and three
+/// still dragged. A notch on Windows scrolls three lines, about a hundred pixels.
+constexpr int pixelsPerNotch = 100;
 /// Points of cursor travel still counted as the same click position.
 constexpr double clickSlop = 5;
 /// Modifier flag a held key contributes to every posted event.
@@ -237,10 +241,10 @@ class MacInput final : public InputBackend {
     send(mouseEvent(type, position, button, count, state));
   }
   void applyScroll(unsigned axis, int notches, CGEventFlags state) {
-    const int32_t amount = scrollSign * notches;
+    const int32_t amount = scrollSign * notches * pixelsPerNotch;
     CGEventRef event = axis == 0
-        ? CGEventCreateScrollWheelEvent2(source, kCGScrollEventUnitLine, 1, amount, 0, 0)
-        : CGEventCreateScrollWheelEvent2(source, kCGScrollEventUnitLine, 2, 0, amount, 0);
+        ? CGEventCreateScrollWheelEvent2(source, kCGScrollEventUnitPixel, 1, amount, 0, 0)
+        : CGEventCreateScrollWheelEvent2(source, kCGScrollEventUnitPixel, 2, 0, amount, 0);
     send(withFlags(event, state));
   }
   void applyLocks(CGEventFlags state) {
