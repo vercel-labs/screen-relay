@@ -13,20 +13,22 @@ export type ConfigSettings = {
   stream: { fps: number; bitrate: { min: number; start: number; max: number } };
   server: { port: number; bind: string; public: string | null; allow_origin: string | null; tls_cert: string | null; tls_key: string | null };
   keyboard: { layout: string };
+  viewer: { title: string | null; icon: string | null };
   desktop: string;
   backend?: string;
 };
 
 type Mapping = Record<string, unknown>;
-type ConfigSection = 'display' | 'stream' | 'server' | 'keyboard';
+type ConfigSection = 'display' | 'stream' | 'server' | 'keyboard' | 'viewer';
 
 const SECTIONS: Record<ConfigSection, readonly string[]> = {
   display: ['resolution', 'compositor'],
   stream: ['fps', 'bitrate'],
   server: ['port', 'bind', 'public', 'allow_origin', 'tls_cert', 'tls_key'],
   keyboard: ['layout'],
+  viewer: ['title', 'icon'],
 };
-const ROOT_KEYS = ['display', 'stream', 'server', 'keyboard', 'desktop', 'backend'];
+const ROOT_KEYS = ['display', 'stream', 'server', 'keyboard', 'viewer', 'desktop', 'backend'];
 const BITRATE_KEYS = ['min', 'start', 'max'];
 const RESOLUTION = /^([0-9]+)x([0-9]+)$/;
 const BITRATE = /^([0-9]+)([kM]?)$/;
@@ -241,6 +243,16 @@ const validators = {
     }
     return layout;
   },
+  'viewer.title': (value: unknown, path: string) => {
+    const title = textValue(value, path);
+    if (title.length > 120 || /[\u0000-\u001f\u007f]/.test(title)) wrong(path, value, 'a title of at most 120 characters without control characters');
+    return title;
+  },
+  'viewer.icon': (value: unknown, path: string) => {
+    const icon = textValue(value, path);
+    if (!/\.(svg|png|ico|webp)$/i.test(icon)) wrong(path, value, 'a path to an .svg, .png, .ico or .webp file');
+    return expandUser(icon);
+  },
   backend: backendValue,
 } satisfies Record<string, Validator>;
 const validatorFor: Record<string, Validator> = validators;
@@ -255,6 +267,8 @@ const assign: Record<string, (settings: ConfigSettings, value: unknown, path: st
   'server.tls_cert': (settings, value, path) => { settings.server.tls_cert = validators['server.tls_cert'](value, path); },
   'server.tls_key': (settings, value, path) => { settings.server.tls_key = validators['server.tls_key'](value, path); },
   'keyboard.layout': (settings, value, path) => { settings.keyboard.layout = validators['keyboard.layout'](value, path); },
+  'viewer.title': (settings, value, path) => { settings.viewer.title = validators['viewer.title'](value, path); },
+  'viewer.icon': (settings, value, path) => { settings.viewer.icon = validators['viewer.icon'](value, path); },
 };
 
 export function loadConfig(path?: string): [ConfigSettings, string | null, Set<string>] {
@@ -265,6 +279,7 @@ export function loadConfig(path?: string): [ConfigSettings, string | null, Set<s
     stream: { fps: 60, bitrate: { min: 1000000, start: 8000000, max: 40000000 } },
     server: { port: 8080, bind: '127.0.0.1', public: null, allow_origin: null, tls_cert: null, tls_key: null },
     keyboard: { layout: 'us' },
+    viewer: { title: null, icon: null },
     desktop: 'xfce',
   };
   const present = new Set<string>();
@@ -325,6 +340,8 @@ export function applyTo(args: Record<string, unknown>, settings: ConfigSettings,
     ['bitrateStart', 'SCREEN_RELAY_BITRATE_START', 'stream.bitrate.start', settings.stream.bitrate.start],
     ['bitrateMax', 'SCREEN_RELAY_BITRATE_MAX', 'stream.bitrate.max', settings.stream.bitrate.max],
     ['keyboardLayout', 'SCREEN_RELAY_KEYBOARD_LAYOUT', 'keyboard.layout', settings.keyboard.layout],
+    ['viewerTitle', 'SCREEN_RELAY_VIEWER_TITLE', 'viewer.title', settings.viewer.title],
+    ['viewerIcon', 'SCREEN_RELAY_VIEWER_ICON', 'viewer.icon', settings.viewer.icon],
   ];
   const resolved: Mapping = {};
   const errors: Failure[] = [];

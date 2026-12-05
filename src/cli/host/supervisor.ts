@@ -9,6 +9,7 @@ import { screenResolution } from '../format.js';
 import { Failure, nextFor, sessionCommand } from '../output.js';
 import { engineDirectory, HostArgs, isLinux, LAUNCHER_DIR, run, spawnCleared, which } from './common.js';
 import { cleanupWaylandRuntime, identity, SessionData, sweep, tail, writeSession } from './state.js';
+import { brandedViewer } from './viewer.js';
 import { engineEnvironment, engineWorkingDirectory } from './windows.js';
 
 export const BACKEND_PROGRAMS = {
@@ -43,6 +44,8 @@ export type SessionArgs = HostArgs & {
   'tls-key'?: string;
   keyboardLayout?: string;
   compositor?: string;
+  viewerTitle?: string;
+  viewerIcon?: string;
 };
 
 type EngineTarget = { url: string; token?: string | null; certificate?: string | null; connect?: string | null };
@@ -343,7 +346,11 @@ export class Session {
     const engineCommand = [engine, '--bind', bind, '--port', String(this.args.port), '--fps', String(this.args.fps), '--bitrate-min', String(this.args.bitrateMin), '--bitrate-start', String(this.args.bitrateStart), '--bitrate-max', String(this.args.bitrateMax)];
     engineCommand.push('--backend', backend);
     const viewer = join(LAUNCHER_DIR, '..', 'viewer');
-    if (!existsSync(join(dirname(engine), 'viewer')) && existsSync(join(viewer, 'viewer.js'))) engineCommand.push('--viewer-dir', viewer);
+    const engineViewer = join(dirname(engine), 'viewer');
+    if (this.args.viewerTitle || this.args.viewerIcon) {
+      const source = existsSync(join(engineViewer, 'viewer.js')) ? engineViewer : viewer;
+      engineCommand.push('--viewer-dir', brandedViewer(source, this.dir, this.args.viewerTitle, this.args.viewerIcon));
+    } else if (!existsSync(engineViewer) && existsSync(join(viewer, 'viewer.js'))) engineCommand.push('--viewer-dir', viewer);
     if (this.args.output) engineCommand.push('--output', this.args.output);
     if (bind !== '127.0.0.1' || this.args.public || this.args['allow-origin'] || attaches(backend)) {
       token = randomBytes(32).toString('hex');
