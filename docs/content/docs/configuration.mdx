@@ -81,6 +81,7 @@ nano ~/.config/screen-relay/config.yaml
 | `display.resolution` | `1280x720` | The desktop size as `WIDTHxHEIGHT`, both even. Width 320 to 16384, height 240 to 16384. Ignored with `--display` and on macOS and Windows, which use the existing screen's size. | None | `SCREEN_RELAY_RESOLUTION` |
 | `display.compositor` | `auto` | `auto`, `on`, or `off`. Whether the XFCE desktop that screen-relay starts runs its compositor, which draws window shadows and transparency and repaints at most 60 times a second. `auto` turns it off when `stream.fps` is above 60. Ignored with `--display` and for any other desktop. | None | `SCREEN_RELAY_COMPOSITOR` |
 | `stream.fps` | `60` | Whole number from 10 to 120 | None | `SCREEN_RELAY_FPS` |
+| `stream.scale` | `1` | Number from 0.1 to 1. Streams the screen at this fraction of its size, so `0.5` streams a 5120x2160 display at 2560x1080. Use it to match a HiDPI display's scaling or to save bandwidth. The H.264 Level 5.2 limit still applies. Screenshots ignore it. | None | `SCREEN_RELAY_STREAM_SCALE` |
 | `stream.bitrate.min` | `1M` | 250000 to 100000000, as a whole number or with a `k` (thousand) or `M` (million) suffix. No higher than `start`. | None | `SCREEN_RELAY_BITRATE_MIN` |
 | `stream.bitrate.start` | `8M` | Same values as `min`. The stream adjusts between `min` and `max` from here. | None | `SCREEN_RELAY_BITRATE_START` |
 | `stream.bitrate.max` | `40M` | Same values as `min`. No lower than `start`. | None | `SCREEN_RELAY_BITRATE_MAX` |

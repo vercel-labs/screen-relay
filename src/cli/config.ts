@@ -10,7 +10,7 @@ export const COMPOSITORS = ['auto', 'on', 'off'] as const;
 
 export type ConfigSettings = {
   display: { resolution: string; compositor: (typeof COMPOSITORS)[number] };
-  stream: { fps: number; bitrate: { min: number; start: number; max: number } };
+  stream: { fps: number; scale: number; bitrate: { min: number; start: number; max: number } };
   server: { port: number; bind: string; public: string | null; allow_origin: string | null; tls_cert: string | null; tls_key: string | null };
   keyboard: { layout: string };
   desktop: string;
@@ -22,7 +22,7 @@ type ConfigSection = 'display' | 'stream' | 'server' | 'keyboard';
 
 const SECTIONS: Record<ConfigSection, readonly string[]> = {
   display: ['resolution', 'compositor'],
-  stream: ['fps', 'bitrate'],
+  stream: ['fps', 'scale', 'bitrate'],
   server: ['port', 'bind', 'public', 'allow_origin', 'tls_cert', 'tls_key'],
   keyboard: ['layout'],
 };
@@ -114,6 +114,16 @@ function integer(value: unknown, path: string, low: number, high: number): numbe
   if (typeof value !== 'bigint') wrong(path, value, 'an integer');
   if (value < BigInt(low) || value > BigInt(high)) outOfRange(path, value, low, high);
   return Number(value);
+}
+
+function fraction(value: unknown, path: string, low: number, high: number): number {
+  const number = typeof value === 'number' ? value
+    : typeof value === 'bigint' ? Number(value)
+    : typeof value === 'string' && /^(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)$/.test(value.trim()) ? Number(value)
+    : NaN;
+  if (!Number.isFinite(number)) wrong(path, value, 'a number');
+  if (number < low || number > high) outOfRange(path, value, low, high);
+  return number;
 }
 
 function textValue(value: unknown, path: string): string {
@@ -220,6 +230,7 @@ const validators = {
   'display.resolution': resolution,
   'display.compositor': compositorValue,
   'stream.fps': (value, path) => integer(value, path, 10, 120),
+  'stream.scale': (value, path) => fraction(value, path, 0.1, 1),
   'server.port': (value, path) => integer(value, path, 1, 65535),
   'server.bind': textValue,
   'server.public': (value: unknown, path: string) => {
@@ -248,6 +259,7 @@ const assign: Record<string, (settings: ConfigSettings, value: unknown, path: st
   'display.resolution': (settings, value, path) => { settings.display.resolution = validators['display.resolution'](value, path); },
   'display.compositor': (settings, value, path) => { settings.display.compositor = validators['display.compositor'](value, path); },
   'stream.fps': (settings, value, path) => { settings.stream.fps = validators['stream.fps'](value, path); },
+  'stream.scale': (settings, value, path) => { settings.stream.scale = validators['stream.scale'](value, path); },
   'server.port': (settings, value, path) => { settings.server.port = validators['server.port'](value, path); },
   'server.bind': (settings, value, path) => { settings.server.bind = validators['server.bind'](value, path); },
   'server.public': (settings, value, path) => { settings.server.public = validators['server.public'](value, path); },
@@ -262,7 +274,7 @@ export function loadConfig(path?: string): [ConfigSettings, string | null, Set<s
   let loadedSource = source;
   const settings: ConfigSettings = {
     display: { resolution: '1280x720', compositor: 'auto' },
-    stream: { fps: 60, bitrate: { min: 1000000, start: 8000000, max: 40000000 } },
+    stream: { fps: 60, scale: 1, bitrate: { min: 1000000, start: 8000000, max: 40000000 } },
     server: { port: 8080, bind: '127.0.0.1', public: null, allow_origin: null, tls_cert: null, tls_key: null },
     keyboard: { layout: 'us' },
     desktop: 'xfce',
@@ -321,6 +333,7 @@ export function applyTo(args: Record<string, unknown>, settings: ConfigSettings,
     ['resolution', 'SCREEN_RELAY_RESOLUTION', 'display.resolution', settings.display.resolution],
     ['compositor', 'SCREEN_RELAY_COMPOSITOR', 'display.compositor', settings.display.compositor],
     ['fps', 'SCREEN_RELAY_FPS', 'stream.fps', settings.stream.fps],
+    ['streamScale', 'SCREEN_RELAY_STREAM_SCALE', 'stream.scale', settings.stream.scale],
     ['bitrateMin', 'SCREEN_RELAY_BITRATE_MIN', 'stream.bitrate.min', settings.stream.bitrate.min],
     ['bitrateStart', 'SCREEN_RELAY_BITRATE_START', 'stream.bitrate.start', settings.stream.bitrate.start],
     ['bitrateMax', 'SCREEN_RELAY_BITRATE_MAX', 'stream.bitrate.max', settings.stream.bitrate.max],

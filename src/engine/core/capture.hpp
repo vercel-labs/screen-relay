@@ -30,6 +30,8 @@ struct CaptureStats {
 struct CaptureSettings {
   unsigned fps;
   uint64_t min_bitrate, start_bitrate, max_bitrate;
+  /** Stream size as a fraction of the captured size, in (0, 1]; the H.264 level budget still applies. */
+  double stream_scale = 1.0;
 };
 
 class CaptureEncoder {

@@ -75,6 +75,7 @@ export async function cmdUp(args: Args): Promise<number> {
       timeout,
       resolution: String(args.resolution),
       fps: Number(args.fps),
+      streamScale: args.streamScale === undefined ? undefined : Number(args.streamScale),
       bitrateMin: Number(args.bitrateMin),
       bitrateStart: Number(args.bitrateStart),
       bitrateMax: Number(args.bitrateMax),

@@ -16,6 +16,7 @@ Precedence, highest first:
 | `display.resolution` | `1280x720` | `WIDTHxHEIGHT`; even width `320..16384`, even height `240..16384` | `SCREEN_RELAY_RESOLUTION` |
 | `display.compositor` | `auto` | `auto`, `on` or `off`, for the XFCE desktop screen-relay starts; `auto` turns the compositor off when `stream.fps` is above 60 | `SCREEN_RELAY_COMPOSITOR` |
 | `stream.fps` | `60` | `10..120` | `SCREEN_RELAY_FPS` |
+| `stream.scale` | `1` | `0.1..1`; streams at that fraction of the screen size, within the H.264 Level 5.2 limit; screenshots ignore it | `SCREEN_RELAY_STREAM_SCALE` |
 | `stream.bitrate.min` | `1M` | Bits per second, `250000..100000000`; a `k` or `M` suffix is 1000-based | `SCREEN_RELAY_BITRATE_MIN` |
 | `stream.bitrate.start` | `8M` | As above | `SCREEN_RELAY_BITRATE_START` |
 | `stream.bitrate.max` | `40M` | As above; require min <= start <= max | `SCREEN_RELAY_BITRATE_MAX` |

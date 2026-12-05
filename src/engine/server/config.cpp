@@ -2,6 +2,7 @@
 #include "backend.hpp"
 #include <algorithm>
 #include <charconv>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -295,12 +296,14 @@ bool parseConfig(int argc, char** argv, Config& config) {
     if (option == "--help") {
       std::cout << "Usage: relay-engine [--bind ADDRESS] [--port PORT] [--viewer-dir DIR]\n"
                    "  [--backend NAME] [--output NAME] [--check]\n"
-                   "  [--fps N] [--bitrate-min BPS] [--bitrate-start BPS] [--bitrate-max BPS]\n"
+                   "  [--fps N] [--stream-scale S] [--bitrate-min BPS] [--bitrate-start BPS] [--bitrate-max BPS]\n"
                    "  [--token-file FILE [--public-origin https://HOST[:PORT]]\n"
                    "    [--allow-origin ORIGIN[,...]]]\n"
                    "  [--tls-cert FILE --tls-key FILE | --behind-tls-proxy]\n"
                    "  [--insecure-local: unauthenticated, isolated development network only]\n"
-                   "FPS is 10 to 120; bitrates are 250000 to 100000000 bits per second with\n"
+                   "FPS is 10 to 120. --stream-scale streams at that fraction of the captured size,\n"
+                   "0.1 to 1 (default 1), within the H.264 level 5.2 limit; screenshots ignore it.\n"
+                   "Bitrates are 250000 to 100000000 bits per second with\n"
                    "min <= start <= max. Non-loopback --bind needs --token-file;\n"
                    "--public-origin also needs TLS or --behind-tls-proxy.\n"
                    "A browser request must come from the public origin, or from a loopback origin\n"
@@ -330,6 +333,12 @@ bool parseConfig(int argc, char** argv, Config& config) {
       if (!unsignedNumber(value, fps) || fps < 10 || fps > 120)
         throw std::runtime_error("FPS must be an integer from 10 to 120");
       config.fps = unsigned(fps);
+    } else if (option == "--stream-scale") {
+      char* end = nullptr;
+      const double scale = std::strtod(value.c_str(), &end);
+      if (value.empty() || !end || *end || !(scale >= 0.1 && scale <= 1.0))
+        throw std::runtime_error("Stream scale must be a number from 0.1 to 1");
+      config.stream_scale = scale;
     } else if (option == "--bitrate-min") config.bitrate_min = bitrate(value);
     else if (option == "--bitrate-start") config.bitrate_start = bitrate(value);
     else if (option == "--bitrate-max") config.bitrate_max = bitrate(value);
