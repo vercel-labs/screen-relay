@@ -269,7 +269,7 @@ export async function ensureSetup(args: Args): Promise<string[]> {
   let backends: Backend[] = requested ? [requested] : [];
   if (!requested) {
     const compiled = compiledBackends();
-    if (compiled.length) backends = [compiled.includes('x11') ? 'x11' : 'wayland'];
+    if (compiled.length) backends = [compiled.includes('x11') ? 'x11' : compiled.includes('wayland') ? 'wayland' : 'android'];
     else if (args.display || !interactive(args)) backends = ['x11'];
     else {
       const running = process.env.WAYLAND_DISPLAY || process.env.DISPLAY;
@@ -308,7 +308,7 @@ export async function cmdInstall(args: Args): Promise<number> {
   const request: Request = { backends, desktop: args.desktop ?? (present.has('desktop') ? settings.desktop : undefined) };
   const label = await setUp(request, args) ? 'Installed' : 'Unchanged';
   const install = { backends: compiledBackends(), engine: findEngine() };
-  const start = ['screen-relay up -d', ...(chosen === 'wayland' ? ['--backend wayland'] : []), ...(request.desktop ? [`--desktop ${quote(request.desktop)}`] : [])].join(' ');
+  const start = ['screen-relay up -d', ...(chosen === 'wayland' || chosen === 'android' ? [`--backend ${chosen}`] : []), ...(request.desktop && chosen !== 'android' ? [`--desktop ${quote(request.desktop)}`] : [])].join(' ');
   emit(args, { install, outcome: label.toLowerCase() }, [
     receipt(label, install.backends.join(', '), args),
     row('Engine', install.engine, args),

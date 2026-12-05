@@ -126,14 +126,14 @@ export async function cmdDoctor(args: HostArgs): Promise<number> {
       check('config', false, error.message, error.hint);
     }
     const requestedBackend = process.env.SCREEN_RELAY_BACKEND ?? configuredBackend;
-    let backend: 'x11' | 'wayland' | 'macos' | 'windows';
+    let backend: 'x11' | 'wayland' | 'macos' | 'windows' | 'android';
     let backendResolved = true;
     try {
       backend = resolveBackend(requestedBackend);
     } catch (error) {
       if (!(error instanceof Failure)) throw error;
       backendResolved = check('backend', false, error.message, error.hint);
-      backend = requestedBackend === 'x11' || requestedBackend === 'wayland' ? requestedBackend : 'x11';
+      backend = requestedBackend === 'x11' || requestedBackend === 'wayland' || requestedBackend === 'android' ? requestedBackend : 'x11';
     }
     const x11 = backend === 'x11';
     check('user', true, windows ? userInfo().username : root ? 'root' : `uid ${process.getuid?.() ?? -1}`);

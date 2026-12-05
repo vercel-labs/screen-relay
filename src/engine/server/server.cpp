@@ -322,8 +322,9 @@ int Server::deferInput(lws* wsi, InputStatus status, size_t applied, size_t post
   { std::lock_guard<std::mutex> lock(reply_mutex); input_replies.push_back(reply); }
   input->fence(std::make_shared<ReplyFence>(wake, [reply, posted](bool complete, size_t dropped) {
     if (!complete) {
+      const size_t completed = dropped < posted ? posted - dropped : 0;
       reply->status = HTTP_STATUS_CONFLICT;
-      reply->body = "{\"error\":\"busy\",\"applied\":" + std::to_string(posted - dropped) + "}";
+      reply->body = "{\"error\":\"busy\",\"applied\":" + std::to_string(completed) + "}";
     }
     reply->ready.store(true, std::memory_order_release);
   }));

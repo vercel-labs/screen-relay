@@ -11,7 +11,7 @@ import { emit, Failure, formatReady, formatStarted, formatStatus, formatStopped,
 import { COMPONENTS, HostArgs, requireHost, spawnCleared, which } from './common.js';
 import { alive, cleanupWaylandRuntime, lock, readSession, reap, stateDir, tail, writeSession } from './state.js';
 import { ensureSetup } from './setup.js';
-import { attaches, connectHost, desktopEnv, Session } from './supervisor.js';
+import { attaches, compiledBackends, connectHost, desktopEnv, Session } from './supervisor.js';
 import { startWatcher } from './watcher.js';
 import { killTree } from './windows.js';
 
@@ -31,10 +31,15 @@ export async function cmdUp(args: Args): Promise<number> {
     throw new Failure('invalid_input', `--display is not supported on ${attachedHost}`, `Remove --display; screen-relay attaches to the current display on ${attachedHost}.`);
   }
   const [settings, , present] = loadConfig(typeof args.config === 'string' && args.config ? args.config : undefined);
-  const warnings = (args.display || attachedHost) && present.has('display.resolution')
+  const explicitBackend = args.backend ?? process.env.SCREEN_RELAY_BACKEND ?? settings.backend;
+  const androidBackend = !attachedHost && (explicitBackend === 'android' ||
+    (!explicitBackend && !args.display && compiledBackends().length === 1 && compiledBackends()[0] === 'android'));
+  const warnings = (args.display || attachedHost || androidBackend) && present.has('display.resolution')
     ? [{ reason: 'display_resolution_ignored', message: attachedHost
       ? `display.resolution is ignored on ${attachedHost}; the existing display size is used`
-      : 'display.resolution is ignored with --display; the existing display size is used' }] : [];
+      : androidBackend
+        ? 'display.resolution is ignored with the android backend; set RELAY_ANDROID_SIZE instead'
+        : 'display.resolution is ignored with --display; the existing display size is used' }] : [];
   for (const warning of warnings) printWarning(warning.message, args);
   applyTo(args, settings, present);
   const port = Number(args.port ?? 8080);

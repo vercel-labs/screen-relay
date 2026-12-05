@@ -195,10 +195,10 @@ test('the compositor setting defaults to auto and accepts only auto, on or off',
 });
 
 test('backend from the config file accepts supported names and reports invalid ones', () => {
-  for (const backend of ['x11', 'wayland', 'macos']) {
+  for (const backend of ['x11', 'wayland', 'macos', 'windows', 'android']) {
     assert.equal(config.loadConfig(write(`backend: ${backend}\n`))[0].backend, backend);
   }
-  assert.throws(() => config.loadConfig(write('backend: mir\n')), /backend.*x11 or wayland or macos/);
+  assert.throws(() => config.loadConfig(write('backend: mir\n')), /backend.*x11 or wayland or macos or windows or android/);
 });
 
 test('doctor reports an invalid SCREEN_RELAY_BACKEND as a failed check', { skip: process.platform !== 'linux' }, () => {

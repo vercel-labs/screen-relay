@@ -8,9 +8,11 @@ PLATFORM_PKGS = openssl
 endif
 BACKENDS ?= x11
 HAS_WAYLAND = $(filter wayland,$(BACKENDS))
-AVAILABLE_BACKENDS = x11 wayland windows macos
+HAS_ANDROID = $(filter android,$(BACKENDS))
+AVAILABLE_BACKENDS = x11 wayland windows macos android
 BACKEND_PKGS_x11 = x11 xext xdamage xfixes xtst
 BACKEND_DIR_x11 = linux/x11
+BACKEND_DIR_android = linux/android
 BACKEND_PKGS_wayland = wayland-client xkbcommon
 BACKEND_DIR_wayland = linux/wayland
 BACKEND_DIR_windows = windows
@@ -43,7 +45,7 @@ ENGINE_SRCS = $(CORE_SRCS) $(wildcard src/engine/server/*.cpp) $(BACKEND_SRCS)
 HEADERS = $(wildcard src/engine/*/*.hpp src/engine/backends/linux/*.hpp) $(foreach dir,$(BACKEND_DIRS),$(wildcard src/engine/backends/$(dir)/*.hpp))
 
 WAYLAND_PROTOCOLS = wlr-data-control-unstable-v1 wlr-screencopy-unstable-v1 wlr-virtual-pointer-unstable-v1 virtual-keyboard-unstable-v1
-.PHONY: all deps install test test-color test-flow test-capture-bucket test-cpu-budget test-surface-budget test-png-fit test-input test-backend test-server test-keymap test-macos-keys clean FORCE
+.PHONY: all deps install test test-color test-flow test-capture-bucket test-cpu-budget test-surface-budget test-png-fit test-input test-backend test-server test-keymap test-android test-macos-keys clean FORCE
 all: relay-engine
 
 ifeq ($(HAS_WAYLAND),wayland)
@@ -166,6 +168,13 @@ build/keymap-test: tests/unit/keymap-test.cpp src/engine/backends/linux/wayland/
 test-keymap: build/keymap-test
 	./build/keymap-test
 
+build/android-test: tests/unit/android-test.cpp src/engine/backends/linux/android/android.hpp src/engine/backends/linux/android/capture.cpp src/engine/backends/linux/android/input.cpp src/engine/core/input.cpp src/engine/core/input.hpp src/engine/core/capture-source.hpp src/engine/core/wait.hpp src/engine/core/wait.cpp
+	mkdir -p build
+	$(CXX) -Isrc/engine $(CXXFLAGS) tests/unit/android-test.cpp src/engine/backends/linux/android/capture.cpp src/engine/backends/linux/android/input.cpp src/engine/core/input.cpp src/engine/core/wait.cpp -o $@
+
+test-android: build/android-test
+	./build/android-test
+
 build/macos-keys-test: tests/unit/macos-keys-test.cpp src/engine/backends/macos/keys.hpp src/engine/backends/linux/keycodes.hpp
 	mkdir -p build
 	$(CXX) -Isrc/engine $(CXXFLAGS) tests/unit/macos-keys-test.cpp -o $@ -framework Carbon -framework CoreFoundation
@@ -173,7 +182,7 @@ build/macos-keys-test: tests/unit/macos-keys-test.cpp src/engine/backends/macos/
 test-macos-keys: build/macos-keys-test
 	./build/macos-keys-test
 
-test: test-color test-flow test-capture-bucket test-cpu-budget test-surface-budget test-png-fit test-input test-backend test-server $(if $(HAS_WAYLAND),test-keymap) $(if $(filter macos,$(BACKENDS)),test-macos-keys)
+test: test-color test-flow test-capture-bucket test-cpu-budget test-surface-budget test-png-fit test-input test-backend test-server $(if $(HAS_WAYLAND),test-keymap) $(if $(HAS_ANDROID),test-android) $(if $(filter macos,$(BACKENDS)),test-macos-keys)
 
 clean:
 	rm -rf build relay-engine

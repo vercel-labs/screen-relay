@@ -27,10 +27,10 @@ screen-relay up -d --name demo --port 8084
 | `-d`, `--detach` | Run in the background. Otherwise, Ctrl+C stops the session. |
 | `--config FILE` | YAML config. Default: `SCREEN_RELAY_CONFIG`, then `${XDG_CONFIG_HOME:-~/.config}/screen-relay/config.yaml` if present. |
 | `--port N` | Listen port, 1 to 65535. Default `8080`. |
-| `--desktop CMD` | `xfce`, `none`, or a command. Default: `xfce` on X11, `foot` on Wayland, or `none` when attaching. Always `none` on macOS and Windows. |
-| `--display DISPLAY` | Attach to an existing display at its size: `:0` (X display) or `wayland-1` (Wayland socket) on Linux. Not supported on macOS or Windows. |
-| `--backend x11\|wayland\|macos\|windows` | On Linux, default `x11` when available, else `wayland`. Without a configured backend, a display without a colon selects Wayland. On macOS, `macos`. On Windows, `windows`. |
-| `--output NAME` | Wayland output name, a macOS display ID, or a Windows display name such as `'\\.\DISPLAY2'`. Default: first output, the main display on macOS, or the primary display on Windows. Not valid on X11. |
+| `--desktop CMD` | `xfce`, `none`, or a command. Default: `xfce` on X11, `foot` on Wayland, or `none` when attaching. Always `none` on `android`, macOS, and Windows. |
+| `--display DISPLAY` | Attach to an existing display at its size: `:0` (X display) or `wayland-1` (Wayland socket) on Linux. Not supported on `android`, macOS, or Windows. |
+| `--backend x11\|wayland\|android\|macos\|windows` | On Linux, default `x11` when available, else `wayland` or `android`. Without a configured backend, a display without a colon selects Wayland. On macOS, `macos`. On Windows, `windows`. |
+| `--output NAME` | Wayland output name, a macOS display ID, or a Windows display name such as `'\\.\DISPLAY2'`. Default: first output, the main display on macOS, or the primary display on Windows. Not valid on X11 or Android. |
 | `--public URL` | HTTPS origin. Does not change the listen address. Generates a token. Requires a TLS proxy unless direct TLS is configured. |
 | `--allow-origin ORIGINS` | Comma-separated exact origins for browser WebSocket connections, in addition to the `--public` origin or loopback. This does not enable cross-origin browser HTTP access. Use lowercase `https://HOST[:PORT]` for any host, or `http://localhost[:PORT]` and `http://127.0.0.1[:PORT]` for a page served on the machine itself. No wildcards. Generates a token. Env: `SCREEN_RELAY_ALLOW_ORIGIN`. See [Browser origins](/docs/remote-access#browser-origins). |
 | `--tls-cert FILE`, `--tls-key FILE` | Serve TLS directly. Both are required. |
@@ -47,7 +47,7 @@ screen-relay up -d --name demo --port 8084
 - Treat viewer URLs containing `#token=` and JSON tokens as secrets.
 - See [Configuration](/docs/configuration) and [Remote access](/docs/remote-access).
 
-For backend-specific usage, see [X11](/docs/linux), [Wayland](/docs/linux), and [macOS](/docs/macos).
+For backend-specific usage, see [X11](/docs/linux), [Wayland](/docs/linux), [Android](/docs/linux#android), [macOS](/docs/macos), and [Windows](/docs/windows).
 
 ### down
 
@@ -122,7 +122,7 @@ screen-relay install --backend wayland --yes
 
 | Option | Meaning |
 | --- | --- |
-| `--backend BACKEND` | Backend to set up: `x11`, `wayland`, or `all` on Linux; `macos` on macOS; `windows` on Windows, the only value there. Default: `x11` on Linux, `macos` on macOS. Also read from `SCREEN_RELAY_BACKEND` and the config file's `backend` key. |
+| `--backend BACKEND` | Backend to set up: `x11`, `wayland`, `android`, or `all` (X11 and Wayland) on Linux; `macos` on macOS; `windows` on Windows, the only value there. Default: `x11` on Linux, `macos` on macOS. Also read from `SCREEN_RELAY_BACKEND` and the config file's `backend` key. |
 | `--desktop COMMAND` | Same values as `up --desktop`. With the default `xfce` on x11, the XFCE packages are installed. With `none` or another command, they are skipped. |
 | `--config FILE` | Read `backend` and `desktop` from this config file. |
 | `--yes`, `-y` | Install packages without asking. Required when there is no terminal. |

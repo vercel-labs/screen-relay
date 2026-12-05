@@ -47,13 +47,13 @@ jobs:
       - name: Install Wayland build dependencies
         if: matrix.runner == 'ubuntu-24.04'
         run: sudo apt-get install -y --no-install-recommends libwayland-dev libwayland-bin wayland-protocols libxkbcommon-dev
-      - run: make -j"$(nproc)" BACKENDS="x11 wayland" relay-engine
+      - run: make -j"$(nproc)" BACKENDS="x11 wayland android" relay-engine
         if: matrix.runner == 'ubuntu-24.04'
-      - run: make -j"$(nproc)" relay-engine
+      - run: make -j"$(nproc)" BACKENDS="x11 android" relay-engine
         if: matrix.runner == 'ubuntu-24.04-arm'
-      - run: make BACKENDS="x11 wayland" test
+      - run: make BACKENDS="x11 wayland android" test
         if: matrix.runner == 'ubuntu-24.04'
-      - run: make test
+      - run: make BACKENDS="x11 android" test
         if: matrix.runner == 'ubuntu-24.04-arm'
 
   windows:

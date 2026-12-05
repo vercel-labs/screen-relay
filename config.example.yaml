@@ -30,8 +30,8 @@ keyboard:
   # Layout name such as us, de or fr, or a comma-separated list. Linux only.
   layout: us
 
-# Linux only. xfce, none, or a command. Default: xfce (x11) or foot (wayland), or none with --display.
+# Linux only (x11 and wayland). xfce, none, or a command. Default: xfce (x11), foot (wayland), or none with --display or android.
 # desktop: xfce
 
-# x11, wayland, macos, or windows. Default: x11 when the engine has it, else wayland; macos on macOS; windows on Windows.
+# x11, wayland, android, macos, or windows. Default: x11 when the engine has it, else wayland or android; macos on macOS; windows on Windows.
 # backend: x11

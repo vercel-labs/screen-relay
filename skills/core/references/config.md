@@ -26,8 +26,8 @@ Precedence, highest first:
 | `server.tls_cert` | none | Certificate file; `server.tls_key` must be set too | `SCREEN_RELAY_TLS_CERT` |
 | `server.tls_key` | none | Private key file | `SCREEN_RELAY_TLS_KEY` |
 | `keyboard.layout` | `us` | Comma-separated XKB layout such as `fr,us` | `SCREEN_RELAY_KEYBOARD_LAYOUT` |
-| `backend` | Linux: `x11` when the engine has it, else `wayland`. macOS: `macos`. Windows: `windows` | `x11`, `wayland`, `macos` or `windows`; `--backend` overrides it | `SCREEN_RELAY_BACKEND` |
-| `desktop` | `xfce` (x11) or `foot` (wayland) | `xfce`, `none`, or a desktop command; defaults to `none` with `--display`; ignored on macOS and Windows, which start no desktop | `SCREEN_RELAY_DESKTOP` |
+| `backend` | Linux: `x11` when the engine has it, else `wayland` or `android`. macOS: `macos`. Windows: `windows` | `x11`, `wayland`, `android`, `macos` or `windows`; `--backend` overrides it | `SCREEN_RELAY_BACKEND` |
+| `desktop` | `xfce` (x11), `foot` (wayland), or `none` (android) | `xfce`, `none`, or a desktop command; defaults to `none` with `--display`; ignored on `android`, macOS and Windows, which start no desktop | `SCREEN_RELAY_DESKTOP` |
 
 Example:
 
@@ -46,4 +46,4 @@ keyboard:
   layout: us
 ```
 
-There is no live reload or resize. Run `screen-relay down`, edit the file, then run `screen-relay up -d`. With `--display`, `display.resolution` is ignored and `up` uses the existing display's size, with a warning. macOS ignores `display.resolution` the same way. Client commands use `SCREEN_RELAY_URL` and `SCREEN_RELAY_TOKEN_FILE` instead of the config file.
+There is no live reload or resize. Run `screen-relay down`, edit the file, then run `screen-relay up -d`. With `--display`, `display.resolution` is ignored and `up` uses the existing display's size, with a warning. `android` (which uses `RELAY_ANDROID_SIZE`), macOS and Windows ignore `display.resolution` the same way. Client commands use `SCREEN_RELAY_URL` and `SCREEN_RELAY_TOKEN_FILE` instead of the config file.
