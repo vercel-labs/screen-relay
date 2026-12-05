@@ -1,4 +1,5 @@
 #include "core/capture-source.hpp"
+#include "core/native-options.hpp"
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
 #include <X11/extensions/Xdamage.h>
@@ -191,7 +192,7 @@ class X11CaptureSource final : public CaptureSource {
 };
 }
 namespace x11 {
-bool initializeNativeBackend(const std::string&, unsigned) {
+bool initializeNativeBackend(const NativeOptions&) {
   static std::once_flag once;
   static bool initialized = false;
   std::call_once(once, [] { initialized = XInitThreads() != 0; });

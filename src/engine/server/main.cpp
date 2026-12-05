@@ -25,7 +25,15 @@ int main(int argc, char** argv) {
     if (!relay::parseConfig(argc, argv, config)) return 0;
   } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 2; }
   const auto& backend = relay::backendFor(config.backend);
-  if (!backend.initialize(config.output, config.fps)) { std::cerr << "Native backend initialization failed\n"; return 1; }
+  relay::NativeOptions native;
+  native.output = config.output;
+  native.fps = config.fps;
+  native.virtual_display = config.virtual_display;
+  native.virtual_spec.width = int(config.virtual_width);
+  native.virtual_spec.height = int(config.virtual_height);
+  native.virtual_spec.scale = int(config.virtual_scale);
+  native.virtual_spec.main = config.virtual_display_main;
+  if (!backend.initialize(native)) { std::cerr << "Native backend initialization failed\n"; return 1; }
   if (config.check) return 0;
   std::signal(SIGINT, signalStop); std::signal(SIGTERM, signalStop);
   relay::Server s(config);

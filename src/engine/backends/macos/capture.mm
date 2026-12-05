@@ -8,6 +8,7 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstring>
+#include <iostream>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -112,7 +113,20 @@ class SharedCapture {
   void stop() {
     @autoreleasepool {
       if (timer) { dispatch_source_cancel(timer); timer = nil; }
-      if (started) { started = false; [stream stopCaptureWithCompletionHandler:nil]; }
+      if (stream) {
+        dispatch_semaphore_t completed = dispatch_semaphore_create(0);
+        [stream stopCaptureWithCompletionHandler:^(NSError* error) {
+          (void)error;
+          dispatch_semaphore_signal(completed);
+        }];
+        if (dispatch_semaphore_wait(completed, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) != 0)
+          std::cerr << "Timed out stopping screen capture\n";
+        if (output) [stream removeStreamOutput:output type:SCStreamOutputTypeScreen error:nil];
+      }
+      // Wait for an in-flight sample callback and the cancelled display timer before the buffers are released.
+      if (queue) dispatch_sync(queue, ^{});
+      stream = nil;
+      output = nil;
     }
   }
   bool failed() const {
@@ -173,7 +187,6 @@ class SharedCapture {
         throw std::runtime_error("Timed out starting screen capture");
       }
       if (result->error) throw std::runtime_error(errorMessage(result->error, "Starting screen capture"));
-      started = true;
       timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, queue);
       std::weak_ptr<CaptureState> weak = state;
       dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), NSEC_PER_SEC, NSEC_PER_SEC / 10);
@@ -187,7 +200,6 @@ class SharedCapture {
   RelayCaptureOutput* output = nil;
   dispatch_queue_t queue = nil;
   dispatch_source_t timer = nil;
-  bool started = false;
 };
 
 /// Provides frames and damage notifications to one capture consumer.
