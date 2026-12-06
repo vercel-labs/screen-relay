@@ -118,6 +118,8 @@ nano ~/.config/screen-relay/config.yaml
 | `audio.echo_cancellation` | `true` | `true` or `false`. A browser microphone default that each viewer can change locally. | `--echo-cancellation` / `--no-echo-cancellation` | `SCREEN_RELAY_AUDIO_ECHO_CANCELLATION` (`true` or `false`) |
 | `audio.noise_suppression` | `true` | `true` or `false`. A browser microphone default that each viewer can change locally. | `--noise-suppression` / `--no-noise-suppression` | `SCREEN_RELAY_AUDIO_NOISE_SUPPRESSION` (`true` or `false`) |
 | `audio.auto_gain_control` | `true` | `true` or `false`. A browser microphone default that each viewer can change locally. | `--auto-gain-control` / `--no-auto-gain-control` | `SCREEN_RELAY_AUDIO_AUTO_GAIN_CONTROL` (`true` or `false`) |
+| `viewer.title` | `screen-relay` | Text of at most 120 characters. The viewer page's title, such as the machine's name, so its browser tab is easy to tell apart. | None | `SCREEN_RELAY_VIEWER_TITLE` |
+| `viewer.icon` | None | Path to an `.svg`, `.png`, `.ico` or `.webp` file of at most 64 KiB, used as the viewer page's icon. | None | `SCREEN_RELAY_VIEWER_ICON` |
 | `backend` | `x11` when the engine includes it, else `wayland`; `macos` on macOS; `windows` on Windows | `x11`, `wayland`, `macos`, or `windows`. See [X11](/docs/linux), [Wayland](/docs/linux), [macOS](/docs/macos), and [Windows](/docs/windows). | `--backend` | `SCREEN_RELAY_BACKEND` |
 | `desktop` | `xfce` on X11, `foot` on Wayland, or `none` with `--display`. Ignored on macOS and Windows, which start no desktop. | `xfce`, `none`, or a command. See [X11](/docs/linux) and [Wayland](/docs/linux). | `--desktop` | `SCREEN_RELAY_DESKTOP` |
 

@@ -350,3 +350,27 @@ test('audio flags override the environment, which overrides the YAML block', () 
     else process.env.SCREEN_RELAY_AUDIO_ECHO_CANCELLATION = previous.echo;
   }
 });
+
+test('loads viewer.title and viewer.icon and rejects bad values', () => {
+  const [settings] = config.loadConfig(write('viewer:\n  title: framework\n  icon: ~/icons/framework.svg\n'));
+  assert.equal(settings.viewer.title, 'framework');
+  assert.match(settings.viewer.icon, /icons\/framework\.svg$/);
+  assert.doesNotMatch(settings.viewer.icon, /^~/);
+  assert.equal(config.loadConfig(write('{}\n'))[0].viewer.title, null);
+  assert.throws(() => config.loadConfig(write('viewer:\n  icon: icon.gif\n')), /viewer\.icon/);
+  assert.throws(() => config.loadConfig(write(`viewer:\n  title: "${'x'.repeat(121)}"\n`)), /viewer\.title/);
+});
+
+test('applies SCREEN_RELAY_VIEWER_TITLE over the config file', () => {
+  const [settings, , present] = config.loadConfig(write('viewer:\n  title: from-config\n'));
+  const previous = process.env.SCREEN_RELAY_VIEWER_TITLE;
+  try {
+    process.env.SCREEN_RELAY_VIEWER_TITLE = 'from-env';
+    const args = {};
+    config.applyTo(args, settings, present);
+    assert.equal(args.viewerTitle, 'from-env');
+  } finally {
+    if (previous === undefined) delete process.env.SCREEN_RELAY_VIEWER_TITLE;
+    else process.env.SCREEN_RELAY_VIEWER_TITLE = previous;
+  }
+});
