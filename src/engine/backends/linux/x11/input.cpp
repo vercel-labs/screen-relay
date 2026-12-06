@@ -18,7 +18,7 @@ namespace {
 constexpr size_t spareCount = 16;
 /// Minimum time between tapping a spare keycode and rebinding it.
 constexpr std::chrono::milliseconds spareReuse(50);
-/// Minimum time between two keyboard mapping changes, so clients refresh their keysym cache first.
+/// Time between binding a spare keycode and tapping it, so clients refresh their keysym cache first.
 constexpr std::chrono::milliseconds spareBind(12);
 using TimePoint = std::chrono::steady_clock::time_point;
 KeySym textKeysym(uint32_t codepoint) {
@@ -42,7 +42,7 @@ class X11Input final : public InputBackend {
   std::set<KeyCode> modifiers;
   std::vector<Spare> spares;
   std::set<unsigned> held;
-  TimePoint bound{}, lastTap{};
+  TimePoint lastTap{};
   mutable std::mutex mutex;
   std::condition_variable wake;
   InputQueue queue;
@@ -216,15 +216,14 @@ class X11Input final : public InputBackend {
     }
   }
   void bind(Spare& spare, KeySym symbol) {
-    pace(bound + spareBind);
     std::vector<KeySym> symbols(size_t(columns), symbol);
     XChangeKeyboardMapping(display, spare.code, columns, symbols.data(), 1);
+    XSync(display, False);
     spare.symbol = symbol;
-    bound = std::chrono::steady_clock::now();
+    pace(std::chrono::steady_clock::now() + spareBind);
   }
   void restoreSpares() {
     for (auto& spare : spares) unbind(spare);
-    bound = std::chrono::steady_clock::now();
   }
   void unbind(Spare& spare) {
     if (spare.symbol == NoSymbol) return;
