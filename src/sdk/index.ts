@@ -2,28 +2,36 @@ import { writeFile } from 'node:fs/promises';
 import { request as httpRequest } from 'node:http';
 import { request as httpsRequest, type RequestOptions } from 'node:https';
 import { plan, type Plan } from './transport.js';
+import { AudioLink, MAX_RECORD_MS, decodeAudio, monoDurationMs, play, record, type AudioStream } from './audio.js';
+import { closeError, decodeMessage, openSocket } from './socket.js';
 import {
   RelayError, networkError, responseError, baseUrl, integer, encodeInput, encodeInputBatch, comboEvents, textEvents,
-  batches, parseMessage, socketTarget, CLOSE_TAKEN, CLOSE_BUSY, MAX_CLIPBOARD_BYTES, MAX_INPUT_BATCH, MAX_INPUT_PENDING,
+  batches, MAX_CLIPBOARD_BYTES, MAX_INPUT_BATCH, MAX_INPUT_PENDING,
   type InputEvent,
 } from '../protocol/index.js';
 
 export { RelayError, ERROR_REASONS } from '../protocol/index.js';
 export type { ErrorClass, ErrorReason, ErrorOptions, NextCommand } from '../protocol/index.js';
+export type { AudioStream, PcmChunk } from './audio.js';
 export type { InputEvent };
 export type Input = InputEvent;
-/** Connection settings. `url` is the engine origin (default `http://127.0.0.1:8080`), `token` is the 64-character session token that remote hosts require, and `timeout` is in milliseconds (default 10000). `ca` trusts a CA bundle and still checks the URL host name; `certificate` pins one exact server certificate and skips the host name check. */
+/** Connection settings. `url` is the engine origin (default `http://127.0.0.1:8080`), `token` is the 64-character session token that remote hosts require, and `timeout` is in milliseconds (default 10000). `ca` trusts a CA bundle and still checks the URL host name; `certificate` pins one exact server certificate and skips the host name check. WebSocket sessions and the audio helpers reject `ca`, `certificate`, and `connect`. */
 export interface ClientOptions { url?: string; token?: string; timeout?: number; ca?: string; certificate?: string; connect?: string; signal?: AbortSignal }
 export type Options = ClientOptions;
+/** Track selection for `connect()`. `audio: true` opens a PCM16 audio session; `viewOnly` makes it read-only. The SDK does not receive video, so `video` may only be `false`. */
+export interface ConnectOptions extends ClientOptions { audio?: boolean; video?: boolean; viewOnly?: boolean }
 export interface InputResult { events: number }
 export type Status = Record<string, unknown>;
+/** What the desktop can do with audio. `sample_rate` is 48000. */
+export interface AudioInfo { output: boolean; microphone: boolean; mic_demand: boolean; loopback_mix: boolean; codecs: ('opus' | 'pcm-s16le')[]; sample_rate: number }
 export interface Capabilities {
   version: number; backend: string; width: number; height: number; fps: number;
   input: { keyboard: boolean; pointer: boolean; buttons: boolean; wheel: boolean };
   screenshot: string; control: string; wayland: boolean; max_input_pending: number;
   input_endpoint: string; max_input_batch: number;
   cursor: boolean; audio: boolean; clipboard: boolean; resize: boolean; ime: boolean;
-  clipboard_endpoint?: string; max_clipboard_bytes?: number;
+  encoder?: string; hardware_encoder?: boolean; encoder_state?: string; rtc?: boolean; ice_servers?: number; transfer_tier?: string;
+  clipboard_endpoint?: string; max_clipboard_bytes?: number; audio_info?: AudioInfo;
 }
 /** Sends each call as its own request. Coordinates are fractions of the screen from 0 to 1, and `screenshot` resolves to PNG bytes. */
 export interface Client {
@@ -40,6 +48,10 @@ export interface Client {
   clipboard(): Promise<string>;
   /** Replaces the desktop clipboard with text of up to 256 KiB of UTF-8; an empty string clears it. */
   setClipboard(text: string): Promise<void>;
+  /** Records desktop audio for 1 to 600000 ms over a read-only tap and resolves with a 48 kHz stereo 16-bit WAV; silence is written as zero samples. */
+  recordAudio(options: { durationMs: number; signal?: AbortSignal }): Promise<Uint8Array>;
+  /** Plays a 16-bit PCM WAV at 48 kHz, or raw mono 48 kHz PCM with `format: 'pcm-s16le'`, into the session microphone and resolves after it has played. It owns input while it runs. */
+  injectAudio(data: Uint8Array, options?: { format?: 'wav' | 'pcm-s16le'; signal?: AbortSignal }): Promise<{ durationMs: number }>;
 }
 /** A control connection that owns input until `close()`, or until a viewer takes control, which rejects with `control_taken`. `input` sends one raw event. */
 export interface Session {
@@ -50,6 +62,8 @@ export interface Session {
   input(event: InputEvent): Promise<void>;
   close(): void;
 }
+/** An audio session from `connect({ audio: true })`. Unless it is view-only, it owns input, so `input()` and `audio.write()` work side by side until `close()` or until a viewer takes control (`control_taken`). `input` resolves once the event is sent. */
+export type AudioSession = Omit<Session, 'surface'> & { audio: AudioStream };
 
 function target({ url = 'http://127.0.0.1:8080', timeout = 10000, token, ca, certificate, connect, signal }: ClientOptions) {
   if (ca && certificate) throw new RelayError('invalid_option', 'Pass ca or certificate, not both.');
@@ -308,17 +322,62 @@ export function createClient(options: ClientOptions = {}): Client {
       const result = await request<{ length: unknown }>(server, '/clipboard', false, body);
       if (result?.length !== body.length) throw new RelayError('protocol_error', 'Invalid clipboard result');
     },
+    async recordAudio(options) {
+      const durationMs = integer(options?.durationMs as number, 1, MAX_RECORD_MS, 'durationMs');
+      const link = await AudioLink.open(withSignal(server, options.signal), true);
+      try { return await record(link, durationMs); } finally { link.close(); }
+    },
+    async injectAudio(data, { format, signal } = {}) {
+      const pcm = decodeAudio(data, format);
+      const link = await AudioLink.open(withSignal(server, signal), false);
+      try { await play(link, pcm); } finally { link.close(); }
+      return { durationMs: monoDurationMs(pcm) };
+    },
   };
 }
 
-export async function connect(options: ClientOptions = {}): Promise<Session> {
+function withSignal(server: Server, signal?: AbortSignal): Server {
+  if (!signal) return server;
+  return { ...server, signal: server.signal ? AbortSignal.any([server.signal, signal]) : signal };
+}
+
+/** Opens a session. Without `audio: true` it is the input-only control session; with it, a PCM16 audio session that also owns input unless `viewOnly` is set. */
+export function connect(options?: ConnectOptions & { audio?: false }): Promise<Session>;
+export function connect(options: ConnectOptions & { audio: true }): Promise<AudioSession>;
+export function connect(options?: ConnectOptions): Promise<Session | AudioSession>;
+export async function connect(options: ConnectOptions = {}): Promise<Session | AudioSession> {
+  const { audio, video, viewOnly, ...rest } = options;
+  if (video === true) throw new RelayError('invalid_option', 'The Node SDK does not receive video; leave video unset or false.');
+  if (viewOnly && !audio) throw new RelayError('invalid_option', 'viewOnly requires audio: true.');
+  return audio ? audioSession(rest, Boolean(viewOnly)) : controlSession(rest);
+}
+
+function sessionBase(server: Server, options: ClientOptions, getEnded: () => RelayError | undefined): Pick<Session, 'capabilities' | 'status' | 'screenshot'> {
+  return {
+    capabilities: () => request(server, '/capabilities'),
+    status: () => request(server, '/metrics'),
+    async screenshot(path) {
+      const ended = getEnded();
+      if (ended) throw ended;
+      return screenshot({ ...options, url: server.base.href, timeout: server.timeout, token: server.token }, path);
+    },
+  };
+}
+
+async function audioSession(options: ClientOptions, viewOnly: boolean): Promise<AudioSession> {
   const server = target(options);
-  if (server.ca || server.certificate || server.connect) throw new RelayError('invalid_option', 'Control connections do not support ca, certificate, or connect options.');
-  if (server.signal?.aborted) throw new RelayError('canceled', 'Control connection canceled.');
-  if (typeof WebSocket === 'undefined') throw new RelayError('unsupported_platform', 'Control sessions require Node 22 or newer');
-  const { url, protocols } = socketTarget(server.base, '/control', server.token);
-  const socket = new WebSocket(url, protocols);
-  socket.binaryType = 'arraybuffer';
+  const link = await AudioLink.open(server, viewOnly);
+  return {
+    audio: link.stream(),
+    ...sessionBase(server, options, () => link.ended),
+    input: (event) => link.input(event),
+    close: () => link.close(),
+  };
+}
+
+async function controlSession(options: ClientOptions): Promise<Session> {
+  const server = target(options);
+  const socket = openSocket(server, '/control', 'Control');
   let generation = 0, sequence = 0, closed = false, ready = false, ended: RelayError | undefined;
   const pending = new Map<number, { resolve: () => void; reject: (error: RelayError) => void; timer: ReturnType<typeof setTimeout> }>();
   let resolveReady!: (surface: Session['surface']) => void;
@@ -337,15 +396,10 @@ export async function connect(options: ClientOptions = {}): Promise<Session> {
   const cancel = () => finish(new RelayError('canceled', 'Control connection canceled.'));
   server.signal?.addEventListener('abort', cancel, { once: true });
   socket.addEventListener('error', () => finish(new RelayError('unreachable', 'The connection failed.')));
-  socket.addEventListener('close', ({ code }) => finish(code === CLOSE_TAKEN
-    ? new RelayError('control_taken', 'A viewer took control of the desktop.', { hint: 'Wait for the viewer to release control, then connect again.' })
-    : code === CLOSE_BUSY
-      ? new RelayError('busy', 'Another controller holds control of the desktop.', { hint: 'Wait for it to release control, then connect again.' })
-      : new RelayError('disconnected', 'Control connection closed')));
+  socket.addEventListener('close', ({ code }) => finish(closeError(code, 'Control')));
   socket.addEventListener('message', ({ data }) => {
     try {
-      if (!(data instanceof ArrayBuffer)) throw new Error('Non-binary message');
-      const message = parseMessage(data);
+      const message = decodeMessage(data);
       if (!ready) {
         if (message.type !== 'controlReady') throw new Error('Invalid ready message');
         generation = message.generation;
@@ -366,12 +420,7 @@ export async function connect(options: ClientOptions = {}): Promise<Session> {
   try { surface = await initial; } finally { clearTimeout(timer); }
   return {
     surface,
-    capabilities: () => request(server, '/capabilities'),
-    status: () => request(server, '/metrics'),
-    async screenshot(path) {
-      if (closed) throw ended!;
-      return screenshot({ ...options, url: server.base.href, timeout: server.timeout, token: server.token }, path);
-    },
+    ...sessionBase(server, options, () => ended),
     input(event) {
       if (closed) return Promise.reject(ended!);
       if (pending.size >= MAX_INPUT_PENDING) return Promise.reject(new RelayError('busy', 'Too many pending input requests'));

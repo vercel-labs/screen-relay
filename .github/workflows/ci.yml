@@ -43,7 +43,9 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends build-essential pkg-config \
             libx11-dev libxext-dev libxdamage-dev libxfixes-dev libxtst-dev \
-            libx264-dev libwebsockets-dev libavcodec-dev libavutil-dev libswscale-dev
+            libx264-dev libwebsockets-dev libavcodec-dev libavutil-dev libswscale-dev libopus-dev
+      - name: Install audio build dependencies
+        run: sudo apt-get install -y --no-install-recommends libpulse-dev libswresample-dev pulseaudio
       - name: Install Wayland build dependencies
         if: matrix.runner == 'ubuntu-24.04'
         run: sudo apt-get install -y --no-install-recommends libwayland-dev libwayland-bin wayland-protocols libxkbcommon-dev
@@ -55,6 +57,49 @@ jobs:
         if: matrix.runner == 'ubuntu-24.04'
       - run: make BACKENDS="x11 android" test
         if: matrix.runner == 'ubuntu-24.04-arm'
+
+  engine-rtc:
+    name: Engine (ubuntu-24.04, RTC=1)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config cmake ninja-build \
+            libssl-dev libx11-dev libxext-dev libxdamage-dev libxfixes-dev libxtst-dev \
+            libx264-dev libwebsockets-dev libavcodec-dev libavutil-dev libswscale-dev libopus-dev \
+            libwayland-dev libwayland-bin wayland-protocols libxkbcommon-dev
+      - name: Install audio build dependencies
+        run: sudo apt-get install -y --no-install-recommends libpulse-dev libswresample-dev pulseaudio
+      - name: Cache libdatachannel
+        id: cache-libdatachannel
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/libdatachannel/v0.25.0
+          key: libdatachannel-ubuntu-24.04-v0.25.0-af4d275e6a61
+      - name: Build libdatachannel
+        if: steps.cache-libdatachannel.outputs.cache-hit != 'true'
+        run: |
+          PREFIX="$HOME/.cache/libdatachannel/v0.25.0"
+          git clone --depth 1 --branch v0.25.0 https://github.com/paullouisageneau/libdatachannel.git /tmp/libdatachannel
+          cd /tmp/libdatachannel
+          test "$(git rev-parse HEAD)" = "af4d275e6a61ba3da7ed83dec8d2edb63f51a2bc"
+          git submodule update --init --recursive --depth 1
+          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$PREFIX" \
+            -DNO_WEBSOCKET=ON -DNO_EXAMPLES=ON -DNO_TESTS=ON
+          cmake --build build -j"$(nproc)"
+          cmake --install build
+          rm -rf /tmp/libdatachannel
+      - name: Install cached libdatachannel
+        run: |
+          sudo cp -a "$HOME/.cache/libdatachannel/v0.25.0"/* /usr/local/
+          sudo ldconfig
+      - run: make -j"$(nproc)" RTC=1 BACKENDS="x11 wayland" relay-engine
+      - run: make RTC=1 BACKENDS="x11 wayland" test
 
   windows:
     name: Engine (Windows)
@@ -74,7 +119,7 @@ jobs:
           install: >-
             make diffutils
             mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-pkgconf
-            mingw-w64-ucrt-x86_64-libwebsockets mingw-w64-ucrt-x86_64-x264 mingw-w64-ucrt-x86_64-ffmpeg
+            mingw-w64-ucrt-x86_64-libwebsockets mingw-w64-ucrt-x86_64-x264 mingw-w64-ucrt-x86_64-ffmpeg mingw-w64-ucrt-x86_64-opus
       - run: make -j"$(nproc)" relay-engine
       - run: make test
 
@@ -143,7 +188,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Install build dependencies
-        run: brew install pkgconf x264 libwebsockets ffmpeg
+        run: brew install pkgconf x264 libwebsockets ffmpeg opus
       - run: make -j"$(sysctl -n hw.ncpu)" relay-engine
       - run: make test
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
@@ -181,6 +226,57 @@ jobs:
         run: |
           npm ci --ignore-scripts
           npm run typecheck
+
+  python:
+    name: Python launcher
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: python
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .node-version
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: '0.13.5'
+          enable-cache: false
+          python-version: '3.15'
+      - name: Check that the launcher ships the repository license
+        run: cmp ../LICENSE LICENSE
+      - run: uv run --locked ruff check .
+      - run: uv run --locked ruff format --check .
+      - run: uv run --locked ty check
+      - run: uv run --locked python -m unittest discover -s tests -v
+
+  python-windows:
+    name: Python launcher (Windows, Python ${{ matrix.python }})
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.11', '3.15']
+    runs-on: windows-2025
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: python
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .node-version
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: '0.13.5'
+          enable-cache: false
+          python-version: ${{ matrix.python }}
+      - run: uv run --locked python -m unittest discover -s tests -v
 
   smoke:
     name: Install and smoke test
@@ -325,7 +421,7 @@ jobs:
   ci:
     name: CI
     if: always()
-    needs: [version-sync, engine, windows, windows-host, macos, node, smoke, smoke-wayland, smoke-wayland-attach, macos-token-acl, install, image]
+    needs: [version-sync, engine, engine-rtc, windows, windows-host, macos, node, python, python-windows, smoke, smoke-wayland, smoke-wayland-attach, macos-token-acl, install, image]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:

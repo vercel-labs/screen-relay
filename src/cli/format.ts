@@ -33,22 +33,40 @@ export function quote(value: string): string {
   return /^[A-Za-z0-9_./:@=-]+$/.test(value) ? value : `'${value.replaceAll("'", "'\\''")}'`;
 }
 
+export function field(value: unknown): string {
+  if (typeof value !== 'string') {
+    return typeof value === 'number' || typeof value === 'boolean' || typeof value === 'bigint' ? String(value) : '';
+  }
+  return value.replace(/[\t\r\n\u0085\u2028\u2029]+/g, ' ').replace(/[\p{Cc}\p{Bidi_Control}]/gu, '');
+}
+
+export function isCount(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
+
+export function screenResolution(caps: { width?: unknown; height?: unknown } | null): string | undefined {
+  const width = caps?.width, height = caps?.height;
+  return isCount(width) && width > 0 && isCount(height) && height > 0 ? `${width}x${height}` : undefined;
+}
+
 export function row(label: string, value: unknown, args: OutputOptions = {}): string {
   const gutter = theme(args).plain ? '' : ' ';
-  return `${gutter}${label.padEnd(16)}${String(value ?? '')}`;
+  return `${gutter}${field(label).padEnd(16)}${field(value)}`;
 }
 
 export function receipt(label: string, value: unknown, args: OutputOptions = {}): string {
   const style = theme(args);
-  return style.plain ? `${style.primary(label)} ${String(value ?? '')}` : `${style.success} ${style.primary(label.padEnd(16))}${String(value ?? '')}`;
+  const name = field(label), text = field(value);
+  return style.plain ? `${style.primary(name)} ${text}` : `${style.success} ${style.primary(name.padEnd(16))}${text}`;
 }
 
 export function nextStep(benefit: string, command: string, args: OutputOptions = {}): string {
-  return `\n  ${benefit}:\n    ${theme(args).command(command)}`;
+  const instruction = field(command) === command ? theme(args).command(command) : 'Command omitted because it contains nonprinting characters.';
+  return `\n  ${field(benefit)}:\n    ${instruction}`;
 }
 
 export function hintStep(instruction: string, hint: string): string {
-  return `\n  ${instruction}:\n    ${hint}`;
+  return `\n  ${field(instruction)}:\n    ${field(hint)}`;
 }
 
 export function sessionCommand(command: string, name: string): string {

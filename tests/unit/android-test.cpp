@@ -177,7 +177,12 @@ void testHidKeyMapping() {
   require(hidToAndroidKey(0x29) == 111, "Escape should map to AKEYCODE_ESCAPE (111)");
   require(hidToAndroidKey(0x39) == 115, "CapsLock should map to AKEYCODE_CAPS_LOCK (115)");
   require(hidToAndroidKey(0x46) == 120, "PrintScreen should map to AKEYCODE_SYSRQ (120)");
+  require(hidToAndroidKey(0x49) == 124, "Insert should map to AKEYCODE_INSERT (124)");
+  require(hidToAndroidKey(0x4A) == 122, "Home should map to AKEYCODE_MOVE_HOME (122)");
+  require(hidToAndroidKey(0x4B) == 92, "PageUp should map to AKEYCODE_PAGE_UP (92)");
   require(hidToAndroidKey(0x4C) == 112, "Delete should map to AKEYCODE_FORWARD_DEL (112)");
+  require(hidToAndroidKey(0x4D) == 123, "End should map to AKEYCODE_MOVE_END (123)");
+  require(hidToAndroidKey(0x4E) == 93, "PageDown should map to AKEYCODE_PAGE_DOWN (93)");
   require(hidToAndroidKey(0xE0) == 113, "ControlLeft should map to AKEYCODE_CTRL_LEFT (113)");
   require(hidToAndroidKey(0xE1) == 59, "ShiftLeft should map to AKEYCODE_SHIFT_LEFT (59)");
   require(hidToAndroidKey(0xE2) == 57, "AltLeft should map to AKEYCODE_ALT_LEFT (57)");
@@ -439,6 +444,64 @@ void testInputFifoSecurityAndProtocol() {
   }
 }
 
+void testUnsupportedButtons() {
+  TempDir root;
+  ScopedEnv size_env("RELAY_ANDROID_SIZE", "320x240");
+
+  const auto checkFence = [](relay::InputBackend& input, bool expected_applied, size_t expected_dropped, const char* msg) {
+    auto fence = std::make_shared<RecordingFence>();
+    input.fence(fence);
+    require(fence->called && fence->applied == expected_applied && fence->dropped == expected_dropped, msg);
+  };
+
+  const std::string backend_dir = root.path + "/backend";
+  require(::mkdir(backend_dir.c_str(), 0700) == 0, "mkdir backend dir failed");
+  const std::string backend_fifo = backend_dir + "/input.fifo";
+  {
+    ScopedEnv fifo_env("RELAY_ANDROID_INPUT_FIFO", backend_fifo);
+    auto input = relay::android::makeInputBackend();
+    require(input->supportsButton(1) && input->supportsButton(3), "android must support the left and right buttons");
+    require(!input->supportsButton(2), "android must report the middle button as unsupported");
+
+    input->pressButton(2);
+    input->flush();
+    checkFence(*input, false, 1, "middle press must report applied=false with one dropped record");
+    input->releaseButton(2);
+    input->flush();
+    checkFence(*input, false, 1, "middle release must report applied=false with one dropped record");
+    require(::access(backend_fifo.c_str(), F_OK) != 0, "middle button must not create or write the input FIFO");
+  }
+
+  const std::string controller_dir = root.path + "/controller";
+  require(::mkdir(controller_dir.c_str(), 0700) == 0, "mkdir controller dir failed");
+  const std::string controller_fifo = controller_dir + "/input.fifo";
+  {
+    ScopedEnv fifo_env("RELAY_ANDROID_INPUT_FIFO", controller_fifo);
+    relay::InputController controller(relay::android::makeInputBackend());
+    relay::InputEvent middle_down{};
+    middle_down.type = 4;
+    middle_down.code = 2;
+    middle_down.x = 32768;
+    middle_down.y = 32768;
+    relay::InputEvent middle_up = middle_down;
+    middle_up.type = 5;
+    require(controller.apply(middle_down) == relay::InputStatus::unsupported, "controller must refuse a middle press");
+    require(controller.apply(middle_up) == relay::InputStatus::unsupported, "controller must refuse a middle release");
+    require(::access(controller_fifo.c_str(), F_OK) != 0, "refused middle click must not write the input FIFO");
+
+    relay::InputEvent left_down = middle_down;
+    left_down.code = 1;
+    require(controller.apply(left_down) == relay::InputStatus::ok, "controller left press status");
+    relay::InputEvent left_up = middle_up;
+    left_up.code = 1;
+    require(controller.apply(left_up) == relay::InputStatus::ok, "controller left release status");
+    controller.releaseAll();
+    auto fence = std::make_shared<RecordingFence>();
+    controller.fence(fence);
+    require(fence->called && fence->applied && fence->dropped == 0, "left click must still apply cleanly");
+  }
+}
+
 void testCaptureNoProducerAndFps() {
   TempDir root;
   ScopedEnv size_env("RELAY_ANDROID_SIZE", "320x240");
@@ -452,9 +515,13 @@ void testCaptureNoProducerAndFps() {
     const long actual_ns = ts.it_interval.tv_sec * 1000000000L + ts.it_interval.tv_nsec;
     require(actual_ns == expected_ns, label);
   };
+  require(relay::min_fps == 10 && relay::max_fps == 240, "shared FPS bounds must match the 10 to 240 contract");
   assertTimerInterval(10, 100000000L, "10 fps should set 100ms timerfd interval");
   assertTimerInterval(120, 1000000000L / 120L, "120 fps should set 120Hz timerfd interval");
-  assertTimerInterval(5, 1000000000L / 60L, "out-of-range fps should fall back to 60Hz timerfd interval");
+  assertTimerInterval(121, 1000000000L / 121L, "121 fps should set a 121Hz timerfd interval");
+  assertTimerInterval(240, 1000000000L / 240L, "240 fps should set 240Hz timerfd interval");
+  assertTimerInterval(9, 1000000000L / 60L, "fps below the minimum should fall back to 60Hz timerfd interval");
+  assertTimerInterval(241, 1000000000L / 60L, "fps above the maximum should fall back to 60Hz timerfd interval");
 
   require(relay::android::initializeNativeBackend("", 10), "initializeNativeBackend(10) failed");
   auto source = relay::android::makeCaptureSource();
@@ -653,6 +720,7 @@ int main() {
   testHidKeyMapping();
   testSwizzleRgbaToBgra();
   testInputFifoSecurityAndProtocol();
+  testUnsupportedButtons();
   testCaptureNoProducerAndFps();
   testCaptureSocketSecurity();
   testCaptureRoundtripExtraFdsAndReusedMemfd();

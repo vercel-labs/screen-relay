@@ -1,4 +1,15 @@
 #include "backend.hpp"
+#ifdef RELAY_AUDIO
+#if defined(RELAY_BACKEND_x11) || defined(RELAY_BACKEND_wayland)
+#include "backends/linux/audio.hpp"
+#endif
+#ifdef RELAY_BACKEND_macos
+#include "backends/macos/audio.hpp"
+#endif
+#ifdef RELAY_BACKEND_windows
+#include "backends/windows/audio.hpp"
+#endif
+#endif
 #include <stdexcept>
 
 namespace relay {
@@ -44,23 +55,33 @@ std::unique_ptr<ClipboardBackend> makeClipboard(ClipboardChanged changed);
 #endif
 
 namespace {
+#ifdef RELAY_AUDIO
+#define RELAY_AUDIO_FACTORY(factory) factory
+#else
+#define RELAY_AUDIO_FACTORY(factory) nullptr
+#endif
 const Backend backends[] = {
 #ifdef RELAY_BACKEND_x11
-  {"x11", x11::initializeNativeBackend, x11::makeCaptureSource, x11::makeInputBackend, x11::makeClipboard},
+  {"x11", x11::initializeNativeBackend, x11::makeCaptureSource, x11::makeInputBackend, x11::makeClipboard,
+   RELAY_AUDIO_FACTORY(linux_audio::makeAudioBackend)},
 #endif
 #ifdef RELAY_BACKEND_wayland
-  {"wayland", wayland::initializeNativeBackend, wayland::makeCaptureSource, wayland::makeInputBackend, wayland::makeClipboard},
+  {"wayland", wayland::initializeNativeBackend, wayland::makeCaptureSource, wayland::makeInputBackend, wayland::makeClipboard,
+   RELAY_AUDIO_FACTORY(linux_audio::makeAudioBackend)},
 #endif
 #ifdef RELAY_BACKEND_windows
-  {"windows", windows::initializeNativeBackend, windows::makeCaptureSource, windows::makeInputBackend, windows::makeClipboard},
+  {"windows", windows::initializeNativeBackend, windows::makeCaptureSource, windows::makeInputBackend, windows::makeClipboard,
+   RELAY_AUDIO_FACTORY(windows::makeAudioBackend)},
 #endif
 #ifdef RELAY_BACKEND_macos
-  {"macos", macos::initializeNativeBackend, macos::makeCaptureSource, macos::makeInputBackend, macos::makeClipboard},
+  {"macos", macos::initializeNativeBackend, macos::makeCaptureSource, macos::makeInputBackend, macos::makeClipboard,
+   RELAY_AUDIO_FACTORY(macos::makeAudioBackend)},
 #endif
 #ifdef RELAY_BACKEND_android
   {"android", android::initializeNativeBackend, android::makeCaptureSource, android::makeInputBackend, android::makeClipboard},
 #endif
 };
+#undef RELAY_AUDIO_FACTORY
 }
 
 const Backend& defaultBackend() { return backends[0]; }

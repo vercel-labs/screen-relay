@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, renameSync, rmSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { confirm, isCancel, select } from '@clack/prompts';
@@ -7,8 +7,8 @@ import { BACKENDS, loadConfig } from '../config.js';
 import { interactive } from '../mode.js';
 import { count, duration, emit, Failure, nextStep, printWarning, quote, receipt, row } from '../output.js';
 import { theme } from '../theme.js';
-import { engineDirectory, isLinux, LAUNCHER_DIR, requireHost, run, which, type HostArgs } from './common.js';
-import { detectFamily, groupPackages, installCommand, packagesFor, provides } from './packages.js';
+import { engineDirectory, isLinux, LAUNCHER_DIR, pulsePlugin, requireHost, run, which, type HostArgs } from './common.js';
+import { audioSetup, detectFamily, groupPackages, installCommand, installedCheck, packagesFor, provides, readOsRelease, type AudioSetup, type Family } from './packages.js';
 import { claimLock, lockOwnerAlive } from './state.js';
 import { compiledBackends, findEngine, requestedBackend, sessionNeeds } from './supervisor.js';
 import { createPrivateMsys2Root, MSYS2_PATH, MSYS2_ROOT, msys2Failure, msys2Installation, msys2Libraries, msys2Shell, wingetPath } from './windows.js';
@@ -16,13 +16,14 @@ import { createPrivateMsys2Root, MSYS2_PATH, MSYS2_ROOT, msys2Failure, msys2Inst
 type Backend = (typeof BACKENDS)[number];
 type Args = HostArgs & Record<string, any>;
 type Request = { backends: Backend[]; display?: string; desktop?: string; keyboardLayout?: string };
-type Plan = { state: 'ready' | 'needs-build' | 'needs-packages'; backends: Backend[]; build: boolean; groups: string[] };
+type Plan = { state: 'ready' | 'needs-build' | 'needs-packages'; backends: Backend[]; build: boolean; groups: string[]; audio: AudioSetup | 'unsupported' };
 
 const SOURCE = resolve(LAUNCHER_DIR, '..', '..');
-const BREW_PACKAGES = ['pkgconf', 'x264', 'libwebsockets'];
-const MSYS2_PACKAGES = ['make', 'diffutils', 'mingw-w64-ucrt-x86_64-gcc', 'mingw-w64-ucrt-x86_64-pkgconf', 'mingw-w64-ucrt-x86_64-libwebsockets', 'mingw-w64-ucrt-x86_64-x264'];
+const BREW_PACKAGES = ['pkgconf', 'x264', 'libwebsockets', 'opus'];
+const MSYS2_PACKAGES = ['make', 'diffutils', 'mingw-w64-ucrt-x86_64-gcc', 'mingw-w64-ucrt-x86_64-pkgconf', 'mingw-w64-ucrt-x86_64-libwebsockets', 'mingw-w64-ucrt-x86_64-x264', 'mingw-w64-ucrt-x86_64-opus', 'mingw-w64-ucrt-x86_64-ffmpeg'];
 const WINGET_MSYS2 = ['install', '--id', 'MSYS2.MSYS2', '-e', '--silent', '--accept-package-agreements', '--accept-source-agreements'];
 const OPTIONAL_APT = ['glycin-loaders', 'gdk-pixbuf-bin'];
+const PIPEWIRE_AUDIO = "Skipping PulseAudio: PipeWire provides this machine's audio server\n";
 
 /** The environment for MSYS2's shell, which selects the UCRT64 toolchain. */
 function msysEnv(): NodeJS.ProcessEnv {
@@ -48,6 +49,26 @@ function buildable(backends: Backend[]): boolean {
   return run([installation.shell, '-lc', msysCommand(`make -s -C ${quote(shellPath(SOURCE))} BACKENDS=${quote(backends.join(' '))} deps`)], { env: msysEnv() }).status === 0;
 }
 
+/** The Linux package family for this host, or undefined when it is not Linux or the distro is not supported. */
+function linuxFamily(): Family | undefined {
+  if (!isLinux()) return undefined;
+  return detectFamily(readOsRelease());
+}
+
+/** Whether this family's package manager reports the package installed; apt prints a status word to check. */
+function installedProbe(family: Family): (name: string) => boolean {
+  return (name) => {
+    const result = run(installedCheck(family, name));
+    return family === 'apt' ? (result.stdout ?? '').includes('install ok installed') : result.status === 0;
+  };
+}
+
+/** What this host needs for audio beyond the required setup; never part of whether the required setup can run. */
+function hostAudio(): Plan['audio'] {
+  const family = linuxFamily();
+  return family === undefined ? 'unsupported' : audioSetup(family, which('pulseaudio') !== undefined, pulsePlugin() !== null, installedProbe(family));
+}
+
 /** Decides what this machine still needs before it can run the requested backends. The engine is built with every compiled backend, but the desktop packages follow only the requested ones. */
 export function planSetup(request: Request): Plan {
   const compiled = compiledBackends();
@@ -59,7 +80,14 @@ export function planSetup(request: Request): Plan {
   const packages = programs.length > 0 || untrusted || (build && !buildable(backends));
   const xfce = request.backends.includes('x11') && sessionNeeds('x11', request).desktop === 'xfce';
   const groups = ['core', ...backends, ...(xfce ? ['xfce'] : [])];
-  return { state: packages ? 'needs-packages' : build ? 'needs-build' : 'ready', backends, build, groups };
+  return { state: packages ? 'needs-packages' : build ? 'needs-build' : 'ready', backends, build, groups, audio: hostAudio() };
+}
+
+/** What an install or up run should do about audio: install it, skip for PipeWire, ask first, or leave it alone. */
+export function audioAction(state: Plan['state'], audio: Plan['audio'], context: 'install' | 'up', permitted: boolean): 'install' | 'skip-pipewire' | 'ask' | 'none' {
+  if (audio === 'present' || audio === 'unsupported' || (context === 'up' && state === 'ready')) return 'none';
+  if (audio === 'pipewire') return 'skip-pipewire';
+  return permitted ? 'install' : 'ask';
 }
 
 /** Runs a shell command, or argv directly, and reports how long it took; on Windows the shell is MSYS2's. With --json it prints nothing, and a step that is not required only warns when it fails. */
@@ -99,8 +127,30 @@ function elevation(prompt: boolean): string {
   return 'sudo -n ';
 }
 
-/** Names the package manager and the packages in the plan's groups for this machine, and returns the work that installs them. */
-function packageWork(groups: string[], args: Args): { manager: string; packages: string[]; run: () => Promise<void> } {
+/** The prefix for package commands: sudo when needed, with apt's interactive prompts suppressed. */
+function packagePrefix(family: Family, args: Args): string {
+  const elevate = elevation(interactive(args));
+  return family === 'apt' ? `${elevate}env DEBIAN_FRONTEND=noninteractive ` : elevate;
+}
+
+/** Refreshes apt's package lists; a failure warns instead of stopping setup. */
+async function updateLists(prefix: string, args: Args): Promise<void> {
+  await step('Updating package lists', 'Updated package lists', `${prefix}apt-get update`, args, false);
+}
+
+/** Installs the optional PulseAudio packages; a failure warns instead of stopping setup. */
+async function audioStep(family: Family, args: Args, prefix: string): Promise<void> {
+  await step('Installing audio packages', 'Installed audio packages', installCommand(family, groupPackages(family, ['audio']), prefix), args, false);
+}
+
+/** Installs the optional PulseAudio packages on their own, refreshing apt's lists first. */
+async function installAudio(family: Family, args: Args, prefix: string): Promise<void> {
+  if (family === 'apt') await updateLists(prefix, args);
+  await audioStep(family, args, prefix);
+}
+
+/** Names the package manager and the packages in the plan's groups for this machine, and returns the work that installs them and the optional audio step that follows. */
+function packageWork(groups: string[], audio: Plan['audio'], args: Args): { manager: string; packages: string[]; run: () => Promise<void> } {
   if (process.platform === 'darwin') {
     if (!which('brew')) {
       throw new Failure('missing_dependency', 'Homebrew is not installed', `Install it from https://brew.sh, or install ${BREW_PACKAGES.join(', ')} yourself. Then run screen-relay install again.`);
@@ -145,40 +195,42 @@ function packageWork(groups: string[], args: Args): { manager: string; packages:
       },
     };
   }
-  let osRelease = '';
-  try { osRelease = readFileSync('/etc/os-release', 'utf8'); } catch {}
+  const osRelease = readOsRelease();
   const family = detectFamily(osRelease);
   if (!family) {
     throw new Failure('unsupported_platform', 'Automatic setup supports Debian, Ubuntu, Fedora, Arch Linux, and Alpine',
       'Install the build tools and libraries yourself, then run screen-relay install again to build the engine. screen-relay doctor lists what is missing.');
   }
   const packages = groupPackages(family, groups, family === 'apt' ? OPTIONAL_APT : []);
+  const audioPackages = groupPackages(family, ['audio']);
   const x264 = packagesFor(family, ['x264-dev'])[0];
   const install = async () => {
-    const elevate = elevation(interactive(args));
+    const prefix = packagePrefix(family, args);
     const available = (name: string) => /Candidate: [^ (]/.test(run(['apt-cache', 'policy', name], { env: { ...process.env, LC_ALL: 'C' } }).stdout ?? '');
     if (family === 'apt') {
-      await step('Updating package lists', 'Updated package lists', `${elevate}apt-get update`, args, false);
+      await updateLists(prefix, args);
       if (/^ID(_LIKE)?=.*ubuntu/m.test(osRelease) && !available(x264)) {
         const sources = '/etc/apt/sources.list.d/ubuntu.sources';
         if (!existsSync(sources)) throw new Failure('missing_dependency', `${x264} is not available`, 'Enable the Ubuntu universe component, then run `screen-relay install` again.');
         await step('Enabling the Ubuntu universe component', 'Enabled the Ubuntu universe component',
-          `${elevate}sed -i '/^Components:/{/universe/!s/$/ universe/}' ${sources} && ${elevate}apt-get update`, args);
+          `${prefix}sed -i '/^Components:/{/universe/!s/$/ universe/}' ${sources} && ${prefix}apt-get update`, args);
         if (!available(x264)) throw new Failure('missing_dependency', `Cannot install ${x264} after enabling Ubuntu universe`, 'Check the apt sources on this machine.');
       }
       if (groups.includes('xfce')) packages.push(...packagesFor('apt', OPTIONAL_APT).filter((name) => run(['apt-cache', 'show', name]).status === 0));
     }
     if (family === 'dnf') {
-      const query = run(['sh', '-c', `${elevate}dnf -q repoquery --available ${x264}`]);
+      const query = run(['sh', '-c', `${prefix}dnf -q repoquery --available ${x264}`]);
       if (query.status !== 0) throw new Failure('missing_dependency', 'dnf could not query its repositories', 'Fix the repository configuration or network, then run `screen-relay install` again.');
       if (!query.stdout.trim()) {
         throw new Failure('missing_dependency', 'x264 needs RPM Fusion Free on Fedora',
-          `Enable it with ${elevate}dnf -y install https://download1.rpmfusion.org/free/fedora/rpmfusion-free-release-$(rpm -E %fedora).noarch.rpm and run screen-relay install again.`);
+          `Enable it with ${prefix}dnf -y install https://download1.rpmfusion.org/free/fedora/rpmfusion-free-release-$(rpm -E %fedora).noarch.rpm and run screen-relay install again.`);
       }
     }
-    await step('Installing system packages', 'Installed system packages', installCommand(family, packages, family === 'apt' ? `${elevate}env DEBIAN_FRONTEND=noninteractive ` : elevate), args);
+    await step('Installing system packages', 'Installed system packages', installCommand(family, packages, prefix), args);
+    if (audio === 'install') await audioStep(family, args, prefix);
+    else if (audio === 'pipewire' && !args.json) process.stderr.write(PIPEWIRE_AUDIO);
   };
-  return { manager: { apt: 'apt-get', dnf: 'dnf', pacman: 'pacman', apk: 'apk' }[family], packages, run: install };
+  return { manager: { apt: 'apt-get', dnf: 'dnf', pacman: 'pacman', apk: 'apk' }[family], packages: audio === 'install' ? [...packages, ...audioPackages] : packages, run: install };
 }
 
 /** Builds the engine from the source in this install in its own scratch directory, then replaces this version's earlier build. */
@@ -241,6 +293,35 @@ async function answer<T>(prompt: Promise<T | symbol>): Promise<T> {
   return value as T;
 }
 
+/** Whether setup stopped because the user canceled it or the caller aborted it. */
+function canceled(error: unknown, args: Args): boolean {
+  return Boolean(args.signal?.aborted) || (error instanceof Error && error.name === 'AbortError') || (error instanceof Failure && error.reason === 'canceled');
+}
+
+/** Runs the optional audio step when the action allows it, and says whether it installed anything; a failure to elevate or install only warns. */
+export async function optionalAudio(plan: Plan, context: 'install' | 'up', args: Args): Promise<boolean> {
+  const action = audioAction(plan.state, plan.audio, context, Boolean(args.yes));
+  if (action === 'skip-pipewire') {
+    if (!args.json) process.stderr.write(PIPEWIRE_AUDIO);
+    return false;
+  }
+  if (action === 'none') return false;
+  if (action === 'ask' && (!interactive(args) || !await answer(confirm({ message: 'Install PulseAudio for desktop audio?', output: process.stderr, signal: args.signal })))) {
+    if (!args.json) process.stderr.write('Skipping PulseAudio: run `screen-relay install --yes` to install it\n');
+    return false;
+  }
+  const family = linuxFamily();
+  if (family === undefined) return false;
+  try {
+    await installAudio(family, args, packagePrefix(family, args));
+    return true;
+  } catch (error) {
+    if (canceled(error, args)) throw error;
+    printWarning(`Skipping PulseAudio: ${error instanceof Error ? error.message : String(error)}`, args);
+    return false;
+  }
+}
+
 /** Installs what the plan says is missing, asking first when packages need installing. */
 async function applySetup(request: Request, plan: Plan, args: Args): Promise<void> {
   const names = request.backends.join(' and ');
@@ -249,13 +330,14 @@ async function applySetup(request: Request, plan: Plan, args: Args): Promise<voi
       const flag = process.platform === 'darwin' || process.platform === 'win32' ? '' : ` --backend ${request.backends.length > 1 ? 'all' : request.backends[0]}`;
       throw new Failure('missing_input', `Setting up the ${names} backend installs system packages`, `Run \`screen-relay install${flag} --yes\` to allow it.`);
     }
-    const work = packageWork(plan.groups, args);
+    const work = packageWork(plan.groups, plan.audio, args);
     if (!args.yes) {
       process.stderr.write(`Setting up the ${names} backend installs ${count(work.packages.length, 'package')} with ${work.manager}, then builds the engine:\n  ${work.packages.join(' ')}\n`);
       if (!await answer(confirm({ message: 'Install them now?', output: process.stderr, signal: args.signal }))) throw new Failure('canceled', 'Setup canceled.');
     }
     await work.run();
   }
+  if (plan.state === 'needs-build') await optionalAudio(plan, 'up', args);
   if (plan.build) await buildEngine(plan.backends, args);
   if (planSetup(request).state !== 'ready') {
     throw new Failure('missing_dependency', `This machine is still missing what the ${names} backend needs`, 'Run `screen-relay doctor` to see what is missing.');
@@ -306,7 +388,15 @@ export async function cmdInstall(args: Args): Promise<number> {
   if (chosen === 'all' && !isLinux()) throw new Failure('invalid_input', '--backend all is only supported on Linux', process.platform === 'win32' ? 'Use --backend windows on Windows.' : 'Use --backend macos on macOS.');
   const backends: Backend[] = chosen === 'all' ? ['x11', 'wayland'] : [requestedBackend(chosen) ?? 'x11'];
   const request: Request = { backends, desktop: args.desktop ?? (present.has('desktop') ? settings.desktop : undefined) };
-  const label = await setUp(request, args) ? 'Installed' : 'Unchanged';
+  const changed = await setUp(request, args);
+  const plan = planSetup(request);
+  const audio = changed || audioAction(plan.state, plan.audio, 'install', Boolean(args.yes)) === 'none'
+    ? false
+    : await withSetupLock(args, async () => {
+      const current = planSetup(request);
+      return current.state === 'ready' ? optionalAudio(current, 'install', args) : false;
+    });
+  const label = changed || audio ? 'Installed' : 'Unchanged';
   const install = { backends: compiledBackends(), engine: findEngine() };
   const start = ['screen-relay up -d', ...(chosen === 'wayland' || chosen === 'android' ? [`--backend ${chosen}`] : []), ...(request.desktop && chosen !== 'android' ? [`--desktop ${quote(request.desktop)}`] : [])].join(' ');
   emit(args, { install, outcome: label.toLowerCase() }, [

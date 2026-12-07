@@ -13,8 +13,11 @@ screen-relay install [--backend x11|wayland|android|all|macos|windows] [--deskto
          [--config FILE] [--yes]
 screen-relay up [-d] [--name NAME] [--config FILE] [--port PORT] [--desktop xfce|none|COMMAND]
          [--display DISPLAY] [--backend x11|wayland|android|macos|windows] [--output NAME|DISPLAY_ID]
-         [--public HTTPS_URL] [--allow-origin ORIGINS] [--tls-cert FILE --tls-key FILE]
-         [--bind ADDRESS] [--timeout SECONDS] [--yes]
+         [--encoder ENCODER] [--public HTTPS_URL] [--allow-origin ORIGINS] [--ice-server URL]...
+         [--audio-output auto|off] [--mic on-demand|off] [--audio-background continue|pause]
+         [--echo-cancellation|--no-echo-cancellation] [--noise-suppression|--no-noise-suppression]
+         [--auto-gain-control|--no-auto-gain-control]
+         [--tls-cert FILE --tls-key FILE] [--bind ADDRESS] [--timeout SECONDS] [--yes]
 screen-relay down [--name NAME]
 screen-relay logs [component] [--name NAME] [-f|--follow]
 screen-relay run -- <app> [args]... [--name NAME] [--restart]
@@ -27,14 +30,17 @@ screen-relay doctor [--config FILE]
   - `--config FILE`: read `backend` and `desktop` from this file.
   - `--yes`, `-y`: install packages without asking. Required when there is no terminal.
   - JSON outcome: `installed` or `unchanged`, with the backends and the engine path under `install`.
-- `up` starts a display (Xvfb on X11, or sway with XWayland on Wayland) or attaches to an existing one. On macOS it attaches to the logged-in user's display and starts no desktop. On Windows it attaches to the signed-in user's desktop and starts no virtual display or desktop. It then starts the desktop when enabled and the engine, waits until both are ready, and supervises the session. `--timeout` defaults to 30 seconds.
+- `up` starts a display (Xvfb on X11, or sway with XWayland on Wayland) or attaches to an existing one. On macOS it attaches to the logged-in user's display and starts no desktop. On Windows it attaches to the signed-in user's desktop and starts no virtual display or desktop. It then starts the desktop when enabled and the engine, waits until both are ready, and supervises the session. `--timeout` defaults to 30 seconds. The frame rate comes from `stream.fps`, 10 to 240, and defaults to 60.
   - Without `-d`, it runs in the foreground. The first Ctrl+C stops the session (exit 130). Piped, it prints only the viewer URL.
   - `--display DISPLAY`: attach to an X display (`:0`) or a Wayland socket (`wayland-1`). It keeps the caller's environment. A Wayland socket needs `XDG_RUNTIME_DIR`. `android` and macOS reject it with `invalid_input`. Windows does not support it.
   - `--backend x11|wayland|android|macos|windows`: on Linux, defaults to `x11` when the engine has it, else `wayland` or `android`. A `--display` without a colon, such as `wayland-1`, selects `wayland` on its own. On macOS the only backend is `macos`, and on Windows it is `windows`. `x11`, `wayland` and `android` fail there with `invalid_input`, and `macos` fails on Linux the same way.
   - `--output NAME|DISPLAY_ID`: capture this Wayland output by name, a macOS display by its CGDirectDisplayID, or a Windows display such as `'\\.\DISPLAY2'`. `up` fails on `x11` and `android`.
+  - `--encoder ENCODER`: `auto` probes for a hardware encoder, keeps it while it holds the frame budget set by `stream.fps`, and adapts back to `x264` when it fails or falls behind; `x264` uses software encoding only; any other name pins that encoder and falls back to `x264` only when it errors. Env: `SCREEN_RELAY_ENCODER`.
   - `--yes`: when setup is needed, set it up without asking. Without a terminal, `up` never prompts and fails with `missing_input` unless `--yes` is given.
   - `--public HTTPS_URL`: advertises an HTTPS origin without changing the listen address. Expects a TLS proxy unless `--tls-cert` is set. Browser pages must be served from this origin, a loopback page connecting to the same address, or an origin in `--allow-origin`.
   - `--allow-origin ORIGINS`: comma-separated exact origins whose browser pages may also connect: lowercase `https://HOST[:PORT]` for any host, or `http://localhost[:PORT]` and `http://127.0.0.1[:PORT]` for a page served on the machine itself. No wildcards. Creates a token. Env: `SCREEN_RELAY_ALLOW_ORIGIN`.
+  - `--ice-server URL`: add a credential-free STUN, TURN, or TURNS server URL for WebRTC viewers; repeat up to 8 times. Set credential-bearing TURN URLs in `server.ice_servers` in `config.yaml` or `SCREEN_RELAY_ICE_SERVERS` (whitespace-separated).
+  - Audio: `--audio-output auto|off` (`SCREEN_RELAY_AUDIO_OUTPUT`, default `auto`), `--mic on-demand|off` (`SCREEN_RELAY_AUDIO_MIC`, default `on-demand`) and `--audio-background continue|pause` (`SCREEN_RELAY_AUDIO_BACKGROUND`, default `continue`). `--echo-cancellation`/`--no-echo-cancellation`, `--noise-suppression`/`--no-noise-suppression` and `--auto-gain-control`/`--no-auto-gain-control` set the viewer browser defaults; the matching `SCREEN_RELAY_AUDIO_ECHO_CANCELLATION`, `SCREEN_RELAY_AUDIO_NOISE_SUPPRESSION` and `SCREEN_RELAY_AUDIO_AUTO_GAIN_CONTROL` take `true` or `false`. The same settings are `audio` config keys.
   - `--bind ADDRESS`: listen address. Defaults to `127.0.0.1`, including with `--public`; another address generates a token.
   - Backend setup: [Wayland](wayland.md) and [macOS](macos.md).
 - `down` stops the session and everything it started. On Windows, apps started with `run` keep running. It is safe to repeat. JSON outcome: `stopped` or `unchanged`.
@@ -60,9 +66,11 @@ screen-relay input --stdin
 screen-relay clipboard get
 screen-relay clipboard set <text>
 screen-relay clipboard set --stdin
+screen-relay audio record <file|-> --duration DURATION
+screen-relay audio inject <file|-> [--format wav|pcm-s16le]
 ```
 
-- `status` with no URL reads the local session and exits 0 for any existing session. With `--url` (or `SCREEN_RELAY_URL`), it queries a remote engine. A missing session is `not_running`, exit 1.
+- `status` with no URL reads the local session and exits 0 for any existing session. With `--url` (or `SCREEN_RELAY_URL`), it queries a remote engine. A missing session is `not_running`, exit 1. When capabilities are known, it prints `Audio output` and `Microphone` rows, each `available` or `unavailable`; `--json` carries `capabilities.audio_info` in the session.
 - `status --json` puts the session under `session`. These fields name the display server:
   - `backend`: `x11`, `wayland`, `android`, `macos` or `windows`.
   - `waylandDisplay`: the Wayland socket, such as `wayland-1`. Wayland only.
@@ -74,6 +82,10 @@ screen-relay clipboard set --stdin
 - `type` sends text events. `--stdin` reads the text from standard input.
 - `input` sends a JSON array of 1 to 256 SDK input events, for example `screen-relay input '[{"type":"keyDown","key":4},{"type":"keyUp","key":4}]'`.
 - `clipboard get` prints the desktop's clipboard text exactly, with no newline added. `clipboard set` replaces it; `set ""` clears it. Text is UTF-8, up to 256 KiB. It works while another client owns input. `set` does not paste: press `ctrl+v` (`super+v` on macOS) afterward. A desktop without a usable clipboard returns `clipboard_unavailable`.
+- `audio record <file|-> --duration DURATION` records desktop audio over a read-only audio tap: it does not take control or start video, and writes a 48 kHz stereo 16-bit WAV. Silence becomes zero samples, so the file lasts `--duration`, which is required: `500ms`, `3s`, `2m`, or a bare number of seconds, from 1 ms to 10 minutes. `-` writes the WAV to stdout and cannot be combined with `--json`.
+- `audio inject <file|-> [--format wav|pcm-s16le]` plays audio into the session microphone and exits after playback. It owns input while it runs: `busy` when a viewer or another client holds control, and `control_taken` if a viewer takes control. `-` reads stdin. The format comes from `--format`, then a `.wav` name, then a RIFF/WAVE header. WAV must be 16-bit PCM at 48000 Hz, mono or stereo (stereo is mixed to mono); raw needs `--format pcm-s16le` and must be mono 48 kHz s16le. MP3, M4A, Ogg, FLAC and other compressed files are `invalid_input`; convert first, for example `ffmpeg -i in.mp3 -ar 48000 -ac 1 -c:a pcm_s16le out.wav`.
+- Microphone input is Linux only: `audio inject` returns `audio_unavailable` (exit 1) elsewhere, and `audio record` returns it when the session has no desktop audio output, such as `audio.output: off`. Both commands return `invalid_option` against a local session started with `--tls-cert` or one whose `--bind` is a specific non-loopback address; use a loopback HTTP origin or a public HTTPS origin whose certificate the system trusts.
+- `--duration` applies only to `record`, and `--format` only to `inject`.
 
 ## Skills
 
@@ -105,6 +117,8 @@ With `--json`, success is one document on stdout, with a trailing newline, and s
 | `screen-relay click`, `move`, `scroll`, `key`, `type`, `input` | `{"input":{"events":N},"outcome":"sent"}` |
 | `screen-relay clipboard get --json` | `{"clipboard":{"text":"...","bytes":N}}` |
 | `screen-relay clipboard set TEXT --json` | `{"clipboard":{"bytes":N},"outcome":"set"}` |
+| `screen-relay audio record clip.wav --duration 5s --json` | `{"audio":{"path":"...","bytes":N,"durationMs":5000,"sampleRate":48000,"channels":2},"outcome":"recorded"}` |
+| `screen-relay audio inject prompt.wav --json` | `{"audio":{"durationMs":N,"format":"wav"},"outcome":"injected"}` |
 | `screen-relay run -- APP --json` | `{"app":{"pid":N,"command":["APP"]},"outcome":"started"}` |
 | `screen-relay logs engine --json` | `{"logs":{"engine":"..."}}` |
 | `screen-relay doctor --json` | `{"checks":[...],"summary":{"ok","passed","warnings","failed"}}` |

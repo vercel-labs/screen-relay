@@ -75,6 +75,18 @@ screen-relay needs the compositor's `XDG_RUNTIME_DIR`. If it is unset and the co
 
 If the output is outside the [size limits](#limits), create a headless output with `swaymsg create_output` or `hyprctl output create headless screen-relay`, configure it to a supported size, and select it with `--output`. Move a window or workspace onto that output to see it in the viewer.
 
+## Audio
+
+A managed session runs its own private, unprivileged PulseAudio daemon, with a virtual speaker and a virtual microphone as the session defaults. The desktop can play sound and record from the microphone without a kernel driver, and nothing reaches the host's own audio devices. Apps started with `screen-relay run` use the session's audio settings. `screen-relay down` stops the daemon.
+
+An attached session (`--display`) uses the existing PulseAudio or `pipewire-pulse` server for desktop audio output, so the captured sound is the host's own mix. screen-relay adds a relay-named virtual microphone only when that server allows it, and leaves the server's default devices unchanged. Otherwise the microphone is unavailable.
+
+`screen-relay install` installs PulseAudio and the ALSA PulseAudio plugin as an optional step. On a host that already runs PipeWire's PulseAudio support (`pipewire-pulse`), it skips that step and leaves the PipeWire packages in place.
+
+If PulseAudio is missing or fails, audio is unavailable and video, input, and clipboard keep working. `/capabilities`, `screen-relay status`, and `screen-relay doctor` report it.
+
+Microphone input works on Linux only. When a desktop app starts recording from the session microphone, the viewer that holds control opens the host microphone automatically once the browser allows it, and releases the hardware when the app stops. A live-microphone indicator stays visible while it is open. [Remote access](/docs/remote-access#audio) covers microphone use for remote viewers.
+
 ## Check the machine
 
 Each backend checks the engine, the required libraries, and the default port.

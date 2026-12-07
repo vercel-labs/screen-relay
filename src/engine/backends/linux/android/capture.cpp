@@ -123,7 +123,7 @@ std::string configuredSock() {
 
 unsigned effectiveFps() {
   const unsigned fps = configured_fps.load();
-  return (fps >= 10 && fps <= 120) ? fps : 60u;
+  return (fps >= min_fps && fps <= max_fps) ? fps : 60u;
 }
 
 struct MappedBuf {
@@ -532,7 +532,7 @@ void swizzleRgbaToBgra(const uint8_t* src, uint8_t* dst, size_t pixels) {
 }
 
 bool initializeNativeBackend(const std::string& /*output*/, unsigned fps) {
-  configured_fps.store((fps >= 10 && fps <= 120) ? fps : 60u);
+  configured_fps.store((fps >= min_fps && fps <= max_fps) ? fps : 60u);
   return true;
 }
 

@@ -31,16 +31,25 @@ screen-relay up -d --name demo --port 8084
 | `--display DISPLAY` | Attach to an existing display at its size: `:0` (X display) or `wayland-1` (Wayland socket) on Linux. Not supported on `android`, macOS, or Windows. |
 | `--backend x11\|wayland\|android\|macos\|windows` | On Linux, default `x11` when available, else `wayland` or `android`. Without a configured backend, a display without a colon selects Wayland. On macOS, `macos`. On Windows, `windows`. |
 | `--output NAME` | Wayland output name, a macOS display ID, or a Windows display name such as `'\\.\DISPLAY2'`. Default: first output, the main display on macOS, or the primary display on Windows. Not valid on X11 or Android. |
+| `--encoder ENCODER` | `auto` probes for a hardware encoder and uses it while it keeps up with the target frame budget, then adapts back to `x264` when the hardware fails or falls behind. `x264` uses software encoding only. Any other name (such as `h264_videotoolbox` on macOS) pins that encoder and falls back to `x264` only when it errors. Default `auto`. Env: `SCREEN_RELAY_ENCODER`. |
 | `--public URL` | HTTPS origin. Does not change the listen address. Generates a token. Requires a TLS proxy unless direct TLS is configured. |
 | `--allow-origin ORIGINS` | Comma-separated exact origins for browser WebSocket connections, in addition to the `--public` origin or loopback. This does not enable cross-origin browser HTTP access. Use lowercase `https://HOST[:PORT]` for any host, or `http://localhost[:PORT]` and `http://127.0.0.1[:PORT]` for a page served on the machine itself. No wildcards. Generates a token. Env: `SCREEN_RELAY_ALLOW_ORIGIN`. See [Browser origins](/docs/remote-access#browser-origins). |
+| `--ice-server URL` | Add a credential-free STUN, TURN, or TURNS server for WebRTC viewers, such as `stun:stun.example.com`. Repeat up to 8 times. Put credential-bearing TURN URLs in `server.ice_servers` in `config.yaml` or `SCREEN_RELAY_ICE_SERVERS`, whitespace-separated. |
+| `--audio-output MODE` | Stream desktop audio (`auto`) or turn it off (`off`). Default `auto`. Env: `SCREEN_RELAY_AUDIO_OUTPUT`. |
+| `--mic MODE` | Feed the session microphone when a desktop app records (`on-demand`), or turn it off (`off`). Default `on-demand`. Env: `SCREEN_RELAY_AUDIO_MIC`. |
+| `--audio-background POLICY` | Keep audio playing in a hidden viewer tab (`continue`), or pause the viewer while it is hidden (`pause`). Default `continue`. Env: `SCREEN_RELAY_AUDIO_BACKGROUND`. |
+| `--echo-cancellation`, `--no-echo-cancellation` | Ask viewer browsers for echo cancellation. Default on. Env: `SCREEN_RELAY_AUDIO_ECHO_CANCELLATION`. |
+| `--noise-suppression`, `--no-noise-suppression` | Ask viewer browsers for noise suppression. Default on. Env: `SCREEN_RELAY_AUDIO_NOISE_SUPPRESSION`. |
+| `--auto-gain-control`, `--no-auto-gain-control` | Ask viewer browsers for auto gain control. Default on. Env: `SCREEN_RELAY_AUDIO_AUTO_GAIN_CONTROL`. |
 | `--tls-cert FILE`, `--tls-key FILE` | Serve TLS directly. Both are required. |
 | `--bind ADDR` | Listen address. Defaults to `127.0.0.1`, including with `--public`. Any other address generates a token. |
 | `--timeout S` | Engine and desktop readiness timeout in seconds. Default `30`; must be positive. |
 | `--yes`, `-y` | Install missing packages without asking. Required when there is no terminal. |
 
-- Default display: 1280x720 at 60 fps.
+- Default display: 1280x720 at 60 fps. `stream.fps` accepts 10 to 240.
 - On macOS, screen-relay attaches to the existing display and ignores `display.resolution`. It does not stop an attached display.
 - On Windows, screen-relay attaches to the signed-in user's desktop and ignores `display.resolution` with a warning. Run `up` in a terminal on that desktop. Over SSH or from a service session, `up` fails. The viewer link always carries a token.
+- The `--no-` forms turn off a microphone processing default. `SCREEN_RELAY_AUDIO_ECHO_CANCELLATION`, `SCREEN_RELAY_AUDIO_NOISE_SUPPRESSION`, and `SCREEN_RELAY_AUDIO_AUTO_GAIN_CONTROL` take `true` or `false`. See [Audio](/docs/configuration#audio) for the config keys and defaults.
 - To become ready, a desktop command must open a window on X11 or a new Wayland display. Startup failures include the component's log.
 - If the display, desktop, or engine exits later, the session stops. Check `screen-relay status` and `screen-relay logs`.
 - Foreground `up --json` prints after supervision ends. An interrupt prints no success document.
@@ -159,6 +168,7 @@ screen-relay status --name demo
 - Local states are `starting`, `ready`, `stopped`, and `failed`.
 - Existing sessions exit 0 even when stopped or failed. A missing session returns `not_running`.
 - JSON includes `session.running`, `url`, `localUrl`, `display`, `resolution`, `logs`, and, when running, `capabilities` or a `health` error.
+- When capabilities are known, status prints `Audio output` and `Microphone` rows as `available` or `unavailable`. `--json` includes `capabilities.audio_info`.
 - Other fields can include `backend`, `fps`, `desktop`, `tokenFile`, `tlsCert`, `ready`, `stopped`, `supervisor`, `ownsDisplay`, `runtimeDir`, and `waylandDisplay`.
 - Failed sessions include `error`. Remote status includes `url`, `capabilities`, and `metrics`.
 
@@ -271,6 +281,34 @@ screen-relay clipboard set "https://example.com"
 - `set` does not paste. Press the paste keys afterward, such as `screen-relay key ctrl+v`, or `screen-relay key super+v` on macOS.
 - Setting a long text and pasting it is faster than typing it, and it does not depend on the keyboard layout.
 - On Linux, text that screen-relay set leaves the clipboard when the session stops, unless the desktop runs a clipboard manager.
+
+### audio
+
+Records desktop audio or plays audio into the session microphone.
+
+```sh
+screen-relay audio record clip.wav --duration 5s
+screen-relay audio inject prompt.wav
+screen-relay audio inject voice.raw --format pcm-s16le
+```
+
+| Command | Meaning |
+| --- | --- |
+| `record FILE` | Record desktop audio to a WAV file. `--duration` is required. `-` writes the WAV to stdout. With `--json`, print `audio.path`, `audio.bytes`, `audio.durationMs`, `audio.sampleRate`, and `audio.channels`. |
+| `inject FILE` | Play a WAV or raw PCM file into the session microphone. `-` reads from stdin. With `--json`, print `audio.durationMs` and `audio.format`. |
+
+| Option | Meaning |
+| --- | --- |
+| `--duration DURATION` | How long `record` runs: `500ms`, `3s`, `2m`, or a bare number of seconds, from 1 ms to 10 minutes. |
+| `--format wav\|pcm-s16le` | With `inject`, read the input as WAV or raw mono 48 kHz PCM. |
+
+- `record` uses a read-only audio tap. It does not take control or start video capture, and it writes a 48 kHz stereo 16-bit WAV. Silence is written as zero samples, so the file lasts `--duration`.
+- `inject` owns input while it plays and exits after the audio has played. It fails with `busy` when a viewer or another client holds control, and with `control_taken` if a viewer chooses **Take control**.
+- `inject` selects the format from `--format`, then a `.wav` file name, then a RIFF/WAVE header. WAV must be 16-bit PCM at 48000 Hz, mono or stereo; stereo is mixed to mono. Raw PCM needs `--format pcm-s16le` and must be mono 48 kHz s16le.
+- MP3, M4A, Ogg, FLAC, and other compressed files are rejected with `invalid_input`. Convert first, for example `ffmpeg -i in.mp3 -ar 48000 -ac 1 -c:a pcm_s16le out.wav`.
+- Microphone input works on Linux sessions only. Elsewhere `audio inject` returns `audio_unavailable`. `audio record` returns `audio_unavailable` when the session has no desktop audio output, for example with `audio.output: off`.
+- `--duration` only applies to `record`, and `--format` only applies to `inject`. `record -` cannot be combined with `--json`.
+- Audio commands fail with `invalid_option` against a local session started with `--tls-cert`, or a local session whose `--bind` is a specific non-loopback address. Use a loopback HTTP origin, or a public HTTPS origin whose certificate the system trusts.
 
 ### Input rules
 
@@ -401,6 +439,8 @@ Color follows, in order:
 | Input commands | `input.events`, `outcome` |
 | `clipboard get` | `clipboard` (`text`, `bytes`) |
 | `clipboard set` | `clipboard` (`bytes`), `outcome` |
+| `audio record` | `audio` (`path`, `bytes`, `durationMs`, `sampleRate`, `channels`), `outcome` |
+| `audio inject` | `audio` (`durationMs`, `format`), `outcome` |
 | `logs` | `logs`, keyed by component |
 | `run` | `app.pid`, `app.command`, `outcome` |
 | `doctor` | `checks`, `summary` |
@@ -429,6 +469,7 @@ Each `next` entry has `command` and `argv`. `data` can contain `component`, `log
 | `forbidden` | Host or Origin rejected. Use the `--public` origin or a loopback page whose origin matches the address it connects to, or list a browser page's origin in `--allow-origin`. |
 | `unsupported_input` | Backend cannot produce the input. Change input or keyboard layout. |
 | `clipboard_unavailable` | The desktop has no clipboard the engine can use, or the app that owns it did not answer. Check `capabilities.clipboard` in `screen-relay status --json`. |
+| `audio_unavailable` | The session has no desktop audio output or microphone. Check `capabilities.audio_info` in `screen-relay status --json`. |
 | `busy` | Input is owned, the queue is full, or a screenshot is in progress. Release control or retry. |
 | `control_taken` | A viewer took control and ended the SDK control session. Connect again after the viewer releases control. |
 | `unreachable` | Connection, DNS, or TLS failed. Check URL and certificate. |
@@ -466,6 +507,7 @@ Options override environment variables, then config values, then defaults. Inval
 | --- | --- |
 | `SCREEN_RELAY_CONFIG` | Config file for `up`, `install`, and `doctor`. |
 | `SCREEN_RELAY_PORT`, `SCREEN_RELAY_BIND`, `SCREEN_RELAY_PUBLIC`, `SCREEN_RELAY_TLS_CERT`, `SCREEN_RELAY_TLS_KEY`, `SCREEN_RELAY_DESKTOP`, `SCREEN_RELAY_BACKEND` | Matching `up` options; `SCREEN_RELAY_BACKEND` also selects the backend for `doctor` and `install`. |
+| `SCREEN_RELAY_ENCODER`, `SCREEN_RELAY_ICE_SERVERS` | Matching `up` options. Separate ICE servers with whitespace. |
 | `SCREEN_RELAY_RESOLUTION`, `SCREEN_RELAY_COMPOSITOR`, `SCREEN_RELAY_FPS`, `SCREEN_RELAY_BITRATE_MIN`, `SCREEN_RELAY_BITRATE_START`, `SCREEN_RELAY_BITRATE_MAX`, `SCREEN_RELAY_KEYBOARD_LAYOUT` | Display, stream, and keyboard settings. |
 | `SCREEN_RELAY_URL`, `SCREEN_RELAY_TOKEN_FILE` | Client URL and token file. |
 | `SCREEN_RELAY_AGENT` | Help layout: `1` for agent, `0` for human. |

@@ -69,9 +69,15 @@ To list the IDs, pass one that does not exist, such as `--output 0`. The engine 
 
 - The stream uses the display's native pixels when they fit H.264 Level 5.2 at `stream.fps` (up to 4096 pixels per axis). Larger displays, such as 5K, 6K, or scaled HiDPI backing stores, scale down proportionally so ordinary browser decoders can decode the stream.
 - The pointer is not part of the video. The viewer shows the browser's own pointer.
-- The frame rate follows the display's refresh rate, up to `stream.fps`. The setting accepts up to 120.
+- The frame rate follows the display's refresh rate, up to `stream.fps`. The setting accepts up to 240.
 - If the display's size or position changes, the stream stops with `The display changed from WxH to WxH or moved; restart screen-relay to stream it`. Run `screen-relay up` again.
 - Text is typed as Unicode characters.
+
+## Audio
+
+From macOS 13.0, screen-relay captures desktop audio with ScreenCaptureKit, using the same **Screen & System Audio Recording** permission as the display. It needs no driver and leaves out screen-relay's own audio. macOS 12.3 to 12.x streams video with audio unavailable.
+
+There is no microphone input on macOS. A viewer opened on the same Mac starts muted, with a one-click unmute control, so the Mac does not play its own audio back.
 
 ## Check the machine
 

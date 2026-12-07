@@ -106,6 +106,21 @@ For a 1920x1080 screenshot, pixel `480,810` is `screen-relay click 0.25 0.75`, a
   - If the engine answered (`busy`, `invalid_input`, `unsupported_input`), resend only the rest of the text.
   - If the reply was lost (`timeout`, `unreachable`, `disconnected`), the last batch may already be on screen. Take a screenshot before you resend anything.
 
+## Audio
+
+Desktop audio is available on Linux, macOS 13 or later, and Windows. The session microphone, which desktop apps record from on demand, is Linux only.
+
+```sh
+screen-relay status                                # Audio output and Microphone rows
+screen-relay audio record out.wav --duration 5s    # desktop audio to a WAV
+screen-relay audio inject prompt.wav               # play a WAV into the microphone (Linux)
+```
+
+- `audio record` uses a read-only tap. It writes a 48 kHz stereo 16-bit PCM WAV and does not take input or start video. Silence is written as zero samples, so the file always lasts `--duration`. Use `-` for stdout.
+- `audio inject` owns input while it plays and exits after playback, so it fails with `busy` when a viewer or another client holds control, and with `control_taken` if a viewer takes control. The data must be 16-bit PCM at 48000 Hz: a WAV, or raw mono with `--format pcm-s16le`. It needs the session microphone, so it is Linux only and fails with `audio_unavailable` elsewhere.
+- `status` prints `Audio output` and `Microphone` rows, each `available` or `unavailable`.
+- For a live voice agent, use the Node SDK: `connect({ audio: true })` carries `input()`, reads desktop audio from `audio.output`, and writes microphone audio with `audio.write()`. See [Node SDK](references/sdk.md#audio).
+
 ## JSON
 
 Add `--json` to any command. Success writes one document to stdout and leaves stderr empty. Output shapes: [CLI output](references/cli.md#output).

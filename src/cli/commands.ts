@@ -1,5 +1,5 @@
-import { cmdClick, cmdClipboard, cmdInput, cmdKey, cmdMove, cmdScreenshot, cmdScroll, cmdType } from './client.js';
-import { BACKENDS, allowedOrigins } from './config.js';
+import { cmdAudio, cmdClick, cmdClipboard, cmdInput, cmdKey, cmdMove, cmdScreenshot, cmdScroll, cmdType, parseDuration } from './client.js';
+import { BACKENDS, allowedOrigins, encoderName, iceServerHasCredentials, iceServerSpec } from './config.js';
 import { cmdDoctor } from './host/doctor.js';
 import { cmdDown, cmdLogs, cmdRun, cmdStatus, cmdUp, COMPONENTS } from './host/session_commands.js';
 import { cmdInstall } from './host/setup.js';
@@ -21,7 +21,8 @@ export type Parameter = {
   missingReason?: string;
   environment?: string;
   deferredDefault?: boolean;
-  validate?: (value: unknown) => boolean;
+  sensitive?: boolean;
+  validate?: (value: unknown, fromEnvironment?: boolean) => boolean | Failure;
 };
 export type Subcommand = { name: string; summary: string; examples: { description: string; command: string }[]; resultSchema?: Record<string, unknown> };
 export type RunsOn = 'vm' | 'client' | 'anywhere';
@@ -74,8 +75,23 @@ export const commands: Record<string, Command> = {
       { name: 'display', type: 'string', valueHint: '<DISPLAY>', summary: 'Attach to an existing X display (:0) or Wayland socket (wayland-1) on Linux' },
       { name: 'backend', type: 'string', valueHint: '<BACKEND>', summary: 'On Linux, defaults to x11 when the engine has it, else wayland or android; a --display without a colon selects wayland. On macOS, defaults to macos; on Windows, defaults to windows', environment: 'SCREEN_RELAY_BACKEND', acceptedValues: BACKENDS },
       { name: 'output', type: 'string', valueHint: '<NAME>', summary: 'Capture a Wayland output by name, a macOS display by CGDirectDisplayID, or a Windows display by device name' },
+      { name: 'encoder', type: 'string', valueHint: '<ENCODER>', summary: 'Encode with auto, x264, or a hardware encoder name', environment: 'SCREEN_RELAY_ENCODER', default: 'auto', deferredDefault: true, validate: (value) => encoderName(String(value)) },
       { name: 'public', type: 'string', valueHint: '<URL>', summary: 'Advertise this HTTPS origin without changing the listen address', environment: 'SCREEN_RELAY_PUBLIC', validate: (value) => /^https:\/\/[^/?#@\\\s]+$/.test(String(value)) },
       { name: 'allow-origin', type: 'string', valueHint: '<ORIGINS>', summary: 'Also accept browser requests from these comma-separated exact origins: HTTPS for any host, or HTTP for localhost and 127.0.0.1', environment: 'SCREEN_RELAY_ALLOW_ORIGIN', validate: allowedOrigins },
+      { name: 'ice-server', type: 'string', valueHint: '<URL>', repeat: 'collect', sensitive: true, summary: 'Add a credential-free STUN or TURN server URL for WebRTC viewers; repeat up to 8 times (set credential-bearing TURN URLs in config.yaml or SCREEN_RELAY_ICE_SERVERS)', environment: 'SCREEN_RELAY_ICE_SERVERS', validate: (value, fromEnvironment) => {
+        const spec = String(value);
+        if (!iceServerSpec(spec)) return false;
+        if (!fromEnvironment && iceServerHasCredentials(spec)) {
+          return new Failure('invalid_input', 'ICE server credentials cannot be passed in --ice-server', 'Set credential-bearing TURN URLs in server.ice_servers in config.yaml or SCREEN_RELAY_ICE_SERVERS instead.');
+        }
+        return true;
+      } },
+      { name: 'audio-output', type: 'string', valueHint: '<MODE>', summary: 'Stream desktop audio (auto) or turn it off', acceptedValues: ['auto', 'off'], environment: 'SCREEN_RELAY_AUDIO_OUTPUT', default: 'auto', deferredDefault: true },
+      { name: 'mic', type: 'string', valueHint: '<MODE>', summary: 'Feed the session microphone when a desktop app records (on-demand), or turn it off', acceptedValues: ['on-demand', 'off'], environment: 'SCREEN_RELAY_AUDIO_MIC', default: 'on-demand', deferredDefault: true },
+      { name: 'audio-background', type: 'string', valueHint: '<POLICY>', summary: 'Keep audio playing in a hidden viewer tab (continue) or pause the viewer', acceptedValues: ['continue', 'pause'], environment: 'SCREEN_RELAY_AUDIO_BACKGROUND', default: 'continue', deferredDefault: true },
+      { name: 'echo-cancellation', type: 'boolean', summary: 'Ask viewer browsers for echo cancellation; --no-echo-cancellation turns it off' },
+      { name: 'noise-suppression', type: 'boolean', summary: 'Ask viewer browsers for noise suppression; --no-noise-suppression turns it off' },
+      { name: 'auto-gain-control', type: 'boolean', summary: 'Ask viewer browsers for auto gain control; --no-auto-gain-control turns it off' },
       { name: 'tls-cert', type: 'string', valueHint: '<FILE>', summary: 'Serve TLS with this certificate', environment: 'SCREEN_RELAY_TLS_CERT' },
       { name: 'tls-key', type: 'string', valueHint: '<FILE>', summary: 'Read the TLS private key', environment: 'SCREEN_RELAY_TLS_KEY' },
       { name: 'bind', type: 'string', valueHint: '<ADDRESS>', summary: 'Listen on this address', environment: 'SCREEN_RELAY_BIND', default: '127.0.0.1', deferredDefault: true },
@@ -87,10 +103,19 @@ export const commands: Record<string, Command> = {
       { description: 'Start a Wayland session on Linux', command: 'screen-relay up -d --backend wayland' },
       { description: 'Attach to the running Wayland compositor', command: 'screen-relay up -d --display "$WAYLAND_DISPLAY"' },
       { description: 'Attach to the current display on macOS', command: 'screen-relay up -d --backend macos' },
+      { description: 'Encode with x264 instead of choosing automatically', command: 'screen-relay up -d --encoder x264' },
     ],
-    notes: ['Without --detach, Ctrl+C stops the session.', 'On Linux, --display uses the existing display size and defaults to no desktop. On macOS and Windows, screen-relay always attaches to the existing display.', 'Flags override config values. SCREEN_RELAY_CONFIG selects the config file.', 'Config-only settings and their variables: display.resolution (SCREEN_RELAY_RESOLUTION), stream.fps (SCREEN_RELAY_FPS), stream.bitrate.* (SCREEN_RELAY_BITRATE_MIN, SCREEN_RELAY_BITRATE_START, SCREEN_RELAY_BITRATE_MAX), keyboard.layout (SCREEN_RELAY_KEYBOARD_LAYOUT).', 'On a machine that is not set up yet, up installs the system packages and builds the engine first. At a terminal it asks before installing; anywhere else it needs --yes.'],
+    notes: ['Without --detach, Ctrl+C stops the session.', 'On Linux, --display uses the existing display size and defaults to no desktop. On macOS and Windows, screen-relay always attaches to the existing display.', 'Flags override config values. SCREEN_RELAY_CONFIG selects the config file.', 'Config-only settings and their variables: display.resolution (SCREEN_RELAY_RESOLUTION), stream.fps (SCREEN_RELAY_FPS), stream.bitrate.* (SCREEN_RELAY_BITRATE_MIN, SCREEN_RELAY_BITRATE_START, SCREEN_RELAY_BITRATE_MAX), keyboard.layout (SCREEN_RELAY_KEYBOARD_LAYOUT).', 'The --no- forms turn off a microphone processing default. SCREEN_RELAY_AUDIO_ECHO_CANCELLATION, SCREEN_RELAY_AUDIO_NOISE_SUPPRESSION and SCREEN_RELAY_AUDIO_AUTO_GAIN_CONTROL take true or false.', 'On a machine that is not set up yet, up installs the system packages and builds the engine first. At a terminal it asks before installing; anywhere else it needs --yes.'],
     resultSchema: { session: 'object', outcome: 'started' },
-    validate: (args) => args.display === '' ? new Failure('invalid_input', '--display is empty', 'Set WAYLAND_DISPLAY or DISPLAY, or drop --display to start a new desktop.') : undefined,
+    validate: (args) => {
+      if (args.display === '') return new Failure('invalid_input', '--display is empty', 'Set WAYLAND_DISPLAY or DISPLAY, or drop --display to start a new desktop.');
+      const servers = Array.isArray(args['ice-server']) ? args['ice-server'] : [];
+      if (servers.length > 8) return new Failure('invalid_input', `At most 8 ICE server entries; got ${servers.length}`, 'Pass up to 8 STUN or TURN server URLs.');
+      if (servers.length && Buffer.byteLength(`${servers.join('\n')}\n`, 'utf8') > 16384) {
+        return new Failure('invalid_input', 'ICE server entries exceed the 16 KiB limit', 'Shorten the STUN or TURN server list to fit within 16 KiB.');
+      }
+      return undefined;
+    },
     run: cmdUp,
   },
   down: { summary: 'Stop a session', group: 'Session', runsOn: 'vm', arguments: [], options: [], examples: example('Stop the default session', 'screen-relay down'), notes: ['Safe to repeat.'], resultSchema: { session: 'object', outcome: ['stopped', 'unchanged'] }, run: cmdDown },
@@ -152,6 +177,42 @@ export const commands: Record<string, Command> = {
     validate: (args) => args.action === 'get' && (args.text !== undefined || args.stdin) ? 'screen-relay clipboard get takes no text'
       : args.action === 'set' ? textSource('text')(args) : undefined,
     run: cmdClipboard,
+  },
+  audio: {
+    summary: 'Record desktop audio or play audio into the session microphone', group: 'Control', runsOn: 'client', usageTail: '<command> <file>',
+    arguments: [
+      { name: 'action', type: 'string', valueHint: '<command>', summary: 'Record or inject', required: true, acceptedValues: ['record', 'inject'] },
+      { name: 'file', type: 'string', valueHint: '<file>', summary: 'WAV file to write or read, or - for stdout or stdin', required: true },
+    ],
+    options: [...client,
+      { name: 'duration', type: 'string', valueHint: '<DURATION>', summary: 'Record for this long, such as 500ms, 3s, or 2m', validate: (value) => parseDuration(value) !== undefined },
+      { name: 'format', type: 'string', valueHint: '<FORMAT>', summary: 'Read the input as wav or pcm-s16le', acceptedValues: ['wav', 'pcm-s16le'] },
+    ],
+    subcommands: [
+      { name: 'record', summary: 'Save desktop audio as a WAV file', examples: example('Record 5 seconds of desktop audio', 'screen-relay audio record clip.wav --duration 5s'), resultSchema: { audio: { path: 'string', bytes: 'number', durationMs: 'number', sampleRate: 'number', channels: 'number' }, outcome: 'recorded' } },
+      { name: 'inject', summary: 'Play a WAV or raw PCM file into the session microphone', examples: example('Play an audio file into the microphone', 'screen-relay audio inject prompt.wav'), resultSchema: { audio: { durationMs: 'number', format: 'string' }, outcome: 'injected' } },
+    ],
+    examples: [
+      { description: 'Record 5 seconds of desktop audio', command: 'screen-relay audio record clip.wav --duration 5s' },
+      { description: 'Play an audio file into the microphone', command: 'screen-relay audio inject prompt.wav' },
+      { description: 'Play raw mono 48 kHz PCM', command: 'screen-relay audio inject voice.raw --format pcm-s16le' },
+    ],
+    notes: [
+      'record writes a 48 kHz stereo 16-bit WAV from a read-only audio tap, so it does not take control. Silence is recorded as zero samples.',
+      'inject owns input while it plays and exits after the audio has played. It fails with busy while a viewer holds control. Microphone input works on Linux sessions only.',
+      'inject takes 16-bit PCM WAV at 48000 Hz, mono or stereo, or raw mono 48 kHz PCM with --format pcm-s16le. Convert other files first, for example with ffmpeg -i in.mp3 -ar 48000 -ac 1 -c:a pcm_s16le out.wav.',
+      'Use - to write WAV to stdout (record) or read from stdin (inject). WAV stdout cannot be combined with --json.',
+    ],
+    validate(args) {
+      if (args.action === 'record') {
+        if (args.duration === undefined) return 'screen-relay audio record needs --duration';
+        if (args.format !== undefined) return '--format only applies to screen-relay audio inject';
+        if (args.file === '-' && args.json) return 'WAV stdout cannot be combined with --json';
+      }
+      if (args.action === 'inject' && args.duration !== undefined) return '--duration only applies to screen-relay audio record';
+      return undefined;
+    },
+    run: cmdAudio,
   },
   skills: {
     summary: 'Read the agent skills shipped with this CLI', group: 'Machine', runsOn: 'anywhere', usageTail: '<command> [name]',

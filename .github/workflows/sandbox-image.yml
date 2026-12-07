@@ -9,6 +9,8 @@ name: Vercel Sandbox image
 # The Dockerfile copies the whole checkout, so every change can reach the image
 # except paths .dockerignore leaves out.
 on:
+  schedule:
+    - cron: '0 8 * * *'
   pull_request:
     paths-ignore:
       - docs/**

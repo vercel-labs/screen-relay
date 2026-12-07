@@ -234,6 +234,8 @@ if [ -z "$backend" ]; then
     { "$relay" logs --name "$name-g" >&2 2>/dev/null; "$relay" down --name "$name-g" >/dev/null 2>&1; fail 'scoped grants'; }
   node "$(dirname "$0")/integration/origins.mjs" "$grant_port" "$(field "$work/status-g.json" session.token)" ||
     { "$relay" down --name "$name-g" >/dev/null 2>&1; fail 'browser origins'; }
+  node "$(dirname "$0")/integration/audio.mjs" "$grant_port" "$(field "$work/status-g.json" session.token)" ||
+    { "$relay" down --name "$name-g" >/dev/null 2>&1; fail 'audio handshake'; }
   "$relay" down --name "$name-g" --json > "$work/down-g.json" 2> "$work/stderr" || fail 'grant session down'
 fi
 

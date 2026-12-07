@@ -88,6 +88,9 @@ class AndroidInputBackend final : public InputBackend {
       } else {
         press_failed_mask_ |= static_cast<uint8_t>(1u << 3);
       }
+    } else {
+      failed_ = true;
+      record_failed_ = true;
     }
   }
 
@@ -103,12 +106,19 @@ class AndroidInputBackend final : public InputBackend {
         failed_ = true;
         record_failed_ = true;
       }
-    } else if (button == 3 && (press_failed_mask_ & static_cast<uint8_t>(1u << 3))) {
-      press_failed_mask_ &= static_cast<uint8_t>(~(1u << 3));
+    } else if (button == 3) {
+      if (press_failed_mask_ & static_cast<uint8_t>(1u << 3)) {
+        press_failed_mask_ &= static_cast<uint8_t>(~(1u << 3));
+        failed_ = true;
+        record_failed_ = true;
+      }
+    } else {
       failed_ = true;
       record_failed_ = true;
     }
   }
+
+  bool supportsButton(unsigned button) const override { return button == 1 || button == 3; }
 
   void move(int x, int y) override {
     std::lock_guard<std::mutex> lock(mtx_);
@@ -272,7 +282,7 @@ std::optional<NativeKey> hidToAndroidKey(uint16_t usage) {
     case 0x47: return 116;
     case 0x48: return 121;
     case 0x49: return 124;
-    case 0x4A: return 3;
+    case 0x4A: return 122;
     case 0x4B: return 92;
     case 0x4C: return 112;
     case 0x4D: return 123;

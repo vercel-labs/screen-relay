@@ -8,7 +8,7 @@ Desktop streaming and control for humans and AI agents: watch a desktop in a bro
   <a href="LICENSE"><img alt="License: Apache-2.0" src="https://img.shields.io/badge/LICENSE-APACHE--2.0-97ca00.svg?style=for-the-badge&amp;labelColor=000000" height="28"></a>
 </p>
 
-screen-relay starts a desktop on a Linux VM, sandbox, or container, or attaches to the display of a Mac or the signed-in desktop of a Windows PC, and streams it to a browser as H.264. An agent controls the same desktop one command at a time: it takes a screenshot, clicks or types, and takes another screenshot to check the result. The `screen-relay` CLI, a Node SDK, and an HTTP and WebSocket API all reach the same session.
+screen-relay starts a desktop on a Linux VM, sandbox, or container, or attaches to the display of a Mac or the signed-in desktop of a Windows PC, and streams it to a browser as H.264. It also streams desktop audio on Linux, macOS 13 or later, and Windows, with an on-demand session microphone on Linux. An agent controls the same desktop one command at a time: it takes a screenshot, clicks or types, and takes another screenshot to check the result. The `screen-relay` CLI, a Node SDK, and an HTTP and WebSocket API all reach the same session.
 
 ## Install
 
@@ -21,6 +21,7 @@ screen-relay install            # system packages and the engine build (first ti
 - **Scripts and agents:** `screen-relay install --yes` skips the confirmation. At a terminal, `install` asks before it installs packages.
 - **Wayland:** `screen-relay install --backend wayland`. The default backend on Linux is X11.
 - **Client only:** the npm install alone is enough to control a session on another machine.
+- **Python tools:** `uvx screen-relay` runs the same CLI through the `screen-relay` launcher on PyPI. It still needs Node 22 or newer, because it installs the npm package into a local cache and runs it with `node`.
 
 Requirements, backends, and Windows are covered in [Getting started](https://screen-relay.dev/docs/getting-started).
 
@@ -33,6 +34,7 @@ screen-relay screenshot screen.png    # see the screen
 screen-relay click 0.5 0.5            # coordinates are fractions of the screen
 screen-relay type "echo hello"
 screen-relay key Enter
+screen-relay audio record out.wav --duration 5s  # capture desktop audio
 screen-relay down
 ```
 
