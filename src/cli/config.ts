@@ -10,7 +10,7 @@ export const COMPOSITORS = ['auto', 'on', 'off'] as const;
 
 export type ConfigSettings = {
   display: { resolution: string; compositor: (typeof COMPOSITORS)[number] };
-  stream: { fps: number; bitrate: { min: number; start: number; max: number }; encoder: string };
+  stream: { fps: number; scale: number; bitrate: { min: number; start: number; max: number }; encoder: string };
   server: { port: number; bind: string; public: string | null; allow_origin: string | null; tls_cert: string | null; tls_key: string | null; ice_servers: string[] | null };
   keyboard: { layout: string };
   audio: { output: 'auto' | 'off'; mic: 'on-demand' | 'off'; background: 'continue' | 'pause'; echo_cancellation: boolean; noise_suppression: boolean; auto_gain_control: boolean };
@@ -23,7 +23,7 @@ type ConfigSection = 'display' | 'stream' | 'server' | 'keyboard' | 'audio';
 
 const SECTIONS: Record<ConfigSection, readonly string[]> = {
   display: ['resolution', 'compositor'],
-  stream: ['fps', 'bitrate', 'encoder'],
+  stream: ['fps', 'scale', 'bitrate', 'encoder'],
   server: ['port', 'bind', 'public', 'allow_origin', 'tls_cert', 'tls_key', 'ice_servers'],
   keyboard: ['layout'],
   audio: ['output', 'mic', 'background', 'echo_cancellation', 'noise_suppression', 'auto_gain_control'],
@@ -122,6 +122,16 @@ function integer(value: unknown, path: string, low: number, high: number): numbe
   if (typeof value !== 'bigint') wrong(path, value, 'an integer');
   if (value < BigInt(low) || value > BigInt(high)) outOfRange(path, value, low, high);
   return Number(value);
+}
+
+function fraction(value: unknown, path: string, low: number, high: number): number {
+  const number = typeof value === 'number' ? value
+    : typeof value === 'bigint' ? Number(value)
+    : typeof value === 'string' && /^(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)$/.test(value.trim()) ? Number(value)
+    : NaN;
+  if (!Number.isFinite(number)) wrong(path, value, 'a number');
+  if (number < low || number > high) outOfRange(path, value, low, high);
+  return number;
 }
 
 function textValue(value: unknown, path: string): string {
@@ -345,6 +355,7 @@ const validators = {
     if (!encoderName(name)) wrong(path, value, 'auto, x264, or a name of letters, digits and underscores');
     return name;
   },
+  'stream.scale': (value, path) => fraction(value, path, 0.1, 1),
   'server.port': (value, path) => integer(value, path, 1, 65535),
   'server.bind': textValue,
   'server.public': (value: unknown, path: string) => {
@@ -381,6 +392,7 @@ const assign: Record<string, (settings: ConfigSettings, value: unknown, path: st
   'display.compositor': (settings, value, path) => { settings.display.compositor = validators['display.compositor'](value, path); },
   'stream.fps': (settings, value, path) => { settings.stream.fps = validators['stream.fps'](value, path); },
   'stream.encoder': (settings, value, path) => { settings.stream.encoder = validators['stream.encoder'](value, path) as string; },
+  'stream.scale': (settings, value, path) => { settings.stream.scale = validators['stream.scale'](value, path); },
   'server.port': (settings, value, path) => { settings.server.port = validators['server.port'](value, path); },
   'server.bind': (settings, value, path) => { settings.server.bind = validators['server.bind'](value, path); },
   'server.public': (settings, value, path) => { settings.server.public = validators['server.public'](value, path); },
@@ -402,7 +414,7 @@ export function loadConfig(path?: string): [ConfigSettings, string | null, Set<s
   let loadedSource = source;
   const settings: ConfigSettings = {
     display: { resolution: '1280x720', compositor: 'auto' },
-    stream: { fps: 60, bitrate: { min: 1000000, start: 8000000, max: 40000000 }, encoder: 'auto' },
+    stream: { fps: 60, scale: 1, bitrate: { min: 1000000, start: 8000000, max: 40000000 }, encoder: 'auto' },
     server: { port: 8080, bind: '127.0.0.1', public: null, allow_origin: null, tls_cert: null, tls_key: null, ice_servers: null },
     keyboard: { layout: 'us' },
     audio: { output: 'auto', mic: 'on-demand', background: 'continue', echo_cancellation: true, noise_suppression: true, auto_gain_control: true },
@@ -464,6 +476,7 @@ export function applyTo(args: Record<string, unknown>, settings: ConfigSettings,
     ['fps', 'SCREEN_RELAY_FPS', 'stream.fps', settings.stream.fps],
     ['encoder', 'SCREEN_RELAY_ENCODER', 'stream.encoder', settings.stream.encoder],
     ['ice-server', 'SCREEN_RELAY_ICE_SERVERS', 'server.ice_servers', present.has('server.ice_servers') ? settings.server.ice_servers : undefined],
+    ['streamScale', 'SCREEN_RELAY_STREAM_SCALE', 'stream.scale', settings.stream.scale],
     ['bitrateMin', 'SCREEN_RELAY_BITRATE_MIN', 'stream.bitrate.min', settings.stream.bitrate.min],
     ['bitrateStart', 'SCREEN_RELAY_BITRATE_START', 'stream.bitrate.start', settings.stream.bitrate.start],
     ['bitrateMax', 'SCREEN_RELAY_BITRATE_MAX', 'stream.bitrate.max', settings.stream.bitrate.max],

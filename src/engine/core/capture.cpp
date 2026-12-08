@@ -292,7 +292,7 @@ struct CaptureEncoder::Impl {
       const PixelFormat format = source->pixelFormat();
       require(format == PixelFormat::BGRA || format == PixelFormat::ARGB, "unsupported capture pixel format");
       SurfacePlan plan;
-      source = fitCaptureSourceToBudget(std::move(source), settings.fps, &plan);
+      source = fitCaptureSourceToBudget(std::move(source), settings.fps, &plan, settings.stream_scale);
       if (plan.scaled()) {
         std::fprintf(stderr, "capture: scaling %dx%d to %dx%d (%s, H.264 level %u.%u at %u fps)\n",
                      plan.source_width, plan.source_height, plan.stream_width, plan.stream_height,
