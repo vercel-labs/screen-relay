@@ -505,7 +505,7 @@ bool parseConfig(int argc, char** argv, Config& config) {
       config.port = unsigned(port);
     } else if (option == "--fps") {
       uint64_t fps;
-      if (!unsignedNumber(value, fps) || fps < 10 || fps > 240)
+      if (!unsignedNumber(value, fps) || fps < min_fps || fps > max_fps)
         throw std::runtime_error("FPS must be an integer from 10 to 240");
       config.fps = unsigned(fps);
     } else if (option == "--bitrate-min") config.bitrate_min = bitrate(value);

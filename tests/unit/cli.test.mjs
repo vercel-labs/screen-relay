@@ -435,6 +435,7 @@ test('setup installs the XFCE packages only when the requested X11 session uses 
   cpSync(join(root, 'packages.tsv'), join(directory, 'packages.tsv'));
   try {
     assert.deepEqual(planSetup({ backends: ['wayland'] }).groups, ['core', 'x11', 'wayland']);
+    assert.deepEqual(planSetup({ backends: ['android'] }).groups, ['core', 'x11', 'android']);
     assert.deepEqual(planSetup({ backends: ['x11', 'wayland'], desktop: 'none' }).groups, ['core', 'x11', 'wayland']);
     assert.deepEqual(planSetup({ backends: ['x11', 'wayland'] }).groups, ['core', 'x11', 'wayland', 'xfce']);
   } finally {

@@ -16,6 +16,7 @@ export const BACKEND_PROGRAMS = {
   wayland: ['sway', 'Xwayland', 'swaymsg', 'foot'],
   macos: [],
   windows: [],
+  android: [],
 };
 
 export const HINTS: Record<string, string> = {
@@ -379,8 +380,8 @@ export class Session {
       delete this.env.WAYLAND_DISPLAY;
       delete this.env.XAUTHORITY;
     }
-    if (backend === 'x11' && this.args.output !== undefined) {
-      throw new Failure('invalid_input', '--output is only supported with the Wayland backend', 'Use --backend wayland with --output, or remove --output for X11.');
+    if ((backend === 'x11' || backend === 'android') && this.args.output !== undefined) {
+      throw new Failure('invalid_input', `--output is not supported with the ${backend} backend`, `Use --backend wayland with --output, or remove --output for ${backend}.`);
     }
     if (backend === 'wayland' && this.args.display && !process.env.XDG_RUNTIME_DIR) {
       throw new Failure('missing_input', 'XDG_RUNTIME_DIR is required to attach to a Wayland display', 'Run `export XDG_RUNTIME_DIR=/run/user/$(id -u)` if that is the compositor\'s runtime directory.');
@@ -391,7 +392,7 @@ export class Session {
     const { desktop, missing, ownBus, layout } = needs;
     let desktopCommand = needs.desktopCommand;
     if (desktopCommand.length && !this.args.display && !ownBus && which('dbus-run-session')) desktopCommand = ['dbus-run-session', '--', ...desktopCommand];
-    if (missing.length) throw new Failure('missing_dependency', `Missing ${missing.join(', ')}`, `Run \`${installCommand(backend)}\`, or check with \`${backend === 'wayland' ? 'SCREEN_RELAY_BACKEND=wayland ' : ''}screen-relay doctor\`.`);
+    if (missing.length) throw new Failure('missing_dependency', `Missing ${missing.join(', ')}`, `Run \`${installCommand(backend)}\`, or check with \`${backend === 'wayland' || backend === 'android' ? `SCREEN_RELAY_BACKEND=${backend} ` : ''}screen-relay doctor\`.`);
     const audio = audioPlan(this.args, backend, attached);
     if (audio) {
       const { path: audioDir, identify } = createPrivateDir('/tmp/sr-pa-');
@@ -637,9 +638,9 @@ export function findEngine(): string | null {
   return which(name) ?? null;
 }
 
-/** Whether a backend attaches to a real desktop instead of starting one. */
+/** Whether a backend attaches to an existing display instead of starting one. */
 export function attaches(backend: string | undefined): boolean {
-  return backend === 'macos' || backend === 'windows';
+  return backend === 'macos' || backend === 'windows' || backend === 'android';
 }
 
 /** Backends the engine reports it was built with; empty when there is no engine. */
@@ -650,7 +651,7 @@ export function compiledBackends(engine: string | null = findEngine()): string[]
 
 /** The command that sets this machine up for a backend. */
 export function installCommand(backend: string): string {
-  return `screen-relay install${backend === 'wayland' ? ' --backend wayland' : ''}`;
+  return `screen-relay install${backend === 'wayland' || backend === 'android' ? ` --backend ${backend}` : ''}`;
 }
 
 /** Resolves the desktop for a session and lists the programs it needs that are not installed. */
@@ -658,7 +659,7 @@ export function sessionNeeds(backend: (typeof BACKENDS)[number], args: { display
   const desktop = attaches(backend) ? 'none' : args.desktop || (args.display ? 'none' : backend === 'wayland' ? 'foot' : 'xfce');
   const desktopCommand = desktop === 'xfce' ? ['xfce4-session'] : desktop === 'none' ? [] : splitCommand(desktop);
   const layout = args.keyboardLayout ?? 'us';
-  const needed = attaches(backend) ? [] : backend === 'wayland'
+  const needed = attaches(backend) ? (backend === 'android' ? ['setpriv'] : []) : backend === 'wayland'
     ? ['setpriv', ...(args.display ? [] : BACKEND_PROGRAMS.wayland.filter((program) => program !== 'foot')), ...(desktopCommand.length ? [desktopCommand[0]] : [])]
     : ['setpriv', ...(args.display ? [] : ['Xvfb', 'xauth']), ...(desktopCommand.length ? ['xprop', 'xwininfo', desktopCommand[0]] : []), ...(!args.display && layout !== 'us' ? ['setxkbmap'] : [])];
   const missing = needed.filter((program) => !which(program));
@@ -672,17 +673,20 @@ export function requestedBackend(explicit: string | undefined, display?: string)
   const requested = explicit !== undefined ? backendValue(explicit, 'SCREEN_RELAY_BACKEND')
     : process.platform === 'darwin' ? 'macos'
     : process.platform === 'win32' ? 'windows'
-    : display !== undefined && !display.includes(':') ? 'wayland' : undefined;
+    : display !== undefined ? (display.includes(':') ? 'x11' : 'wayland') : undefined;
   const owner = requested === 'macos' ? 'darwin' : requested === 'windows' ? 'win32' : 'linux';
   if (requested && !process.platform.startsWith(owner)) {
     throw new Failure('invalid_input', `The ${requested} backend is only supported on ${requested === 'macos' ? 'macOS' : requested === 'windows' ? 'Windows' : 'Linux'}`,
-      process.platform === 'darwin' ? 'Use --backend macos on macOS.' : process.platform === 'win32' ? 'Use --backend windows on Windows.' : 'Use --backend x11 or --backend wayland on Linux.');
+      process.platform === 'darwin' ? 'Use --backend macos on macOS.' : process.platform === 'win32' ? 'Use --backend windows on Windows.' : 'Use --backend x11, --backend wayland, or --backend android on Linux.');
   }
   if (requested === 'x11' && display !== undefined && !display.includes(':')) {
     throw new Failure('invalid_input', `${display} is a Wayland socket, not an X display`, `Run \`screen-relay up -d --backend wayland --display ${display}\``);
   }
   if (requested === 'wayland' && display !== undefined && display.includes(':')) {
     throw new Failure('invalid_input', `${display} is an X display, not a Wayland socket`, `Run \`screen-relay up -d --backend x11 --display ${display}\``);
+  }
+  if (requested === 'android' && display !== undefined) {
+    throw new Failure('invalid_input', '--display is not supported with the android backend', 'Remove --display and set RELAY_ANDROID_SOCK to choose the Android frame socket.');
   }
   return requested;
 }
@@ -691,7 +695,7 @@ export function requestedBackend(explicit: string | undefined, display?: string)
 export function resolveBackend(explicit: string | undefined, display?: string): (typeof BACKENDS)[number] {
   const requested = requestedBackend(explicit, display);
   const available = compiledBackends();
-  const backend = requested ?? (!available.length || available.includes('x11') ? 'x11' : 'wayland');
+  const backend = requested ?? (!available.length || available.includes('x11') ? 'x11' : available.includes('wayland') ? 'wayland' : available.includes('android') ? 'android' : 'x11');
   if (available.length && !available.includes(backend)) {
     const hint = backend === 'macos' ? 'Rebuild relay-engine with the macos backend.'
       : backend === 'windows' ? 'Run `screen-relay install`.' : `Run \`screen-relay install --backend ${backend}\``;

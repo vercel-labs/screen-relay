@@ -34,8 +34,8 @@ Precedence, highest first:
 | `audio.echo_cancellation` | `true` | `true` or `false`; a browser microphone default the viewer can change | `SCREEN_RELAY_AUDIO_ECHO_CANCELLATION` |
 | `audio.noise_suppression` | `true` | `true` or `false`; a browser microphone default the viewer can change | `SCREEN_RELAY_AUDIO_NOISE_SUPPRESSION` |
 | `audio.auto_gain_control` | `true` | `true` or `false`; a browser microphone default the viewer can change | `SCREEN_RELAY_AUDIO_AUTO_GAIN_CONTROL` |
-| `backend` | Linux: `x11` when the engine has it, else `wayland`. macOS: `macos`. Windows: `windows` | `x11`, `wayland`, `macos` or `windows`; `--backend` overrides it | `SCREEN_RELAY_BACKEND` |
-| `desktop` | `xfce` (x11) or `foot` (wayland) | `xfce`, `none`, or a desktop command; defaults to `none` with `--display`; ignored on macOS and Windows, which start no desktop | `SCREEN_RELAY_DESKTOP` |
+| `backend` | Linux: `x11` when the engine has it, else `wayland` or `android`. macOS: `macos`. Windows: `windows` | `x11`, `wayland`, `android`, `macos` or `windows`; `--backend` overrides it | `SCREEN_RELAY_BACKEND` |
+| `desktop` | `xfce` (x11), `foot` (wayland), or `none` (android) | `xfce`, `none`, or a desktop command; defaults to `none` with `--display`; ignored on `android`, macOS and Windows, which start no desktop | `SCREEN_RELAY_DESKTOP` |
 
 Example:
 
@@ -63,4 +63,4 @@ audio:
 
 `audio.output: off` and `audio.mic: off` are authoritative: they turn desktop audio or the session microphone off for every viewer and client, and the microphone works on Linux only. The three processing keys are the browser microphone defaults each viewer can change locally. The `up` flags are `--audio-output`, `--mic`, and `--audio-background` for the string keys, and `--echo-cancellation`, `--noise-suppression`, and `--auto-gain-control` for the booleans, each boolean with a `--no-` form that turns its processing default off. `SCREEN_RELAY_AUDIO_ECHO_CANCELLATION`, `SCREEN_RELAY_AUDIO_NOISE_SUPPRESSION`, and `SCREEN_RELAY_AUDIO_AUTO_GAIN_CONTROL` take `true` or `false`.
 
-There is no live reload or resize. Run `screen-relay down`, edit the file, then run `screen-relay up -d`. With `--display`, `display.resolution` is ignored and `up` uses the existing display's size, with a warning. macOS ignores `display.resolution` the same way. Client commands use `SCREEN_RELAY_URL` and `SCREEN_RELAY_TOKEN_FILE` instead of the config file.
+There is no live reload or resize. Run `screen-relay down`, edit the file, then run `screen-relay up -d`. With `--display`, `display.resolution` is ignored and `up` uses the existing display's size, with a warning. `android` (which uses `RELAY_ANDROID_SIZE`), macOS and Windows ignore `display.resolution` the same way. Client commands use `SCREEN_RELAY_URL` and `SCREEN_RELAY_TOKEN_FILE` instead of the config file.

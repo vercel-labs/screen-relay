@@ -50,8 +50,8 @@ audio:
   # true or false. Browser microphone default; each viewer can override it.
   auto_gain_control: true
 
-# Linux only. xfce, none, or a command. Default: xfce (x11) or foot (wayland), or none with --display.
+# Linux only (x11 and wayland). xfce, none, or a command. Default: xfce (x11), foot (wayland), or none with --display or on android.
 # desktop: xfce
 
-# x11, wayland, macos, or windows. Default: x11 when the engine has it, else wayland; macos on macOS; windows on Windows.
+# x11, wayland, android, macos, or windows. Default: x11 when the engine has it, else wayland or android; macos on macOS; windows on Windows.
 # backend: x11

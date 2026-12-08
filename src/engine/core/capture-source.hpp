@@ -12,6 +12,7 @@
 namespace relay {
 constexpr int min_frame_width = 320, max_frame_width = 16384;
 constexpr int min_frame_height = 240, max_frame_height = 16384;
+constexpr unsigned min_fps = 10, max_fps = 240;
 
 /** Throws unless width and height are even and inside the supported root size limits. */
 inline void requireSurfaceSize(int width, int height) {
