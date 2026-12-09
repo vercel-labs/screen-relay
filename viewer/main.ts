@@ -2160,6 +2160,7 @@ function checkAccess(current: number) {
   fetch('/capabilities', { cache: 'no-store', redirect: 'error', headers: authHeaders() })
     .then((response) => {
       if (response.status !== 401 || current !== epoch) return;
+      clearSession();
       clearTimeout(retryTimer);
       setStatus(accessToken ? 'Access token rejected' : 'Access token required');
       setExpanded(true);
