@@ -209,7 +209,7 @@ jobs:
           if npm view --prefer-online "${PACKAGE_NAME}@${VERSION}" version >/dev/null 2>&1; then
             echo "${PACKAGE_NAME}@${VERSION} is already published; skipping"
           else
-            npm publish "${TARBALLS[0]}" --access public
+            npm publish "$PWD/${TARBALLS[0]}" --access public
           fi
       - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
         if: needs.check-release.outputs.needs_pypi_release == 'true'
