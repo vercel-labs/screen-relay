@@ -332,6 +332,7 @@ bool Server::rotateToken(bool revoke_all_grants, size_t& revoked_count) {
   std::string next_token;
   if (config.token_file.empty() || !readTokenFile(config.token_file, next_token)) return false;
   config.token = std::move(next_token);
+  ++token_epoch;
   revoked_count = grants.revokeAll(!revoke_all_grants);
   auto is_master = [](lws* wsi) {
     auto* response = static_cast<HttpResponse*>(lws_wsi_user(wsi));
@@ -627,11 +628,24 @@ bool randomHexToken(std::string& out) {
   }
   return true;
 }
-/** True when the HTTP request carries the host token or a redeemed owner session token. */
-bool authenticatedOwner(const Server& s, lws* wsi) {
-  if (authenticated(s.config, wsi)) return true;
+/** True when the HTTP request carries the host token or a redeemed owner session token; binds response to that credential. */
+bool authenticatedOwner(const Server& s, lws* wsi, HttpResponse* response) {
+  if (authenticated(s.config, wsi)) {
+    if (response) { response->grant_id = 0; response->guest = false; response->auth_epoch = s.token_epoch; }
+    return true;
+  }
   const auto* grant = s.grants.find(httpBearer(wsi), Grants::Clock::now());
-  return grant && grant->scope == GrantScope::owner;
+  if (grant && grant->scope == GrantScope::owner) {
+    if (response) { response->grant_id = grant->id; response->guest = false; response->auth_epoch = 0; }
+    return true;
+  }
+  return false;
+}
+/** True when the credential bound to an admitted HTTP request is still valid. */
+bool httpCredentialActive(const Server& s, const HttpResponse& response) {
+  if (s.config.token.empty()) return true;
+  return response.grant_id ? s.grants.active(response.grant_id, Grants::Clock::now())
+                           : response.auth_epoch == s.token_epoch;
 }
 /** True when the request arrived on the dedicated loopback-only admin vhost. */
 bool onAdminVhost(const Server& s, lws* wsi) {
@@ -840,7 +854,7 @@ int rtcOfferStart(lws* wsi, HttpResponse* response, Server* s) {
   s->rtc.offer_uploads.erase(upload_key);
   lws_set_timer_usecs(wsi, LWS_SET_TIMER_USEC_CANCEL);
   if (!complete) return -1;
-  if (response->grant_id && !s->grants.active(response->grant_id, Grants::Clock::now())) {
+  if (!httpCredentialActive(*s, *response)) {
     return errorResponse(wsi, response, HTTP_STATUS_UNAUTHORIZED, "unauthorized");
   }
   if (s->rtc.hasOffer()) {
@@ -870,6 +884,7 @@ int rtcOfferStart(lws* wsi, HttpResponse* response, Server* s) {
   s->rtc.offer.stage = Server::RtcOfferStage::gathering;
   s->rtc.offer.can_input = can_input;
   s->rtc.offer.grant_id = response->grant_id;
+  s->rtc.offer.auth_epoch = response->auth_epoch;
   s->rtc.offer.guest = response->guest;
   session->startOffer(std::move(offer));
   lws_set_timer_usecs(wsi, 5000000);
@@ -952,7 +967,7 @@ int serve(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t le
     case LWS_CALLBACK_HTTP: {
       const std::string path(static_cast<const char*>(in), len);
       auto* response = static_cast<HttpResponse*>(user);
-      if (response) { response->input_reply = false; response->input_headers = false; response->clip_request = false; response->reply_status = 0; response->rtc_offer = false; response->rtc_session_id = 0; response->guest = false; }
+      if (response) { response->input_reply = false; response->input_headers = false; response->clip_request = false; response->reply_status = 0; response->rtc_offer = false; response->rtc_session_id = 0; response->grant_id = 0; response->auth_epoch = 0; response->guest = false; }
       const bool admin_vhost = onAdminVhost(*s, wsi);
       if (admin_vhost && path != "/token" && path != "/grants" && path.rfind("/grants/", 0) != 0 &&
           path != "/health" && path != "/capabilities") {
@@ -1004,7 +1019,7 @@ int serve(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t le
           return errorResponse(wsi, response, HTTP_STATUS_METHOD_NOT_ALLOWED, "method_not_allowed");
         }
         if (!localRequest(s->config, wsi)) return errorResponse(wsi, response, HTTP_STATUS_FORBIDDEN, "forbidden");
-        if (!authenticatedOwner(*s, wsi)) return errorResponse(wsi, response, HTTP_STATUS_UNAUTHORIZED, "unauthorized");
+        if (!authenticatedOwner(*s, wsi, response)) return errorResponse(wsi, response, HTTP_STATUS_UNAUTHORIZED, "unauthorized");
         uint64_t length = 0;
         if (const auto status = inputLength(header(wsi, WSI_TOKEN_HTTP_CONTENT_LENGTH), length)) {
           return errorResponse(wsi, response, status, status == HTTP_STATUS_LENGTH_REQUIRED ? "length_required" :
@@ -1019,7 +1034,7 @@ int serve(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t le
           return errorResponse(wsi, response, HTTP_STATUS_METHOD_NOT_ALLOWED, "method_not_allowed");
         }
         if (!localRequest(s->config, wsi)) return errorResponse(wsi, response, HTTP_STATUS_FORBIDDEN, "forbidden");
-        if (!authenticatedOwner(*s, wsi) && !s->grants.find(httpBearer(wsi), Grants::Clock::now())) {
+        if (!authenticatedOwner(*s, wsi, response) && !s->grants.find(httpBearer(wsi), Grants::Clock::now())) {
           return errorResponse(wsi, response, HTTP_STATUS_UNAUTHORIZED, "unauthorized");
         }
         return jsonResponse(wsi, response, HTTP_STATUS_OK, s->rtcConfigJson());
@@ -1032,10 +1047,13 @@ int serve(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t le
         }
         if (!localRequest(s->config, wsi)) return errorResponse(wsi, response, HTTP_STATUS_FORBIDDEN, "forbidden");
         response->grant_id = 0;
+        response->auth_epoch = 0;
         response->guest = false;
         Socket requested_socket = Socket::stream;
         const bool caller_is_master = authenticated(s->config, wsi);
-        if (!caller_is_master) {
+        if (caller_is_master) {
+          response->auth_epoch = s->token_epoch;
+        } else {
           const auto* grant = s->grants.find(httpBearer(wsi), Grants::Clock::now());
           if (!grant) return errorResponse(wsi, response, HTTP_STATUS_UNAUTHORIZED, "unauthorized");
           response->grant_id = grant->id;
@@ -1118,7 +1136,7 @@ int serve(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t le
           return errorResponse(wsi, response, HTTP_STATUS_METHOD_NOT_ALLOWED, "method_not_allowed");
         }
         if (!localRequest(s->config, wsi)) return errorResponse(wsi, response, HTTP_STATUS_FORBIDDEN, "forbidden");
-        if (!authenticatedOwner(*s, wsi)) return errorResponse(wsi, response, HTTP_STATUS_UNAUTHORIZED, "unauthorized");
+        if (!authenticatedOwner(*s, wsi, response)) return errorResponse(wsi, response, HTTP_STATUS_UNAUTHORIZED, "unauthorized");
         if (!s->clipboard.available()) return errorResponse(wsi, response, HTTP_STATUS_SERVICE_UNAVAILABLE, "clipboard_unavailable");
         if (!write) {
           if (!s->clipboard.submit(wsi, std::nullopt)) return errorResponse(wsi, response, HTTP_STATUS_SERVICE_UNAVAILABLE, "clipboard_busy");
@@ -1137,7 +1155,7 @@ int serve(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t le
       if (path == "/clips" || path.rfind("/clips/", 0) == 0) {
         if (!response) return -1;
         if (!localRequest(s->config, wsi)) return errorResponse(wsi, response, HTTP_STATUS_FORBIDDEN, "forbidden");
-        if (!authenticatedOwner(*s, wsi)) return errorResponse(wsi, response, HTTP_STATUS_UNAUTHORIZED, "unauthorized");
+        if (!authenticatedOwner(*s, wsi, response)) return errorResponse(wsi, response, HTTP_STATUS_UNAUTHORIZED, "unauthorized");
         if (!backend.clips) return errorResponse(wsi, response, HTTP_STATUS_BAD_REQUEST, "unsupported");
         const ClipHooks& clips = *backend.clips;
         if (path == "/clips") {
@@ -1286,7 +1304,7 @@ int serve(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t le
           return errorResponse(wsi, response, HTTP_STATUS_METHOD_NOT_ALLOWED, "method_not_allowed");
         }
         if (!localRequest(s->config, wsi)) return errorResponse(wsi, response, HTTP_STATUS_FORBIDDEN, "forbidden");
-        if (!authenticatedOwner(*s, wsi)) return errorResponse(wsi, response, HTTP_STATUS_UNAUTHORIZED, "unauthorized");
+        if (!authenticatedOwner(*s, wsi, response)) return errorResponse(wsi, response, HTTP_STATUS_UNAUTHORIZED, "unauthorized");
         if (path == "/metrics") return metricsResponse(wsi, response, s);
         if (path == "/health")
           return jsonResponse(wsi, response, s->reboot_recommended ? HTTP_STATUS_SERVICE_UNAVAILABLE : HTTP_STATUS_OK,
@@ -1437,6 +1455,20 @@ int serve(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t le
     }
     case LWS_CALLBACK_HTTP_BODY_COMPLETION: {
       auto* response = static_cast<HttpResponse*>(user);
+      if (response && (response->upload || response->input_expected || response->clip_request) &&
+          !httpCredentialActive(*s, *response)) {
+#ifdef RELAY_RTC
+        if (response->rtc_offer) {
+          s->rtc.offer_uploads.erase(response->guest ? response->grant_id : 0);
+          response->rtc_offer = false;
+          lws_set_timer_usecs(wsi, LWS_SET_TIMER_USEC_CANCEL);
+        }
+#endif
+        delete response->upload; response->upload = nullptr;
+        response->clip_request = false;
+        response->input_expected = 0;
+        return errorResponse(wsi, response, HTTP_STATUS_UNAUTHORIZED, "unauthorized");
+      }
       if (response && response->clip_request) {
         if (!backend.clips) return errorResponse(wsi, response, HTTP_STATUS_BAD_REQUEST, "unsupported");
         return clipsStart(wsi, response, s, backend);
@@ -1563,15 +1595,19 @@ int serve(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t le
           lws* client = s->rtc.offer.client;
           const bool offer_can_input = s->rtc.offer.can_input;
           const uint64_t offer_grant_id = s->rtc.offer.grant_id;
+          const uint64_t offer_auth_epoch = s->rtc.offer.auth_epoch;
           const bool offer_guest = s->rtc.offer.guest;
           s->rtc.offer.stage = Server::RtcOfferStage::none;
           s->rtc.offer.client = nullptr;
           s->rtc.offer.can_input = false;
           s->rtc.offer.grant_id = 0;
+          s->rtc.offer.auth_epoch = 0;
           s->rtc.offer.guest = false;
           if (client) lws_set_timer_usecs(client, LWS_SET_TIMER_USEC_CANCEL);
           auto* response = client ? static_cast<HttpResponse*>(lws_wsi_user(client)) : nullptr;
-          const bool grant_expired = offer_grant_id != 0 && !s->grants.active(offer_grant_id, Grants::Clock::now());
+          const bool grant_expired = !s->config.token.empty() &&
+                                     (offer_grant_id != 0 ? !s->grants.active(offer_grant_id, Grants::Clock::now())
+                                                          : offer_auth_epoch != s->token_epoch);
           const RtcAdmission admission = s->planRtcAdmission(offer_grant_id, offer_guest);
           const bool generation_exhausted = s->nextGeneration == UINT32_MAX || s->rtc.next_session_id == UINT64_MAX;
           if (outcome == RtcOfferOutcome::failed || grant_expired || !admission.allowed || generation_exhausted || !client || !response) {
@@ -1724,8 +1760,15 @@ int serve(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t le
       for (auto& reply : s->clipboard.take()) {
         auto* response = static_cast<HttpResponse*>(lws_wsi_user(reply.client));
         if (!response) continue;
-        response->image = new std::vector<uint8_t>(reply.body.begin(), reply.body.end());
-        response->image_status = reply.status; response->image_type = "application/json";
+        if (!httpCredentialActive(*s, *response)) {
+          const std::string body = "{\"error\":\"unauthorized\"}";
+          response->image = new std::vector<uint8_t>(body.begin(), body.end());
+          response->image_status = HTTP_STATUS_UNAUTHORIZED;
+        } else {
+          response->image = new std::vector<uint8_t>(reply.body.begin(), reply.body.end());
+          response->image_status = reply.status;
+        }
+        response->image_type = "application/json";
         response->image_headers = false; response->offset = 0;
         lws_callback_on_writable(reply.client);
       }
@@ -1734,12 +1777,19 @@ int serve(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t le
         if (!s->screenshot_client) { s->screenshot.finish(); return 0; }
         auto* response = static_cast<HttpResponse*>(lws_wsi_user(s->screenshot_client));
         if (!response) { s->screenshot_client = nullptr; s->screenshot.finish(); return 0; }
-        response->image_status = error.empty() ? HTTP_STATUS_OK : HTTP_STATUS_SERVICE_UNAVAILABLE;
-        response->image_type = error.empty() ? "image/png" : "application/json";
-        if (!error.empty()) {
-          std::cerr << "Screenshot failed: " << error << '\n';
-          const std::string body = "{\"error\":\"screenshot_unavailable\"}";
+        if (!httpCredentialActive(*s, *response)) {
+          const std::string body = "{\"error\":\"unauthorized\"}";
           image.assign(body.begin(), body.end());
+          response->image_status = HTTP_STATUS_UNAUTHORIZED;
+          response->image_type = "application/json";
+        } else {
+          response->image_status = error.empty() ? HTTP_STATUS_OK : HTTP_STATUS_SERVICE_UNAVAILABLE;
+          response->image_type = error.empty() ? "image/png" : "application/json";
+          if (!error.empty()) {
+            std::cerr << "Screenshot failed: " << error << '\n';
+            const std::string body = "{\"error\":\"screenshot_unavailable\"}";
+            image.assign(body.begin(), body.end());
+          }
         }
         response->image = new std::vector<uint8_t>(std::move(image));
         lws_callback_on_writable(s->screenshot_client);

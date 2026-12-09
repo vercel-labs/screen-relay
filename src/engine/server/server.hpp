@@ -30,7 +30,7 @@ struct HttpResponse {
   std::string* upload;
   size_t offset;
   Target target;
-  uint64_t upload_expected, grant_id, rtc_session_id;
+  uint64_t upload_expected, grant_id, auth_epoch, rtc_session_id;
   bool image_headers, input_reply, input_headers, clip_request, closing, rtc_offer, guest;
   unsigned reply_status, image_status;
   const char* image_type;
@@ -65,6 +65,7 @@ struct Server {
 
   Config config;
   Grants grants;
+  uint64_t token_epoch = 1;
   lws_context* context = nullptr;
   lws_vhost* admin_vhost = nullptr;
   std::shared_ptr<InputWake> wake = std::make_shared<InputWake>();
@@ -117,6 +118,7 @@ struct Server {
     lws* client = nullptr;
     std::shared_ptr<RtcSession> session;
     uint64_t grant_id = 0;
+    uint64_t auth_epoch = 0;
     bool guest = false;
     bool can_input = false;
     uint64_t guestKey() const { return guest ? grant_id : 0; }

@@ -97,6 +97,7 @@ int main(int argc, char** argv) {
   main_info.alpn = "http/1.1";
   main_info.retry_and_idle_policy = &ws_retry;
   if (!config.cert.empty()) {
+    main_info.options |= LWS_SERVER_OPTION_DO_SSL_GLOBAL_INIT;
     main_info.ssl_cert_filepath = config.cert.c_str();
     main_info.ssl_private_key_filepath = config.key.c_str();
   }
