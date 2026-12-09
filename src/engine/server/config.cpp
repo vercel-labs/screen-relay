@@ -1,5 +1,6 @@
 #include "config.hpp"
 #include "backend.hpp"
+#include "core/virtual-display-spec.hpp"
 #include <algorithm>
 #include <charconv>
 #include <filesystem>
@@ -434,6 +435,7 @@ bool parseConfig(int argc, char** argv, Config& config) {
     if (option == "--help") {
       std::cout << "Usage: relay-engine [--bind ADDRESS] [--port PORT] [--viewer-dir DIR]\n"
                    "  [--backend NAME] [--output NAME] [--encoder auto|x264|NAME] [--check]\n"
+                   "  [--virtual-display WIDTHxHEIGHT[@1x|@2x] [--virtual-display-main]]\n"
                    "  [--ice-server URL]... [--ice-servers-file FILE]\n"
                    "  [--audio-output auto|off] [--mic on-demand|off] [--audio-attached]\n"
                    "  [--audio-background continue|pause] [--echo-cancellation on|off]\n"
@@ -451,6 +453,9 @@ bool parseConfig(int argc, char** argv, Config& config) {
                    "origin is a lowercase https://HOST[:PORT] origin, or http://localhost[:PORT] or\n"
                    "http://127.0.0.1[:PORT] for a page served on the machine itself.\n"
                    "--check initializes the backend and exits without starting capture or the server.\n"
+                   "--virtual-display WIDTHxHEIGHT[@1x|@2x] creates the one display the\n"
+                   "engine owns (macOS only; the scale defaults to @2x, as in 1512x982).\n"
+                   "--virtual-display-main moves it to the main position.\n"
                    "Audio defaults: output auto, mic on-demand, background continue, echo cancellation, noise\n"
                    "suppression and auto gain control on; --audio-attached marks a session attached to an\n"
                    "existing desktop.\n"
@@ -462,13 +467,22 @@ bool parseConfig(int argc, char** argv, Config& config) {
     if (option == "--behind-tls-proxy") { config.proxy = true; continue; }
     if (option == "--insecure-local") { config.insecure_local = true; continue; }
     if (option == "--check") { config.check = true; continue; }
+    if (option == "--virtual-display-main") { config.virtual_display_main = true; continue; }
     if (option == "--audio-attached") { config.audio_attached = true; continue; }
     if (++i == argc) throw std::runtime_error("Missing value for " + option);
     const std::string value = argv[i];
     if (option == "--bind") config.bind = value;
     else if (option == "--backend") config.backend = value;
     else if (option == "--output") config.output = value;
-    else if (option == "--audio-output") config.audio_output = choice(option, value, "auto", "off");
+    else if (option == "--virtual-display") {
+      VirtualDisplaySpec spec;
+      std::string error;
+      if (!parseVirtualDisplaySpec(value, spec, error)) throw std::runtime_error(error);
+      config.virtual_display = true;
+      config.virtual_width = unsigned(spec.width);
+      config.virtual_height = unsigned(spec.height);
+      config.virtual_scale = unsigned(spec.scale);
+    } else if (option == "--audio-output") config.audio_output = choice(option, value, "auto", "off");
     else if (option == "--mic") config.mic = choice(option, value, "on-demand", "off");
     else if (option == "--audio-background") config.audio_policy.background_continue = choice(option, value, "continue", "pause");
     else if (option == "--echo-cancellation") config.audio_policy.echo_cancellation = choice(option, value, "on", "off");
@@ -535,6 +549,12 @@ bool parseConfig(int argc, char** argv, Config& config) {
     else throw std::runtime_error("Unknown option: " + option);
   }
   backendFor(config.backend);
+  if (config.virtual_display && config.backend != "macos")
+    throw std::runtime_error("--virtual-display is only available on the macOS backend");
+  if (config.virtual_display && !config.output.empty())
+    throw std::runtime_error("Choose --output or --virtual-display, not both");
+  if (config.virtual_display_main && !config.virtual_display)
+    throw std::runtime_error("--virtual-display-main needs --virtual-display");
   if (config.cert.empty() != config.key.empty() || (config.proxy && !config.cert.empty()))
     throw std::runtime_error("Choose a TLS certificate/key pair or a TLS proxy");
   if (config.bitrate_min > config.bitrate_start || config.bitrate_start > config.bitrate_max)

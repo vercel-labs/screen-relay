@@ -15,7 +15,7 @@
 namespace relay {
 #ifdef RELAY_BACKEND_x11
 namespace x11 {
-bool initializeNativeBackend(const std::string& output, unsigned fps);
+bool initializeNativeBackend(const NativeOptions& options);
 std::unique_ptr<CaptureSource> makeCaptureSource();
 std::unique_ptr<InputBackend> makeInputBackend();
 std::unique_ptr<ClipboardBackend> makeClipboard(ClipboardChanged changed);
@@ -23,7 +23,7 @@ std::unique_ptr<ClipboardBackend> makeClipboard(ClipboardChanged changed);
 #endif
 #ifdef RELAY_BACKEND_wayland
 namespace wayland {
-bool initializeNativeBackend(const std::string& output, unsigned fps);
+bool initializeNativeBackend(const NativeOptions& options);
 std::unique_ptr<CaptureSource> makeCaptureSource();
 std::unique_ptr<InputBackend> makeInputBackend();
 std::unique_ptr<ClipboardBackend> makeClipboard(ClipboardChanged changed);
@@ -31,7 +31,7 @@ std::unique_ptr<ClipboardBackend> makeClipboard(ClipboardChanged changed);
 #endif
 #ifdef RELAY_BACKEND_windows
 namespace windows {
-bool initializeNativeBackend(const std::string& output, unsigned fps);
+bool initializeNativeBackend(const NativeOptions& options);
 std::unique_ptr<CaptureSource> makeCaptureSource();
 std::unique_ptr<InputBackend> makeInputBackend();
 std::unique_ptr<ClipboardBackend> makeClipboard(ClipboardChanged changed);
@@ -39,7 +39,7 @@ std::unique_ptr<ClipboardBackend> makeClipboard(ClipboardChanged changed);
 #endif
 #ifdef RELAY_BACKEND_macos
 namespace macos {
-bool initializeNativeBackend(const std::string& output, unsigned fps);
+bool initializeNativeBackend(const NativeOptions& options);
 std::unique_ptr<CaptureSource> makeCaptureSource();
 std::unique_ptr<InputBackend> makeInputBackend();
 std::unique_ptr<ClipboardBackend> makeClipboard(ClipboardChanged changed);
@@ -47,7 +47,7 @@ std::unique_ptr<ClipboardBackend> makeClipboard(ClipboardChanged changed);
 #endif
 #ifdef RELAY_BACKEND_android
 namespace android {
-bool initializeNativeBackend(const std::string& output, unsigned fps);
+bool initializeNativeBackend(const NativeOptions& options);
 std::unique_ptr<CaptureSource> makeCaptureSource();
 std::unique_ptr<InputBackend> makeInputBackend();
 std::unique_ptr<ClipboardBackend> makeClipboard(ClipboardChanged changed);
@@ -78,7 +78,8 @@ const Backend backends[] = {
    RELAY_AUDIO_FACTORY(macos::makeAudioBackend)},
 #endif
 #ifdef RELAY_BACKEND_android
-  {"android", android::initializeNativeBackend, android::makeCaptureSource, android::makeInputBackend, android::makeClipboard},
+  {"android", android::initializeNativeBackend, android::makeCaptureSource, android::makeInputBackend, android::makeClipboard,
+   nullptr},
 #endif
 };
 #undef RELAY_AUDIO_FACTORY

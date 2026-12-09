@@ -50,6 +50,17 @@ Ace unknownAce(acl_tag_t tag) {
   return ace;
 }
 
+/// Parses engine options with the macOS backend and no viewer check.
+bool parsesVirtualDisplay(std::initializer_list<const char*> options, relay::Config& config) {
+  config = relay::Config{};
+  std::vector<std::string> args{"relay-engine", "--backend", "macos", "--check"};
+  for (const char* option : options) args.emplace_back(option);
+  std::vector<char*> argv;
+  for (auto& arg : args) argv.push_back(arg.data());
+  try { return relay::parseConfig(int(argv.size()), argv.data(), config); }
+  catch (const std::runtime_error&) { return false; }
+}
+
 bool acceptsToken(const std::filesystem::path& viewer, const std::filesystem::path& token) {
   std::vector<std::string> args{"relay-engine", "--viewer-dir", viewer.string(), "--token-file", token.string()};
   std::vector<char*> argv;
@@ -146,6 +157,17 @@ int main() {
 
   setAcl(token, {unknownAce(ACL_EXTENDED_ALLOW)});
   assert(!acceptsToken(viewer, token));
+
+  relay::Config display;
+  assert(parsesVirtualDisplay({"--virtual-display", "1512x982@2x", "--virtual-display-main"}, display));
+  assert(display.virtual_display && display.virtual_display_main && display.virtual_width == 1512 &&
+         display.virtual_height == 982 && display.virtual_scale == 2);
+  assert(parsesVirtualDisplay({"--virtual-display", "1280x720@1x"}, display));
+  assert(display.virtual_display && !display.virtual_display_main && display.virtual_scale == 1);
+  assert(!parsesVirtualDisplay({"--virtual-display", "1512x982@2x", "--output", "5"}, display));
+  assert(!parsesVirtualDisplay({"--virtual-display-main"}, display));
+  assert(!parsesVirtualDisplay({"--virtual-display", "1512x982@3x"}, display));
+  assert(!parsesVirtualDisplay({"--virtual-display", "1512"}, display));
 
   std::filesystem::remove_all(directory);
 }

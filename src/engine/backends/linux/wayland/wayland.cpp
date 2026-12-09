@@ -159,8 +159,8 @@ void Connection::cleanup() {
   display = nullptr;
 }
 
-bool initializeNativeBackend(const std::string& output, unsigned) {
-  selectedOutputName = output;
+bool initializeNativeBackend(const NativeOptions& options) {
+  selectedOutputName = options.output;
   return true;
 }
 }

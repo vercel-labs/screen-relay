@@ -1,6 +1,7 @@
 #pragma once
 #include "core/capture-source.hpp"
 #include "core/input.hpp"
+#include "core/native-options.hpp"
 #include <charconv>
 #include <cstdint>
 #include <cstdlib>
@@ -62,7 +63,7 @@ void swizzleRgbaToBgra(const uint8_t* src, uint8_t* dst, size_t pixels);
 /// Maps a USB HID keyboard usage code to its Android AKEYCODE_* value.
 std::optional<NativeKey> hidToAndroidKey(uint16_t usage);
 
-bool initializeNativeBackend(const std::string& output, unsigned fps);
+bool initializeNativeBackend(const NativeOptions& options);
 std::unique_ptr<CaptureSource> makeCaptureSource();
 std::unique_ptr<InputBackend> makeInputBackend();
 

@@ -13,6 +13,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <iostream>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -264,12 +265,14 @@ class SharedCapture final : public std::enable_shared_from_this<SharedCapture> {
       NSError* outputError = nil;
       if (![stream addStreamOutput:output type:SCStreamOutputTypeScreen sampleHandlerQueue:queue error:&outputError])
         throw std::runtime_error(errorMessage(outputError, "Adding screen capture output"));
+      outputAdded = true;
       if (audio) {
         if (@available(macOS 13.0, *)) {
           audio_queue = dispatch_queue_create("relay.macos.audio", DISPATCH_QUEUE_SERIAL);
           NSError* audioError = nil;
           if (![stream addStreamOutput:output type:SCStreamOutputTypeAudio sampleHandlerQueue:audio_queue error:&audioError])
             throw std::runtime_error(errorMessage(audioError, "Adding desktop audio output"));
+          audioOutputAdded = true;
         }
       }
       auto result = std::make_shared<StartResult>();
@@ -302,11 +305,31 @@ class SharedCapture final : public std::enable_shared_from_this<SharedCapture> {
       dispatch_resume(timer);
     }
   }
-  /// Releases the current stream, its queues, and its timer.
+  /// Releases the current stream, its queues, and its timer synchronously.
   void stopStream() {
     @autoreleasepool {
       if (timer) { dispatch_source_cancel(timer); timer = nil; }
-      if (started) { started = false; [stream stopCaptureWithCompletionHandler:nil]; }
+      if (stream && started) {
+        started = false;
+        dispatch_semaphore_t completed = dispatch_semaphore_create(0);
+        [stream stopCaptureWithCompletionHandler:^(NSError* error) {
+          (void)error;
+          dispatch_semaphore_signal(completed);
+        }];
+        if (dispatch_semaphore_wait(completed, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) != 0)
+          std::cerr << "Timed out stopping screen capture\n";
+      }
+      if (stream && output && outputAdded) {
+        outputAdded = false;
+        [stream removeStreamOutput:output type:SCStreamOutputTypeScreen error:nil];
+      }
+      if (stream && output && audioOutputAdded) {
+        audioOutputAdded = false;
+        if (@available(macOS 13.0, *))
+          [stream removeStreamOutput:output type:SCStreamOutputTypeAudio error:nil];
+      }
+      if (queue) dispatch_sync(queue, ^{});
+      if (audio_queue) dispatch_sync(audio_queue, ^{});
       stream = nil;
       output = nil;
       queue = nil;
@@ -335,7 +358,7 @@ class SharedCapture final : public std::enable_shared_from_this<SharedCapture> {
   dispatch_queue_t audio_queue = nil;
   dispatch_source_t timer = nil;
   std::mutex stream_mutex;
-  bool started = false;
+  bool started = false, outputAdded = false, audioOutputAdded = false;
 };
 
 /** Provides zero-copy CVPixelBufferRef handles for GPU encoding and lazy CPU BGRA frames for software paths. */

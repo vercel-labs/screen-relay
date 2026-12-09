@@ -508,7 +508,9 @@ void testCaptureNoProducerAndFps() {
   ScopedEnv sock_env("RELAY_ANDROID_SOCK", root.path + "/missing.sock");
 
   const auto assertTimerInterval = [](unsigned requested_fps, long expected_ns, const char* label) {
-    require(relay::android::initializeNativeBackend("", requested_fps), "initializeNativeBackend failed");
+    relay::NativeOptions options;
+    options.fps = requested_fps;
+    require(relay::android::initializeNativeBackend(options), "initializeNativeBackend failed");
     auto source = relay::android::makeCaptureSource();
     itimerspec ts{};
     require(::timerfd_gettime(source->fd(), &ts) == 0, "timerfd_gettime failed");
@@ -523,7 +525,11 @@ void testCaptureNoProducerAndFps() {
   assertTimerInterval(9, 1000000000L / 60L, "fps below the minimum should fall back to 60Hz timerfd interval");
   assertTimerInterval(241, 1000000000L / 60L, "fps above the maximum should fall back to 60Hz timerfd interval");
 
-  require(relay::android::initializeNativeBackend("", 10), "initializeNativeBackend(10) failed");
+  {
+    relay::NativeOptions options;
+    options.fps = 10;
+    require(relay::android::initializeNativeBackend(options), "initializeNativeBackend(10) failed");
+  }
   auto source = relay::android::makeCaptureSource();
   require(source->dimensions() == std::make_pair(320, 240), "dimensions mismatch");
   require(source->pixelFormat() == relay::PixelFormat::BGRA, "pixelFormat mismatch");
@@ -549,7 +555,7 @@ void testCaptureSocketSecurity() {
 
   ScopedEnv size_env("RELAY_ANDROID_SIZE", "320x240");
   ScopedEnv sock_env("RELAY_ANDROID_SOCK", sock_path);
-  require(relay::android::initializeNativeBackend("", 60), "init failed");
+  require(relay::android::initializeNativeBackend(relay::NativeOptions{}), "init failed");
 
   auto source = relay::android::makeCaptureSource();
   pollfd pfd{srv, POLLIN, 0};
@@ -567,7 +573,7 @@ void testCaptureRoundtripExtraFdsAndReusedMemfd() {
 
   ScopedEnv size_env("RELAY_ANDROID_SIZE", "320x240");
   ScopedEnv sock_env("RELAY_ANDROID_SOCK", sock_path);
-  require(relay::android::initializeNativeBackend("", 60), "init failed");
+  require(relay::android::initializeNativeBackend(relay::NativeOptions{}), "init failed");
 
   auto source = relay::android::makeCaptureSource();
 

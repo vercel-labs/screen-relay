@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/native-options.hpp"
 #include "virtual-keyboard-unstable-v1-client-protocol.h"
 #include "wlr-screencopy-unstable-v1-client-protocol.h"
 #include "wlr-virtual-pointer-unstable-v1-client-protocol.h"
@@ -56,5 +57,5 @@ struct Connection {
   void cleanup();
 };
 
-bool initializeNativeBackend(const std::string& output, unsigned fps);
+bool initializeNativeBackend(const NativeOptions& options);
 }

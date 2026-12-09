@@ -1,5 +1,7 @@
 #include "backends/macos/display.hpp"
+#include "backends/macos/virtual-display.hpp"
 #include "core/capture-source.hpp"
+#include "core/native-options.hpp"
 #include "core/surface-budget.hpp"
 #include <charconv>
 #include <iostream>
@@ -55,9 +57,9 @@ Display findDisplay() {
                            "; online displays: " + names);
 }
 /// Checks screen capture and event posting permissions, requests each missing one once, and validates --output.
-bool initializeNativeBackend(const std::string& output, unsigned fps) {
-  chosen = output;
-  target_fps = fps ? fps : 60u;
+bool initializeNativeBackend(const NativeOptions& options) {
+  chosen = options.output;
+  target_fps = options.fps ? options.fps : 60u;
   const bool screen = CGPreflightScreenCaptureAccess();
   const bool input = CGPreflightPostEventAccess();
   if (!screen) {
@@ -73,6 +75,14 @@ bool initializeNativeBackend(const std::string& output, unsigned fps) {
                  "enable the app that started relay (for example, your terminal), then restart it.\n";
   }
   if (!screen || !input) return false;
+  if (options.virtual_display) {
+    std::string error;
+    const uint32_t id = createVirtualDisplay(options.virtual_spec, error);
+    if (!id) { std::cerr << error << '\n'; return false; }
+    chosen = std::to_string(id);
+    std::cerr << "Owned virtual display " << id << " (" << options.virtual_spec.width << 'x' << options.virtual_spec.height
+              << " points at " << options.virtual_spec.scale << "x, 60 Hz)\n";
+  }
   if (!chosen.empty()) {
     try { findDisplay(); }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return false; }
