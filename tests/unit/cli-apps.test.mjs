@@ -40,6 +40,17 @@ async function waitFor(check, timeout = 10000) {
   return check();
 }
 
+async function fixturePid(path) {
+  let pid;
+  const ready = await waitFor(() => {
+    if (!existsSync(path)) return false;
+    pid = Number(readFileSync(path, 'utf8'));
+    return Number.isSafeInteger(pid) && pid > 0;
+  });
+  assert.equal(ready, true, `the fixture did not write its PID to ${path}`);
+  return pid;
+}
+
 async function session(name) {
   const path = join(directory, name);
   mkdirSync(path, { recursive: true });
@@ -106,7 +117,7 @@ test('screen-relay run hands the app to a holder that stops it with the session'
     process.env.XDG_STATE_HOME = stateHome;
     const script = `process.on('SIGTERM', () => {}); require('node:fs').writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); setInterval(() => {}, 1000)`;
     assert.equal(await cmdRun({ command: 'run', json: true, name: 'desk', app: process.execPath, args: ['-e', script] }), 0);
-    pid = Number(readFileSync(pidFile, 'utf8'));
+    pid = await fixturePid(pidFile);
     assert.equal(alive(pid), true);
     await assert.rejects(cmdRun({ command: 'run', json: true, name: 'desk', app: process.execPath, args: ['-e', 'process.exit(3)'] }), { reason: 'component_failed', message: /exited with code 3/ });
     supervisor.kill('SIGKILL');
@@ -131,7 +142,7 @@ test('background work from a plain app survives the app until the session stops'
     const childScript = "const fs = require('node:fs'); fs.writeFileSync(process.argv[1], 'ready'); process.on('SIGTERM', () => { fs.writeFileSync(process.argv[2], 'stopped'); process.exit(0) }); setInterval(() => {}, 1000)";
     const appScript = "const fs = require('node:fs'); const child = require('node:child_process').spawn(process.execPath, ['-e', process.argv[1], process.argv[2], process.argv[3]], { stdio: 'ignore' }); fs.writeFileSync(process.argv[4], String(child.pid)); const timer = setInterval(() => { if (fs.existsSync(process.argv[5])) { clearInterval(timer); child.unref(); process.exit(0) } }, 20)";
     const started = await startWatcher([process.execPath, '-e', appScript, childScript, ready, stopped, childPid, trigger], desk.env, desk.log, undefined, false);
-    pid = Number(readFileSync(childPid, 'utf8'));
+    pid = await fixturePid(childPid);
     assert.equal(await waitFor(() => existsSync(ready)), true, 'the app did not start a child');
     const holder = parentOf(started.pid);
     writeFileSync(trigger, 'exit');
@@ -170,14 +181,19 @@ test('the holder exits once the app leaves nothing in its group', async () => {
 test('a plain app runs once and a restarted app runs again', async () => {
   const desk = await session('restart-app');
   const marker = join(directory, 'runs');
+  const exitFile = join(directory, 'plain-exit.json');
   const script = "require('node:fs').appendFileSync(process.argv[1], 'run\\n')";
+  const plainScript = `${script}; process.on('exit', (code) => require('node:fs').writeFileSync(process.argv[2], JSON.stringify({ code, holder: process.ppid })))`;
   const runs = () => {
     try { return readFileSync(marker, 'utf8').trim().split('\n').filter(Boolean).length; } catch { return 0; }
   };
   try {
-    const once = await startWatcher([process.execPath, '-e', script, marker], desk.env, desk.log, undefined, false);
-    assert.equal(once.exited, 0);
-    await new Promise((resolve) => setTimeout(resolve, 1500));
+    const once = await startWatcher([process.execPath, '-e', plainScript, marker, exitFile], desk.env, desk.log, undefined, false);
+    assert.equal(await waitFor(() => !alive(once.pid)), true, 'the plain app did not exit');
+    const { code, holder } = JSON.parse(readFileSync(exitFile, 'utf8'));
+    assert.equal(code, 0);
+    if (once.exited !== undefined) assert.equal(once.exited, 0);
+    assert.equal(await waitFor(() => !alive(holder)), true, 'the holder stayed after the plain app exited');
     assert.equal(runs(), 1, 'a plain app was restarted');
     await startWatcher([process.execPath, '-e', script, marker], desk.env, desk.log, undefined, true);
     assert.equal(await waitFor(() => runs() >= 3), true, 'a restarted app did not run again');

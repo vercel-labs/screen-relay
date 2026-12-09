@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
 import { capabilities, connect, createClient, screenshot, status } from '../../dist/sdk/index.js';
+import { nsl1Envelope } from './nsl1-envelope.mjs';
 
 test('HTTP status paths request engine metrics', async () => {
   const server = createServer((request, response) => {
@@ -188,22 +189,16 @@ test('control connections reject unsupported transport overrides', async () => {
   await assert.rejects(connect({ connect: '127.0.0.1' }), { code: 'INVALID_ARGUMENT', message: /do not support ca, certificate, or connect/ });
 });
 
-function packet(type, generation, sequence, payload) {
-  const b = Buffer.alloc(20 + payload.length);
-  b.write('NSL1'); b[4] = 1; b[5] = type;
-  b.writeUInt32BE(generation, 8); b.writeUInt32BE(sequence, 12); b.writeUInt32BE(payload.length, 16); payload.copy(b, 20);
-  return b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength);
-}
 class FakeSocket extends EventTarget {
   static CLOSING = 2;
   constructor(url, protocol) {
     super(); assert.equal(url.pathname, '/control'); assert.deepEqual(protocol, ['nsl1']);
     this.readyState = 1;
     FakeSocket.current = this;
-    queueMicrotask(() => this.dispatchEvent(new MessageEvent('message', { data: packet(4, 7, 0, Buffer.from([5, 0, 2, 208])) })));
+    queueMicrotask(() => this.dispatchEvent(new MessageEvent('message', { data: nsl1Envelope(4, 7, 0, Buffer.from([5, 0, 2, 208])) })));
   }
   send(data) { this.sent = Buffer.from(data); }
-  reply(sequence, status = 0) { this.dispatchEvent(new MessageEvent('message', { data: packet(5, 7, sequence, Buffer.from([status])) })); }
+  reply(sequence, status = 0) { this.dispatchEvent(new MessageEvent('message', { data: nsl1Envelope(5, 7, sequence, Buffer.from([status])) })); }
   close() { this.readyState = 3; this.dispatchEvent(new Event('close')); }
 }
 
@@ -246,7 +241,7 @@ test('malformed response closes session and rejects pending input', async () => 
   try {
     const session = await connect();
     const pending = session.input({ type: 'releaseAll' });
-    FakeSocket.current.dispatchEvent(new MessageEvent('message', { data: packet(5, 99, 1, Buffer.from([0])) }));
+    FakeSocket.current.dispatchEvent(new MessageEvent('message', { data: nsl1Envelope(5, 99, 1, Buffer.from([0])) }));
     await assert.rejects(pending, { code: 'PROTOCOL_ERROR' });
     assert.equal(FakeSocket.current.readyState, 3);
   } finally { globalThis.WebSocket = original; }

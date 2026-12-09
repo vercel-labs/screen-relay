@@ -1,12 +1,12 @@
 import { spawn, spawnSync, type ChildProcess, type SpawnOptions } from 'node:child_process';
-import { accessSync, constants, statSync } from 'node:fs';
+import { accessSync, constants, existsSync, readdirSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { delimiter, dirname, extname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Failure } from '../output.js';
 
 export const DEFAULT_PORT = 8080;
-export const COMPONENTS: string[] = ['display', 'dbus', 'desktop', 'engine', 'apps'];
+export const COMPONENTS: string[] = ['display', 'dbus', 'audio', 'desktop', 'engine', 'apps'];
 export const LAUNCHER_DIR = dirname(fileURLToPath(import.meta.url));
 
 declare const __RELAY_VERSION__: string;
@@ -52,6 +52,21 @@ export function which(program: string): string | undefined {
     }
   }
   return undefined;
+}
+
+/** The ALSA PulseAudio plugin that lets ALSA applications reach PulseAudio, or null when it is missing. */
+export function pulsePlugin(): string | null {
+  const directories = ['/usr/lib/alsa-lib', '/usr/lib64/alsa-lib'];
+  try {
+    for (const entry of readdirSync('/usr/lib', { withFileTypes: true })) {
+      if (entry.isDirectory()) directories.push(join('/usr/lib', entry.name, 'alsa-lib'));
+    }
+  } catch {}
+  for (const directory of directories) {
+    const file = join(directory, 'libasound_module_pcm_pulse.so');
+    if (existsSync(file)) return file;
+  }
+  return null;
 }
 
 /** Clears Linux capabilities or leaves the command unchanged on macOS and Windows. */

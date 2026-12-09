@@ -1,18 +1,25 @@
 #include "core/capture-source.hpp"
 #include "core/wait.hpp"
+#include "backends/macos/audio-sink.hpp"
+#include "backends/macos/audio.hpp"
 #include "backends/macos/display.hpp"
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
+#import <CoreMedia/CoreMedia.h>
 #import <CoreVideo/CoreVideo.h>
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <iostream>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace relay {
@@ -37,6 +44,65 @@ std::string errorMessage(NSError* error, const char* action) {
     return "Screen Recording permission is missing. In System Settings > Privacy & Security > Screen & System Audio Recording, enable the app that started relay, then restart it";
   const char* description = error.localizedDescription.UTF8String;
   return std::string(action) + ": " + (description ? description : "unknown error") + " (" + std::to_string(error.code) + ")";
+}
+
+class SharedCapture;
+
+constexpr const char* audio_unavailable = "Desktop audio capture is unavailable";
+
+class AudioAvailability {
+ public:
+  bool available() const {
+    std::lock_guard<std::mutex> lock(mutex);
+    return !failure;
+  }
+  void reset() {
+    std::lock_guard<std::mutex> lock(mutex);
+    failure.reset();
+  }
+  void disable() {
+    std::lock_guard<std::mutex> lock(mutex);
+    if (!failure) failure.emplace();
+  }
+  void disable(std::weak_ptr<SharedCapture> capture, std::string message) {
+    std::lock_guard<std::mutex> lock(mutex);
+    failure = Failure{std::move(capture), std::move(message)};
+  }
+  std::optional<std::string> reason(const std::weak_ptr<SharedCapture>& capture) const {
+    std::lock_guard<std::mutex> lock(mutex);
+    if (!failure) return std::nullopt;
+    if (!capture.owner_before(failure->capture) && !failure->capture.owner_before(capture) && !failure->message.empty()) {
+      return failure->message;
+    }
+    return audio_unavailable;
+  }
+
+ private:
+  struct Failure {
+    std::weak_ptr<SharedCapture> capture;
+    std::string message;
+  };
+  mutable std::mutex mutex;
+  std::optional<Failure> failure;
+};
+
+AudioAvailability& audioAvailability() {
+  static AudioAvailability availability;
+  return availability;
+}
+
+/// Reports whether desktop audio can be requested now, which is false before macOS 13 and after any audio failure.
+bool audioWanted() {
+  if (@available(macOS 13.0, *)) return audioAvailability().available();
+  return false;
+}
+
+/// Reports whether a ScreenCaptureKit error belongs to desktop audio, so video is never failed for it.
+bool audioFailure(NSError* error) {
+  if (@available(macOS 13.0, *))
+    return [error.domain isEqualToString:SCStreamErrorDomain] &&
+           (error.code == SCStreamErrorFailedToStartAudioCapture || error.code == SCStreamErrorFailedToStopAudioCapture);
+  return false;
 }
 
 struct ContentResult {
@@ -71,28 +137,36 @@ class PixelLock {
 class MacCapture;
 }
 
-/// Holds the latest screen image, capture failure, and subscribed sources.
+/** Holds the latest retained ScreenCaptureKit CVPixelBuffer, failure state, subscribed sources, and the audio sink. */
 struct CaptureState {
   explicit CaptureState(Display selected) : display(selected) {
     requireSurfaceSize(display.width, display.height);
-    image.resize(size_t(display.width) * display.height * 4);
+  }
+  ~CaptureState() {
+    if (latest_buffer) CVPixelBufferRelease(latest_buffer);
   }
   Display display;
   std::mutex mutex;
   std::condition_variable arrived;
-  std::vector<uint8_t> image;
+  CVPixelBufferRef latest_buffer = nullptr;
   std::vector<MacCapture*> sources;
   bool haveFrame = false;
   std::string failure;
+  AudioSink sink;
+  std::mutex restart_mutex;
+  std::function<void()> audio_restart;
 
   void fail(const std::string& message);
+  void audioStopped(const std::string& message);
   void checkDisplay();
   void frame(CMSampleBufferRef sample);
+  void audio(CMSampleBufferRef sample);
+  void setAudioRestart(std::function<void()> hook);
 };
 
 namespace {
-/// Shares one screen capture stream across capture sources.
-class SharedCapture {
+/** Shares one ScreenCaptureKit display stream across capture consumers. */
+class SharedCapture final : public std::enable_shared_from_this<SharedCapture> {
  public:
   static std::shared_ptr<SharedCapture> shared() {
     static std::mutex mutex;
@@ -110,34 +184,44 @@ class SharedCapture {
 
   SharedCapture() : state(std::make_shared<CaptureState>(findDisplay())) {}
   ~SharedCapture() { stop(); }
+  /// Installs the audio restart hook and starts a stream with desktop audio when it is available.
+  void start() {
+    std::weak_ptr<SharedCapture> weak = weak_from_this();
+    state->setAudioRestart([weak] {
+      if (auto capture = weak.lock())
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{ capture->restartWithoutAudio(); });
+    });
+    std::lock_guard<std::mutex> lock(stream_mutex);
+    startStream(audioWanted());
+  }
+  /// Stops the current stream once any in-flight start or audio restart has finished.
   void stop() {
-    @autoreleasepool {
-      if (timer) { dispatch_source_cancel(timer); timer = nil; }
-      if (stream && started) {
-        started = false;
-        dispatch_semaphore_t completed = dispatch_semaphore_create(0);
-        [stream stopCaptureWithCompletionHandler:^(NSError* error) {
-          (void)error;
-          dispatch_semaphore_signal(completed);
-        }];
-        if (dispatch_semaphore_wait(completed, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) != 0)
-          std::cerr << "Timed out stopping screen capture\n";
-      }
-      if (stream && output && outputAdded) {
-        outputAdded = false;
-        [stream removeStreamOutput:output type:SCStreamOutputTypeScreen error:nil];
-      }
-      // Wait for an in-flight sample callback and the cancelled display timer before the buffers are released.
-      if (queue) dispatch_sync(queue, ^{});
-      stream = nil;
-      output = nil;
-    }
+    std::lock_guard<std::mutex> lock(stream_mutex);
+    stopStream();
   }
   bool failed() const {
     std::lock_guard<std::mutex> lock(state->mutex);
     return !state->failure.empty();
   }
-  void start() {
+  std::shared_ptr<CaptureState> state;
+ private:
+  /// Builds the stream, and when desktop audio was requested, retries once screen-only after any startup failure.
+  void startStream(bool audio) {
+    if (!audio) {
+      openStream(false);
+      return;
+    }
+    try {
+      openStream(true);
+    } catch (const std::exception& error) {
+      std::string reason = error.what();
+      stopStream();
+      openStream(false);
+      audioAvailability().disable(weak_from_this(), std::move(reason));
+    }
+  }
+  /// Creates and starts one stream, with desktop audio only when requested, and throws on any failure.
+  void openStream(bool audio) {
     @autoreleasepool {
       auto contentResult = std::make_shared<ContentResult>();
       [SCShareableContent getShareableContentExcludingDesktopWindows:NO onScreenWindowsOnly:YES
@@ -164,16 +248,33 @@ class SharedCapture {
       config.pixelFormat = kCVPixelFormatType_32BGRA;
       config.colorSpaceName = kCGColorSpaceSRGB;
       config.showsCursor = NO;
-      config.queueDepth = 3;
+      config.queueDepth = 4;
       config.minimumFrameInterval = kCMTimeZero;
+      if (@available(macOS 13.0, *)) {
+        if (audio) {
+          config.capturesAudio = YES;
+          config.sampleRate = 48000;
+          config.channelCount = 2;
+          config.excludesCurrentProcessAudio = YES;
+        }
+      }
       output = [[RelayCaptureOutput alloc] init];
       output->state = state;
       queue = dispatch_queue_create("relay.macos.capture", DISPATCH_QUEUE_SERIAL);
       stream = [[SCStream alloc] initWithFilter:filter configuration:config delegate:output];
-      NSError* error = nil;
-      if (![stream addStreamOutput:output type:SCStreamOutputTypeScreen sampleHandlerQueue:queue error:&error])
-        throw std::runtime_error(errorMessage(error, "Adding screen capture output"));
+      NSError* outputError = nil;
+      if (![stream addStreamOutput:output type:SCStreamOutputTypeScreen sampleHandlerQueue:queue error:&outputError])
+        throw std::runtime_error(errorMessage(outputError, "Adding screen capture output"));
       outputAdded = true;
+      if (audio) {
+        if (@available(macOS 13.0, *)) {
+          audio_queue = dispatch_queue_create("relay.macos.audio", DISPATCH_QUEUE_SERIAL);
+          NSError* audioError = nil;
+          if (![stream addStreamOutput:output type:SCStreamOutputTypeAudio sampleHandlerQueue:audio_queue error:&audioError])
+            throw std::runtime_error(errorMessage(audioError, "Adding desktop audio output"));
+          audioOutputAdded = true;
+        }
+      }
       auto result = std::make_shared<StartResult>();
       SCStream* starting = stream;
       [stream startCaptureWithCompletionHandler:^(NSError* startError) {
@@ -191,8 +292,12 @@ class SharedCapture {
         result->abandoned = true;
         throw std::runtime_error("Timed out starting screen capture");
       }
-      if (result->error) throw std::runtime_error(errorMessage(result->error, "Starting screen capture"));
+      NSError* startError = result->error;
+      startLock.unlock();
+      if (startError)
+        throw std::runtime_error(errorMessage(startError, audio && audioFailure(startError) ? "Starting desktop audio capture" : "Starting screen capture"));
       started = true;
+      if (audio) audioAvailability().reset();
       timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, queue);
       std::weak_ptr<CaptureState> weak = state;
       dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), NSEC_PER_SEC, NSEC_PER_SEC / 10);
@@ -200,20 +305,67 @@ class SharedCapture {
       dispatch_resume(timer);
     }
   }
-  std::shared_ptr<CaptureState> state;
- private:
+  /// Releases the current stream, its queues, and its timer synchronously.
+  void stopStream() {
+    @autoreleasepool {
+      if (timer) { dispatch_source_cancel(timer); timer = nil; }
+      if (stream && started) {
+        started = false;
+        dispatch_semaphore_t completed = dispatch_semaphore_create(0);
+        [stream stopCaptureWithCompletionHandler:^(NSError* error) {
+          (void)error;
+          dispatch_semaphore_signal(completed);
+        }];
+        if (dispatch_semaphore_wait(completed, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) != 0)
+          std::cerr << "Timed out stopping screen capture\n";
+      }
+      if (stream && output && outputAdded) {
+        outputAdded = false;
+        [stream removeStreamOutput:output type:SCStreamOutputTypeScreen error:nil];
+      }
+      if (stream && output && audioOutputAdded) {
+        audioOutputAdded = false;
+        if (@available(macOS 13.0, *))
+          [stream removeStreamOutput:output type:SCStreamOutputTypeAudio error:nil];
+      }
+      if (queue) dispatch_sync(queue, ^{});
+      if (audio_queue) dispatch_sync(audio_queue, ^{});
+      stream = nil;
+      output = nil;
+      queue = nil;
+      audio_queue = nil;
+    }
+  }
+  /// Replaces the stream with a video-only one on the same CaptureState, failing video only if that restart fails.
+  void restartWithoutAudio() {
+    if (!audioWanted()) return;
+    std::string message;
+    {
+      std::lock_guard<std::mutex> lock(stream_mutex);
+      audioAvailability().disable();
+      stopStream();
+      try {
+        startStream(false);
+      } catch (const std::exception& error) {
+        message = error.what();
+      }
+    }
+    if (!message.empty()) state->fail(message);
+  }
   SCStream* stream = nil;
   RelayCaptureOutput* output = nil;
   dispatch_queue_t queue = nil;
+  dispatch_queue_t audio_queue = nil;
   dispatch_source_t timer = nil;
-  bool started = false, outputAdded = false;
+  std::mutex stream_mutex;
+  bool started = false, outputAdded = false, audioOutputAdded = false;
 };
 
-/// Provides frames and damage notifications to one capture consumer.
+/** Provides zero-copy CVPixelBufferRef handles for GPU encoding and lazy CPU BGRA frames for software paths. */
 class MacCapture final : public CaptureSource {
  public:
   MacCapture() : shared(SharedCapture::shared()), state(shared->state),
-                 width(state->display.width), height(state->display.height), front(size_t(width) * height * 4) {
+                 width(state->display.width), height(state->display.height) {
     if (!ready.valid()) throw std::runtime_error("Creating the capture pipe failed");
     ready.signal();
     std::unique_lock<std::mutex> lock(state->mutex);
@@ -229,8 +381,10 @@ class MacCapture final : public CaptureSource {
     }
   }
   ~MacCapture() override {
-    std::lock_guard<std::mutex> lock(state->mutex);
-    state->sources.erase(std::remove(state->sources.begin(), state->sources.end(), this), state->sources.end());
+    {
+      std::lock_guard<std::mutex> lock(state->mutex);
+      state->sources.erase(std::remove(state->sources.begin(), state->sources.end(), this), state->sources.end());
+    }
   }
   WaitHandle fd() const override { return ready.handle(); }
   std::pair<int, int> dimensions() const override { return {width, height}; }
@@ -241,7 +395,7 @@ class MacCapture final : public CaptureSource {
     return pendingFull || !pending.empty();
   }
   FrameView capture() override { return captureChanged(true); }
-  FrameView captureChanged(bool full) override {
+  FrameView captureNative(bool full) override {
     std::vector<DamageRect> rects;
     {
       std::lock_guard<std::mutex> lock(mutex);
@@ -250,14 +404,43 @@ class MacCapture final : public CaptureSource {
       pendingFull = false;
       last = lastFull ? std::vector<DamageRect>{} : rects;
     }
-    std::lock_guard<std::mutex> lock(state->mutex);
-    if (!state->failure.empty()) throw std::runtime_error(state->failure);
-    if (lastFull) std::memcpy(front.data(), state->image.data(), front.size());
-    else for (const auto& rect : rects)
-      for (int y = rect.y; y < rect.y + rect.height; ++y)
-        std::memcpy(front.data() + (size_t(y) * width + rect.x) * 4,
-                    state->image.data() + (size_t(y) * width + rect.x) * 4, size_t(rect.width) * 4);
-    return {front.data(), width * 4, width, height, PixelFormat::BGRA};
+    CVPixelBufferRef buffer = acquireLatestBuffer();
+    return {nullptr, width * 4, width, height, PixelFormat::BGRA, 0, 0, buffer};
+  }
+  void releaseNative(void* handle) override {
+    if (handle) CVPixelBufferRelease(static_cast<CVPixelBufferRef>(handle));
+  }
+  FrameView captureChanged(bool full) override {
+    std::vector<DamageRect> rects;
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      lastFull = full || pendingFull || front.empty();
+      rects.swap(pending);
+      pendingFull = false;
+      last = lastFull ? std::vector<DamageRect>{} : rects;
+    }
+    CVPixelBufferRef buffer = acquireLatestBuffer();
+    struct BufferGuard {
+      CVPixelBufferRef ref;
+      ~BufferGuard() { if (ref) CVPixelBufferRelease(ref); }
+    } guard{buffer};
+    if (front.empty()) front.resize(size_t(width) * size_t(height) * 4);
+    PixelLock pixelsLock(buffer);
+    const auto* pixels = static_cast<const uint8_t*>(CVPixelBufferGetBaseAddress(buffer));
+    const size_t stride = CVPixelBufferGetBytesPerRow(buffer);
+    if (!pixels || stride < size_t(width) * 4)
+      throw std::runtime_error("Screen capture returned an invalid image stride");
+    if (lastFull) {
+      for (int y = 0; y < height; ++y)
+        std::memcpy(front.data() + size_t(y) * size_t(width) * 4, pixels + size_t(y) * stride, size_t(width) * 4);
+    } else {
+      for (const auto& rect : rects)
+        for (int y = rect.y; y < rect.y + rect.height; ++y)
+          std::memcpy(front.data() + (size_t(y) * width + rect.x) * 4,
+                      pixels + size_t(y) * stride + size_t(rect.x) * 4, size_t(rect.width) * 4);
+    }
+    pixelsLock.unlock();
+    return {front.data(), width * 4, width, height, PixelFormat::BGRA, 0, 0, nullptr};
   }
   bool changedRects(std::vector<DamageRect>& rects) override {
     std::lock_guard<std::mutex> lock(mutex);
@@ -273,6 +456,12 @@ class MacCapture final : public CaptureSource {
     ready.signal();
   }
  private:
+  CVPixelBufferRef acquireLatestBuffer() {
+    std::lock_guard<std::mutex> lock(state->mutex);
+    if (!state->failure.empty()) throw std::runtime_error(state->failure);
+    if (!state->latest_buffer) throw std::runtime_error("Screen capture has no frame");
+    return CVPixelBufferRetain(state->latest_buffer);
+  }
   std::shared_ptr<SharedCapture> shared;
   std::shared_ptr<CaptureState> state;
   int width, height;
@@ -283,7 +472,7 @@ class MacCapture final : public CaptureSource {
   bool pendingFull = true, lastFull = true;
 };
 
-/// Converts ScreenCaptureKit dirty rectangles to clipped pixel damage, or returns false when unavailable.
+/** Converts ScreenCaptureKit dirty rectangles to clipped pixel damage, or returns false when unavailable. */
 bool dirtyRects(id value, int width, int height, std::vector<DamageRect>& rects) {
   if (![value isKindOfClass:[NSArray class]] || [value count] == 0) return false;
   for (id item in (NSArray*)value) {
@@ -306,12 +495,76 @@ bool dirtyRects(id value, int width, int height, std::vector<DamageRect>& rects)
 }
 }
 
+/** Captures desktop audio from the shared ScreenCaptureKit stream on macOS 13 and later. */
+class MacAudio final : public AudioBackend {
+ public:
+  explicit MacAudio(AudioBackendConfig settings) : config(settings) {}
+  AudioCapabilities capabilities() const override {
+    AudioCapabilities audio;
+    audio.output = config.enable_output && audioAvailability().available();
+    audio.loopback_mix = true;
+    audio.sample_rate = 48000;
+    return audio;
+  }
+  bool startOutput(AudioOutputCallback on_pcm, AudioErrorCallback on_error) override {
+    if (!config.enable_output) return false;
+    if (!audioAvailability().available()) {
+      if (on_error) on_error(audio_unavailable);
+      return false;
+    }
+    std::shared_ptr<SharedCapture> capture;
+    try {
+      capture = SharedCapture::shared();
+    } catch (const std::exception& error) {
+      if (on_error) on_error(error.what());
+      return false;
+    }
+    if (auto failure = audioAvailability().reason(capture)) {
+      if (on_error) on_error(*failure);
+      return false;
+    }
+    capture->state->sink.attach(std::move(on_pcm), std::move(on_error));
+    shared = std::move(capture);
+    return true;
+  }
+  void stopOutput() override {
+    if (!shared) return;
+    shared->state->sink.detach();
+    shared.reset();
+  }
+  bool startMicDemand(MicDemandCallback) override { return false; }
+  void stopMicDemand() override {}
+  bool writeMicPcm(const int16_t*, size_t) override { return false; }
+  void flushMic() override {}
+ private:
+  AudioBackendConfig config;
+  std::shared_ptr<SharedCapture> shared;
+};
+
 void CaptureState::fail(const std::string& message) {
-  std::lock_guard<std::mutex> lock(mutex);
-  if (!failure.empty()) return;
-  failure = message;
-  arrived.notify_all();
-  for (auto* source : sources) source->damaged({}, true);
+  {
+    std::lock_guard<std::mutex> lock(mutex);
+    if (!failure.empty()) return;
+    failure = message;
+    arrived.notify_all();
+    for (auto* source : sources) source->damaged({}, true);
+  }
+  sink.fail(message);
+}
+
+void CaptureState::audioStopped(const std::string& message) {
+  sink.fail(message);
+  std::function<void()> restart;
+  {
+    std::lock_guard<std::mutex> lock(restart_mutex);
+    restart = audio_restart;
+  }
+  if (restart) restart();
+}
+
+void CaptureState::setAudioRestart(std::function<void()> hook) {
+  std::lock_guard<std::mutex> lock(restart_mutex);
+  audio_restart = std::move(hook);
 }
 
 void CaptureState::checkDisplay() {
@@ -341,34 +594,113 @@ void CaptureState::frame(CMSampleBufferRef sample) {
   bool full = !dirtyRects(info[SCStreamFrameInfoDirtyRects], display.width, display.height, rects);
   for (const auto& rect : rects)
     if (rect.x == 0 && rect.y == 0 && rect.width == display.width && rect.height == display.height) full = true;
-  PixelLock pixelsLock(buffer);
-  const auto* pixels = static_cast<const uint8_t*>(CVPixelBufferGetBaseAddress(buffer));
-  const size_t stride = CVPixelBufferGetBytesPerRow(buffer);
-  if (!pixels || stride < size_t(display.width) * 4)
-    throw std::runtime_error("Screen capture returned an invalid image stride");
-  std::lock_guard<std::mutex> lock(mutex);
-  if (!failure.empty()) return;
-  full = full || !haveFrame;
-  if (full) rects = {{0, 0, display.width, display.height}};
-  for (const auto& rect : rects)
-    for (int y = rect.y; y < rect.y + rect.height; ++y)
-      std::memcpy(image.data() + (size_t(y) * display.width + rect.x) * 4,
-                  pixels + size_t(y) * stride + size_t(rect.x) * 4, size_t(rect.width) * 4);
-  pixelsLock.unlock();
-  haveFrame = true;
-  arrived.notify_all();
-  for (auto* source : sources) source->damaged(rects, full);
+  CVPixelBufferRetain(buffer);
+  CVPixelBufferRef previous = nullptr;
+  {
+    std::lock_guard<std::mutex> lock(mutex);
+    if (!failure.empty()) {
+      CVPixelBufferRelease(buffer);
+      return;
+    }
+    previous = latest_buffer;
+    latest_buffer = buffer;
+    full = full || !haveFrame;
+    if (full) rects = {{0, 0, display.width, display.height}};
+    haveFrame = true;
+    arrived.notify_all();
+    for (auto* source : sources) source->damaged(rects, full);
+  }
+  if (previous) CVPixelBufferRelease(previous);
+}
+
+void CaptureState::audio(CMSampleBufferRef sample) {
+  CMFormatDescriptionRef description = CMSampleBufferGetFormatDescription(sample);
+  const AudioStreamBasicDescription* format =
+      description ? CMAudioFormatDescriptionGetStreamBasicDescription(description) : nullptr;
+  if (!format || format->mFormatID != kAudioFormatLinearPCM || (format->mFormatFlags & kAudioFormatFlagIsBigEndian) != 0)
+    return;
+  const bool floating = (format->mFormatFlags & kAudioFormatFlagIsFloat) != 0;
+  const bool signed16 = (format->mFormatFlags & kAudioFormatFlagIsSignedInteger) != 0 && format->mBitsPerChannel == 16;
+  const bool interleaved = (format->mFormatFlags & kAudioFormatFlagIsNonInterleaved) == 0;
+  const uint32_t channels = format->mChannelsPerFrame;
+  if (channels < 1 || channels > 8 || (!floating && !signed16) || (floating && format->mBitsPerChannel != 32)) return;
+  size_t needed = 0;
+  if (CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+          sample, &needed, nullptr, 0, kCFAllocatorDefault, kCFAllocatorDefault,
+          kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment, nullptr) != noErr ||
+      needed < sizeof(AudioBufferList))
+    return;
+  AudioBufferList* list = static_cast<AudioBufferList*>(std::malloc(needed));
+  if (!list) return;
+  CMBlockBufferRef block = nullptr;
+  const OSStatus status = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+      sample, nullptr, list, needed, kCFAllocatorDefault, kCFAllocatorDefault,
+      kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment, &block);
+  struct BufferListGuard {
+    AudioBufferList* list;
+    CMBlockBufferRef block;
+    ~BufferListGuard() {
+      if (block) CFRelease(block);
+      std::free(list);
+    }
+  } guard{list, block};
+  if (status != noErr || list->mNumberBuffers == 0) return;
+  const size_t frames = static_cast<size_t>(CMSampleBufferGetNumSamples(sample));
+  const size_t sample_bytes = floating ? sizeof(float) : sizeof(int16_t);
+  if (frames == 0) return;
+  if (interleaved) {
+    if (!list->mBuffers[0].mData || list->mBuffers[0].mDataByteSize < frames * channels * sample_bytes) return;
+  } else {
+    if (list->mNumberBuffers < channels) return;
+    for (uint32_t channel = 0; channel < channels; ++channel)
+      if (!list->mBuffers[channel].mData || list->mBuffers[channel].mDataByteSize < frames * sample_bytes) return;
+  }
+  const auto read = [&](size_t frame, uint32_t channel) -> int16_t {
+    const AudioBuffer& buffer = list->mBuffers[interleaved ? 0 : channel];
+    const size_t offset = (interleaved ? frame * channels + channel : frame) * sample_bytes;
+    const auto* bytes = static_cast<const uint8_t*>(buffer.mData) + offset;
+    if (!floating) {
+      int16_t value;
+      std::memcpy(&value, bytes, sizeof value);
+      return value;
+    }
+    float value;
+    std::memcpy(&value, bytes, sizeof value);
+    return static_cast<int16_t>(std::lrint(std::clamp(value, -1.0f, 1.0f) * 32767.0f));
+  };
+  std::vector<int16_t> pcm(frames * 2);
+  for (size_t frame = 0; frame < frames; ++frame) {
+    const int16_t left = read(frame, 0);
+    pcm[frame * 2] = left;
+    pcm[frame * 2 + 1] = channels > 1 ? read(frame, 1) : left;
+  }
+  const auto now = std::chrono::steady_clock::now().time_since_epoch();
+  sink.deliver(pcm.data(), frames, static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(now).count()));
 }
 
 std::unique_ptr<CaptureSource> makeCaptureSource() { return std::make_unique<MacCapture>(); }
+
+std::unique_ptr<AudioBackend> makeAudioBackend(const AudioBackendConfig& config) {
+  if (@available(macOS 13.0, *)) return std::make_unique<MacAudio>(config);
+  throw std::runtime_error("System audio capture needs macOS 13 or later");
+}
 }
 }
 
 @implementation RelayCaptureOutput
 - (void)stream:(SCStream*)stream didOutputSampleBuffer:(CMSampleBufferRef)sample ofType:(SCStreamOutputType)type {
   (void)stream;
-  if (type != SCStreamOutputTypeScreen) return;
   @autoreleasepool {
+    if (@available(macOS 13.0, *)) {
+      if (type == SCStreamOutputTypeAudio) {
+        if (auto current = state.lock()) {
+          try { current->audio(sample); }
+          catch (const std::exception& error) { current->sink.fail(error.what()); }
+        }
+        return;
+      }
+    }
+    if (type != SCStreamOutputTypeScreen) return;
     if (auto current = state.lock()) {
       try { current->frame(sample); }
       catch (const std::exception& error) { current->fail(error.what()); }
@@ -379,6 +711,10 @@ std::unique_ptr<CaptureSource> makeCaptureSource() { return std::make_unique<Mac
   (void)stream;
   @autoreleasepool {
     if (auto current = state.lock()) {
+      if (relay::macos::audioFailure(error)) {
+        current->audioStopped(relay::macos::errorMessage(error, "Desktop audio capture stopped"));
+        return;
+      }
       current->checkDisplay();
       current->fail(relay::macos::errorMessage(error, "Screen capture stopped"));
     }

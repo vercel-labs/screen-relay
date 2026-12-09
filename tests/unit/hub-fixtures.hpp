@@ -1,0 +1,71 @@
+#pragma once
+
+#include "core/wait.hpp"
+#include "server/stream-hub.hpp"
+#include <atomic>
+#include <chrono>
+#include <memory>
+#include <optional>
+#include <thread>
+#include <utility>
+#include <vector>
+
+namespace hub_test {
+
+struct FakeSourceState {
+  relay::Wake wake;
+  std::atomic<unsigned> captures{0};
+  std::atomic<uint8_t> shade{64};
+  void damage() { wake.signal(); }
+};
+
+class FakeSource final : public relay::CaptureSource {
+ public:
+  explicit FakeSource(std::shared_ptr<FakeSourceState> state) : state_(std::move(state)), pixels_(640 * 360 * 4) {}
+  relay::WaitHandle fd() const override { return state_->wake.handle(); }
+  std::pair<int, int> dimensions() const override { return {640, 360}; }
+  bool drainDamage() override { return state_->wake.consume(); }
+  relay::PixelFormat pixelFormat() const override { return relay::PixelFormat::BGRA; }
+  bool cursorSupported() const override { return true; }
+  std::optional<relay::CursorImage> cursor(bool force) override {
+    if (!force) return std::nullopt;
+    return relay::CursorImage{1, 1, 0, 0, {0x12, 0x34, 0x56, 0xff}};
+  }
+  relay::FrameView capture() override {
+    ++state_->captures;
+    const uint8_t value = state_->shade.load();
+    for (size_t i = 0; i < pixels_.size(); i += 4) {
+      pixels_[i] = value;
+      pixels_[i + 1] = uint8_t(value + 30);
+      pixels_[i + 2] = uint8_t(255 - value);
+      pixels_[i + 3] = 255;
+    }
+    return {pixels_.data(), 640 * 4, 640, 360, relay::PixelFormat::BGRA};
+  }
+
+ private:
+  std::shared_ptr<FakeSourceState> state_;
+  std::vector<uint8_t> pixels_;
+};
+
+inline uint64_t nowUs() { return relay::steadyMicros(); }
+
+inline bool waitPacket(relay::StreamHub& hub, const std::shared_ptr<relay::StreamHub::Subscriber>& sub,
+                       relay::ViewerPacket& out,
+                       std::chrono::milliseconds timeout = std::chrono::milliseconds(3000)) {
+  const auto deadline = std::chrono::steady_clock::now() + timeout;
+  while (std::chrono::steady_clock::now() < deadline) {
+    std::optional<relay::ViewerPacket> packet;
+    std::optional<relay::CursorImage> cursor;
+    bool failed = false, more = false;
+    if (hub.popOutbound(sub, packet, cursor, failed, more) && packet) {
+      out = std::move(*packet);
+      return true;
+    }
+    if (failed) return false;
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  return false;
+}
+
+}

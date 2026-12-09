@@ -3,6 +3,7 @@
 #include <csignal>
 #include <iostream>
 #include <unistd.h>
+#include <utility>
 #if defined(__GLIBC__)
 #include <malloc.h>
 #endif
@@ -16,6 +17,7 @@ void heartbeatTick(lws_sorted_usec_list_t*) {
   lws_sul_schedule(heartbeatContext, 0, &heartbeat, heartbeatTick, 100000);
 }
 }  // namespace
+
 int main(int argc, char** argv) {
 #if defined(__GLIBC__)
   mallopt(M_ARENA_MAX, 2);
@@ -38,29 +40,39 @@ int main(int argc, char** argv) {
   std::signal(SIGINT, signalStop); std::signal(SIGTERM, signalStop);
   relay::Server s(config);
   std::string captureError;
-  if (!s.streams[0]->capture.start(captureError)) {
+  if (!s.hub.start(captureError)) {
     std::cerr << "Capture startup failed: " << captureError << '\n';
-    s.streams[0]->capture.stop(); return 1;
+    s.hub.stop();
+    return 1;
+  }
+  if (backend.audio && (config.audio_output || config.mic)) {
+    try {
+      auto audio = backend.audio(relay::AudioBackendConfig{config.audio_output, config.mic, config.audio_attached});
+      std::string audioError;
+      if (!audio) std::cerr << "Audio unavailable: no audio backend\n";
+      else if (!s.hub.startAudio(std::move(audio), audioError)) std::cerr << "Audio unavailable: " << audioError << '\n';
+    } catch (const std::exception& error) { std::cerr << "Audio unavailable: " << error.what() << '\n'; }
   }
   try {
     s.input = std::make_unique<relay::InputController>(backend.input());
-    const auto dimensions = s.streams[0]->capture.dimensions();
+    const auto dimensions = s.hub.dimensions();
     relay::requireSurfaceSize(dimensions.first, dimensions.second);
     s.width = uint16_t(dimensions.first); s.height = uint16_t(dimensions.second);
-  } catch (const std::exception& error) { std::cerr << error.what() << '\n'; s.streams[0]->capture.stop(); return 1; }
-  lws_protocols protocols[] = {{"http", relay::callback, sizeof(relay::HttpResponse), 4096, 0, nullptr, 0}, {"nsl1", relay::callback, sizeof(relay::HttpResponse), 4096, 0, nullptr, 0}, {nullptr, nullptr, 0, 0, 0, nullptr, 0}};
+  } catch (const std::exception& error) { std::cerr << error.what() << '\n'; s.hub.stop(); return 1; }
+  lws_protocols protocols[] = {{"http", relay::callback, sizeof(relay::HttpResponse), 4096, 0, nullptr, 0},
+                               {"nsl1", relay::callback, sizeof(relay::HttpResponse), 4096, 0, nullptr, 0},
+                               {nullptr, nullptr, 0, 0, 0, nullptr, 0}};
   lws_context_creation_info info{};
-  info.port=int(config.port); info.iface=config.bind.c_str(); info.protocols=protocols; info.user=&s;
+  info.port = int(config.port); info.iface = config.bind.c_str(); info.protocols = protocols; info.user = &s;
   info.fd_limit_per_thread = 1024;
-  // shortcut: native TLS supports HTTP/1.1 only, enable HTTP/2 after multiplexed-response lifecycle tests.
   info.alpn = "http/1.1";
   if (!config.cert.empty()) {
     info.options |= LWS_SERVER_OPTION_DO_SSL_GLOBAL_INIT;
     info.ssl_cert_filepath = config.cert.c_str(); info.ssl_private_key_filepath = config.key.c_str();
   }
-  info.uid=-1; info.gid=-1;
-  s.context=lws_create_context(&info);
-  if (!s.context) { std::cerr << "Cannot listen on " << config.bind << ':' << config.port << '\n'; s.streams[0]->capture.stop(); return 1; }
+  info.uid = -1; info.gid = -1;
+  s.context = lws_create_context(&info);
+  if (!s.context) { std::cerr << "Cannot listen on " << config.bind << ':' << config.port << '\n'; s.hub.stop(); return 1; }
   s.wake->set(s.context);
   s.screenshot.start(s.context);
   std::unique_ptr<relay::ClipboardBackend> clipboard;
@@ -68,13 +80,13 @@ int main(int argc, char** argv) {
     clipboard = backend.clipboard([&s] { s.clipboard_changed = true; s.wake->cancel(); });
   } catch (const std::exception& error) { std::cerr << "Clipboard unavailable: " << error.what() << '\n'; }
   s.clipboard.start(std::move(clipboard), [wake = s.wake] { wake->cancel(); });
-  heartbeatContext=s.context;
+  heartbeatContext = s.context;
   lws_sul_schedule(s.context, 0, &heartbeat, heartbeatTick, 100000);
   int result = 0;
   std::cerr << "Relay listening on " << config.bind << ':' << config.port << '\n';
   std::cout << "{\"ready\":true,\"pid\":" << getpid() << ",\"port\":" << config.port << "}" << std::endl;
   while (!stopping) {
-    captureError = s.streams[0]->capture.error();
+    captureError = s.hub.error();
     if (!captureError.empty()) {
       std::cerr << "Capture worker failed: " << captureError << '\n';
       result = 1; break;
@@ -84,13 +96,26 @@ int main(int argc, char** argv) {
       result = 1; break;
     }
     s.expireGrants();
+    s.hub.refreshAudioCapabilities();
   }
-  s.end(); s.streams[0]->capture.stop(); s.screenshot.stop(); s.clipboard.stop(); s.input.reset();
-  const auto stats=s.streams[0]->capture.stats();
-  std::cerr << "capture_stats captures=" << stats.captures << " encoded=" << stats.encoded
-            << " capture_ns=" << stats.capture_ns << " convert_ns=" << stats.convert_ns << " encode_ns=" << stats.encode_ns << '\n';
+  s.end();
+  s.hub.stop();
+  s.screenshot.stop();
+  s.clipboard.stop();
+  s.input.reset();
+  const auto stats = s.hub.stats();
+  std::cerr << "capture_stats encoder=" << stats.encoder
+            << " state=" << stats.encoder_state
+            << " transfer=" << relay::transferTierName(stats.transfer_tier)
+            << " captures=" << stats.captures
+            << " encoded=" << stats.encoded
+            << " dropped=" << stats.dropped_frames
+            << " fallbacks=" << stats.fallback_count
+            << " capture_ns=" << stats.capture_ns
+            << " convert_ns=" << stats.convert_ns
+            << " encode_ns=" << stats.encode_ns << '\n';
   lws_sul_cancel(&heartbeat);
   s.wake->set(nullptr);
-  lws_context_destroy(s.context); s.context=nullptr; heartbeatContext=nullptr;
+  lws_context_destroy(s.context); s.context = nullptr; heartbeatContext = nullptr;
   return result;
 }

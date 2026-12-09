@@ -33,9 +33,10 @@ screen-relay up -d
 | Windows | `windows`: streams the signed-in user's desktop. Starts no virtual display or desktop. | `screen-relay up -d` |
 | Linux | `x11`: a virtual display with XFCE. | `screen-relay up -d` |
 | Linux | `wayland`: a headless sway desktop with foot. | `screen-relay up -d --backend wayland` |
+| Linux | `android`: streams a headless Android container over `RELAY_ANDROID_SOCK`. Starts no desktop. | `screen-relay up -d --backend android` |
 | Linux | Attach to a compositor you already run. | `screen-relay up -d --backend wayland --display "$WAYLAND_DISPLAY"` |
 
-- On Linux, `up` uses `x11` when the engine has it, else `wayland`.
+- On Linux, `up` uses `x11` when the engine has it, else `wayland` or `android`.
 - Precedence: `--backend`, then `SCREEN_RELAY_BACKEND`, then the config `backend` key, then the default above.
 - Set up a backend before you use it, for example `screen-relay install --backend wayland --yes`.
 - To switch backends, run `screen-relay down` first. While a session with that name runs, `up` fails with `already_running`.
@@ -105,6 +106,21 @@ For a 1920x1080 screenshot, pixel `480,810` is `screen-relay click 0.25 0.75`, a
   - If the engine answered (`busy`, `invalid_input`, `unsupported_input`), resend only the rest of the text.
   - If the reply was lost (`timeout`, `unreachable`, `disconnected`), the last batch may already be on screen. Take a screenshot before you resend anything.
 
+## Audio
+
+Desktop audio is available on Linux, macOS 13 or later, and Windows. The session microphone, which desktop apps record from on demand, is Linux only.
+
+```sh
+screen-relay status                                # Audio output and Microphone rows
+screen-relay audio record out.wav --duration 5s    # desktop audio to a WAV
+screen-relay audio inject prompt.wav               # play a WAV into the microphone (Linux)
+```
+
+- `audio record` uses a read-only tap. It writes a 48 kHz stereo 16-bit PCM WAV and does not take input or start video. Silence is written as zero samples, so the file always lasts `--duration`. Use `-` for stdout.
+- `audio inject` owns input while it plays and exits after playback, so it fails with `busy` when a viewer or another client holds control, and with `control_taken` if a viewer takes control. The data must be 16-bit PCM at 48000 Hz: a WAV, or raw mono with `--format pcm-s16le`. It needs the session microphone, so it is Linux only and fails with `audio_unavailable` elsewhere.
+- `status` prints `Audio output` and `Microphone` rows, each `available` or `unavailable`.
+- For a live voice agent, use the Node SDK: `connect({ audio: true })` carries `input()`, reads desktop audio from `audio.output`, and writes microphone audio with `audio.write()`. See [Node SDK](references/sdk.md#audio).
+
 ## JSON
 
 Add `--json` to any command. Success writes one document to stdout and leaves stderr empty. Output shapes: [CLI output](references/cli.md#output).
@@ -136,7 +152,7 @@ Exit codes: [CLI exit codes](references/cli.md#exit-codes).
 | `not_found` | No running session for `run` or a skill, or an unknown engine endpoint. | Start the session, or run `screen-relay skills list`. |
 | `already_running` | A session with that name is running. | `screen-relay down --name N`, or pick another name and port. |
 | `component_failed` | The display, desktop, engine, supervisor or an app exited. `data.component` and `data.logs` are set. | `screen-relay logs <component>`. |
-| `missing_dependency` | A host program or the engine binary is missing. | `screen-relay install --yes`, with `--backend wayland` for Wayland. Or `screen-relay doctor`. |
+| `missing_dependency` | A host program or the engine binary is missing. | `screen-relay install --yes`, with `--backend wayland` or `--backend android` when needed. Or `screen-relay doctor`. |
 | `missing_input` | `up` needs setup and has no terminal to ask (exit 2). | `screen-relay install --yes`, then `screen-relay up -d`. Or `screen-relay up -d --yes`. |
 | `missing_command` | `run` was given no app (exit 2). | `screen-relay run -- APP`. |
 | `spawn_failed` | `run` could not start the app. | Check the app name and `screen-relay logs apps`. |
@@ -159,7 +175,7 @@ Keys, defaults, file location and precedence: [config](references/config.md).
 
 ## Troubleshooting
 
-- Run `screen-relay doctor` first. It prints a fix command for each failing check. For Wayland, run `SCREEN_RELAY_BACKEND=wayland screen-relay doctor`.
+- Run `screen-relay doctor` first. It prints a fix command for each failing check. For Wayland, run `SCREEN_RELAY_BACKEND=wayland screen-relay doctor`; for Android, run `SCREEN_RELAY_BACKEND=android screen-relay doctor`.
 - `screen-relay logs` prints the last 200 lines of every component log. `screen-relay logs <component>` selects one: `display`, `dbus`, `desktop`, `engine` or `apps`. Add `-f` to follow.
 - For symptoms and fixes, see [troubleshooting](references/troubleshooting.md).
 

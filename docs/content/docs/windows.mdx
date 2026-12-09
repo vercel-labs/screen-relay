@@ -102,6 +102,12 @@ Quote the name so the shell keeps its backslashes. An unknown name lists the att
 - Text is typed with the keyboard layout of the foreground window. Characters that layout cannot type are sent as Unicode input.
 - If the display's size or position changes, the stream stops with `The display changed from WxH to WxH or moved; restart relay to stream it`. Run `screen-relay up` again.
 
+## Audio
+
+screen-relay captures desktop audio from the default playback device with WASAPI loopback, follows changes to the default device, and resamples the audio to 48 kHz stereo. It needs no driver. Audio needs Windows 10 version 1703 or later.
+
+There is no microphone input on Windows. A viewer opened on the same PC starts muted, with a one-click unmute control, so the PC does not play its own audio back.
+
 ## Check the machine
 
 ```sh

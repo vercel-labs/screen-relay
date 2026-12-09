@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { once } from "node:events";
 import { createServer as createHttpServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { McpServer } from "@modelcontextprotocol/server";
 import { StdioServerTransport } from "@modelcontextprotocol/server/stdio";
@@ -6,8 +7,6 @@ import { NodeStreamableHTTPServerTransport } from "@modelcontextprotocol/node";
 import { registerTools } from "./tools.ts";
 import { registerViewer } from "./viewer.ts";
 
-const port = Number(process.env.PORT ?? 3001);
-const localHosts = [`localhost:${port}`, `127.0.0.1:${port}`];
 const defaultIdleMs = 30 * 60_000;
 
 type Session = {
@@ -57,7 +56,7 @@ export function createServer(): { server: McpServer; closeGrants: () => Promise<
 }
 
 /** Refuses requests addressed to any host but this loopback server, which blocks DNS rebinding. */
-function trustedHost(req: IncomingMessage): boolean {
+function trustedHost(req: IncomingMessage, localHosts: string[]): boolean {
   return localHosts.includes(String(req.headers.host ?? ""));
 }
 
@@ -83,8 +82,8 @@ function cors(origin: string | undefined) {
   return headers;
 }
 
-async function handle(req: IncomingMessage, res: ServerResponse) {
-  if (!trustedHost(req) || !trustedOrigin(req.headers.origin)) {
+async function handle(req: IncomingMessage, res: ServerResponse, localHosts: string[]) {
+  if (!trustedHost(req, localHosts) || !trustedOrigin(req.headers.origin)) {
     res.writeHead(403).end("Forbidden");
     return;
   }
@@ -141,8 +140,15 @@ async function handle(req: IncomingMessage, res: ServerResponse) {
 }
 
 async function startHttp() {
-  const http = createHttpServer((req, res) => {
-    handle(req, res).catch((error) => {
+  const http = createHttpServer();
+  http.listen(Number(process.env.PORT ?? 3001), "127.0.0.1");
+  await once(http, "listening");
+  const address = http.address();
+  if (!address || typeof address === "string") throw new Error("MCP server did not bind a TCP port");
+  const { port } = address;
+  const localHosts = [`localhost:${port}`, `127.0.0.1:${port}`];
+  http.on("request", (req, res) => {
+    handle(req, res, localHosts).catch((error) => {
       if (!res.headersSent) {
         res.writeHead(500, { "Content-Type": "application/json" });
       }
@@ -153,7 +159,7 @@ async function startHttp() {
       }));
     });
   });
-  http.listen(port, "127.0.0.1", () => console.log(`MCP server listening on http://localhost:${port}/mcp`));
+  console.log(`MCP server listening on http://localhost:${port}/mcp`);
 }
 
 if (process.argv.includes("--http")) {

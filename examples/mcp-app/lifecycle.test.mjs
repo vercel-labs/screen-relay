@@ -60,10 +60,7 @@ test("MCP sessions revoke only their grants on DELETE, idle expiry, and stdio EO
   });
   const relayPort = await listen(relay);
   const origin = `http://127.0.0.1:${relayPort}`;
-  const reservation = createServer();
-  const port = await listen(reservation);
-  await new Promise((resolve) => reservation.close(resolve));
-  const env = { ...process.env, PORT: String(port), MCP_SESSION_IDLE_MS: "3000", SCREEN_RELAY_ORIGIN: origin, SCREEN_RELAY_TOKEN: owner, SCREEN_RELAY_VIEWER_SCOPE: "watch" };
+  const env = { ...process.env, PORT: "0", MCP_SESSION_IDLE_MS: "3000", SCREEN_RELAY_ORIGIN: origin, SCREEN_RELAY_TOKEN: owner, SCREEN_RELAY_VIEWER_SCOPE: "watch" };
   const http = spawn(process.execPath, [script, "--http"], { env, stdio: ["ignore", "pipe", "pipe"] });
   let output = "";
   let errors = "";
@@ -71,8 +68,11 @@ test("MCP sessions revoke only their grants on DELETE, idle expiry, and stdio EO
   http.stderr.on("data", (chunk) => { errors += chunk; });
   let stdio;
   try {
-    await waitFor(() => output.includes("MCP server listening") || http.exitCode !== null);
+    const listening = () => /^MCP server listening on http:\/\/localhost:(\d+)\/mcp$/m.exec(output);
+    await waitFor(() => listening() || http.exitCode !== null);
     assert.equal(http.exitCode, null, errors);
+    const port = Number(listening()?.[1]);
+    assert(port > 0);
     const endpoint = `http://127.0.0.1:${port}/mcp`;
     let requestId = 0;
     async function rpc(session, method, params) {

@@ -32,6 +32,8 @@ test('a Linux session needs setpriv even when it attaches to a display with no d
     process.env.PATH = empty;
     assert.deepEqual(sessionNeeds('x11', { display: ':0', desktop: 'none' }).missing, ['setpriv']);
     assert.deepEqual(sessionNeeds('wayland', { display: 'wayland-1', desktop: 'none' }).missing, ['setpriv']);
+    assert.deepEqual(sessionNeeds('android', {}).missing, ['setpriv']);
+    assert.equal(sessionNeeds('android', { desktop: 'xfce' }).desktop, 'none');
     assert.deepEqual(sessionNeeds('macos', {}).missing, []);
   } finally {
     process.env.PATH = previous;
@@ -46,8 +48,16 @@ test('backend follows the display unless explicitly selected', { skip: process.p
     assert.equal(resolveBackend(undefined, ':0'), 'x11');
     assert.throws(() => resolveBackend('x11', 'wayland-1'), { reason: 'invalid_input' });
     assert.throws(() => resolveBackend('wayland', ':0'), { reason: 'invalid_input' });
+    writeFileSync(engine, "#!/bin/sh\nprintf '%s\\n' 'Compiled backends: x11, wayland, android'\n", { mode: 0o755 });
+    assert.equal(resolveBackend('android'), 'android');
+    assert.throws(() => resolveBackend('android', ':0'), { reason: 'invalid_input' });
+    writeFileSync(engine, "#!/bin/sh\nprintf '%s\\n' 'Compiled backends: android'\n");
+    assert.equal(resolveBackend(undefined), 'android');
+    assert.throws(() => resolveBackend(undefined, ':0'), { reason: 'missing_dependency' });
+    assert.throws(() => resolveBackend(undefined, 'wayland-1'), { reason: 'missing_dependency' });
     writeFileSync(engine, "#!/bin/sh\nprintf '%s\\n' 'Compiled backends: x11'\n");
     assert.throws(() => resolveBackend(undefined, 'wayland-1'), { reason: 'missing_dependency' });
+    assert.throws(() => resolveBackend('android'), { reason: 'missing_dependency' });
   } finally {
     rmSync(engine, { force: true });
   }
@@ -61,6 +71,7 @@ test('macOS uses the macos backend and rejects the Linux ones', { skip: process.
     assert.equal(resolveBackend('macos'), 'macos');
     assert.throws(() => resolveBackend('x11'), { reason: 'invalid_input' });
     assert.throws(() => resolveBackend('wayland'), { reason: 'invalid_input' });
+    assert.throws(() => resolveBackend('android'), { reason: 'invalid_input' });
     writeFileSync(engine, "#!/bin/sh\nprintf '%s\\n' 'Compiled backends: x11, wayland'\n");
     assert.throws(() => resolveBackend(undefined), { reason: 'missing_dependency' });
   } finally {

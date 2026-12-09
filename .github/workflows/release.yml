@@ -20,6 +20,7 @@ jobs:
     outputs:
       should_release: ${{ steps.check.outputs.should_release }}
       needs_github_release: ${{ steps.check.outputs.needs_github_release }}
+      needs_pypi_release: ${{ steps.check.outputs.needs_pypi_release }}
       version: ${{ steps.check.outputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -28,7 +29,7 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version-file: .node-version
-      - name: Compare package.json version to npm and check GitHub release
+      - name: Compare package.json version to npm and PyPI and check GitHub release
         id: check
         env:
           GH_TOKEN: ${{ github.token }}
@@ -56,6 +57,22 @@ jobs:
               echo "needs_github_release=true" >> "$GITHUB_OUTPUT"
             fi
           fi
+
+          PYPI_STATUS=$(curl -sS --max-time 15 --retry 3 --retry-delay 2 --retry-all-errors -o /dev/null -w '%{http_code}' "https://pypi.org/pypi/$PACKAGE_NAME/$LOCAL_VERSION/json" || true)
+          case "$PYPI_STATUS" in
+            200)
+              echo "$LOCAL_VERSION is already on PyPI, skipping the Python launcher"
+              echo "needs_pypi_release=false" >> "$GITHUB_OUTPUT"
+              ;;
+            404)
+              echo "$LOCAL_VERSION is not on PyPI"
+              echo "needs_pypi_release=true" >> "$GITHUB_OUTPUT"
+              ;;
+            *)
+              echo "PyPI answered ${PYPI_STATUS:-an error} for $LOCAL_VERSION; publishing the launcher so uv publish can skip files that already exist"
+              echo "needs_pypi_release=true" >> "$GITHUB_OUTPUT"
+              ;;
+          esac
           echo "version=$LOCAL_VERSION" >> "$GITHUB_OUTPUT"
 
   publish-npm:
@@ -91,13 +108,96 @@ jobs:
             npm publish --access public
           fi
 
-  github-release:
-    name: Create GitHub Release
+  build-pypi:
+    name: Build the Python launcher
     needs: [check-release, publish-npm]
     if: >-
       always() &&
-      needs.check-release.outputs.needs_github_release == 'true' &&
+      needs.check-release.outputs.needs_pypi_release == 'true' &&
       (needs.publish-npm.result == 'success' || needs.publish-npm.result == 'skipped')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .node-version
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: '0.13.5'
+          enable-cache: false
+      - run: node scripts/check-version-sync.mjs
+      - run: uv build python --out-dir dist-python
+      - name: Test the built wheel
+        run: >-
+          uv run --isolated --no-project --python 3.11
+          --with dist-python/screen_relay-*.whl
+          python -m unittest discover -s python/tests -v
+      - name: Check that the wheel and sdist run the published npm CLI
+        working-directory: ${{ runner.temp }}
+        env:
+          VERSION: ${{ needs.check-release.outputs.version }}
+        run: |
+          set -euo pipefail
+          WHEEL="$GITHUB_WORKSPACE"/dist-python/screen_relay-"$VERSION"-py3-none-any.whl
+          SDIST="$GITHUB_WORKSPACE"/dist-python/screen_relay-"$VERSION".tar.gz
+          for attempt in 1 2 3 4 5 6; do
+            if OUTPUT=$(uvx --from "$WHEEL" screen-relay --version) && [ "$OUTPUT" = "$VERSION" ]; then
+              echo "The wheel runs screen-relay $OUTPUT"
+              SDIST_OUTPUT=$(uvx --from "$SDIST" screen-relay --version)
+              if [ "$SDIST_OUTPUT" != "$VERSION" ]; then
+                echo "Expected $VERSION from sdist, got '${SDIST_OUTPUT:-}'"
+                exit 1
+              fi
+              echo "The sdist runs screen-relay $SDIST_OUTPUT"
+              exit 0
+            fi
+            echo "Attempt $attempt: expected $VERSION, got '${OUTPUT:-}'; npm may still be propagating"
+            sleep 10
+          done
+          exit 1
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: python-dist
+          path: dist-python
+          if-no-files-found: error
+          retention-days: 14
+
+  publish-pypi:
+    name: Publish to PyPI
+    needs: [check-release, build-pypi]
+    if: always() && needs.build-pypi.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: Release
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+        with:
+          name: python-dist
+          path: dist-python
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: '0.13.5'
+          enable-cache: false
+      - name: Publish
+        run: uv publish --trusted-publishing always --check-url https://pypi.org/simple/ dist-python/*
+
+  github-release:
+    name: Create GitHub Release
+    needs: [check-release, publish-npm, build-pypi, publish-pypi]
+    if: >-
+      always() &&
+      needs.check-release.outputs.needs_github_release == 'true' &&
+      (needs.publish-npm.result == 'success' || needs.publish-npm.result == 'skipped') &&
+      (needs.build-pypi.result == 'success' || needs.build-pypi.result == 'skipped') &&
+      (needs.publish-pypi.result == 'success' || needs.publish-pypi.result == 'skipped')
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:

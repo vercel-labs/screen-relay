@@ -2,37 +2,39 @@
 
 #include "clipboard.hpp"
 #include "config.hpp"
-#include "core/capture.hpp"
-#include "core/flow.hpp"
 #include "core/input.hpp"
 #include "screenshot.hpp"
+#include "stream-hub.hpp"
 #include "wire.hpp"
+#ifdef RELAY_RTC
+#include "rtc.hpp"
+#endif
 #include <libwebsockets.h>
 #include <array>
 #include <atomic>
 #include <deque>
 #include <functional>
-#include <set>
 #include <memory>
 #include <mutex>
-#include <optional>
+#include <set>
 #include <string>
-#include <utility>
 #include <vector>
 
 namespace relay {
+
 struct HttpResponse {
-  unsigned char body[2048], input[max_input_batch * 16];
+  unsigned char body[4096], input[max_input_batch * 16];
   size_t length, input_length, input_expected;
   std::vector<uint8_t>* image;
   std::string* upload;
   size_t offset;
-  Socket socket;
-  uint64_t upload_expected, grant_id;
-  bool image_headers, clipboard, input_reply, input_headers, closing;
+  Target target;
+  uint64_t upload_expected, grant_id, rtc_session_id;
+  bool image_headers, input_reply, input_headers, closing, rtc_offer;
   unsigned reply_status, image_status;
   const char* image_type;
 };
+
 struct Server {
   struct InputReply {
     lws* wsi = nullptr;
@@ -45,44 +47,30 @@ struct Server {
     InputStatus status = InputStatus::ok;
     std::atomic<bool> ready{false};
   };
-  /// Context the input thread may wake; it is set and cleared under this mutex so a fence never wakes a destroyed context.
+  /** Mutex-guarded context wake handle so background threads never wake a destroyed lws_context. */
   struct InputWake {
     void set(lws_context* next);
     void cancel();
     std::mutex mutex;
     lws_context* context = nullptr;
   };
-  struct Stream {
+  /** WebSocket binding tying one lws client to a StreamHub::Subscriber. */
+  struct ViewerSlot {
     lws* viewer = nullptr;
-    std::mutex mutex;
-    std::deque<EncodedFrame> pending;
-    std::optional<CursorImage> pending_cursor;
-    bool last_write_cursor = false;
-    bool clipboard_notices = false, clipboard_pending = false;
-    size_t buffered_stream_bytes = 0;
-    uint32_t stream_notsent_lowat = 0;
-    uint64_t flow_timer_due_us = 0;
-    FlowControl flow;
-    uint32_t generation = 0, lastSequence = 0;
+    std::shared_ptr<StreamHub::Subscriber> sub;
     uint16_t width = 0, height = 0;
-    bool failed = false;
-    std::vector<uint8_t> received;
-    CaptureEncoder capture;
-    explicit Stream(Server& server);
-    void begin(lws* wsi, uint32_t gen);
-    void end();
-    void updateFlow(bool proxy);
-    bool timedOut();
-    std::string metrics();
-    int write(bool proxy);
+    AudioStatus audio_status{};
   };
+
   Config config;
   Grants grants;
   lws_context* context = nullptr;
-  std::array<std::unique_ptr<Stream>, max_viewers> streams;
+  std::shared_ptr<InputWake> wake = std::make_shared<InputWake>();
+  StreamHub hub;
+  std::array<ViewerSlot, max_viewers> viewers;
   lws* input_viewer = nullptr;
   lws* control = nullptr;
-  /// Sockets that connectionPlan closed; each closes with its close code on its next timer callback.
+  /** Sockets scheduled to close with a status code on their next timer callback. */
   std::set<lws*> closing;
   Screenshot screenshot;
   lws* screenshot_client = nullptr;
@@ -94,30 +82,85 @@ struct Server {
   std::deque<std::shared_ptr<ControlReply>> replies;
   std::mutex reply_mutex;
   std::deque<std::shared_ptr<InputReply>> input_replies;
-  std::shared_ptr<InputWake> wake = std::make_shared<InputWake>();
   std::unique_ptr<InputController> input;
   uint32_t nextGeneration = 0;
   uint16_t width = 0, height = 0;
+#ifdef RELAY_RTC
+  /** Explicit stage of an in-flight POST /rtc offer before promotion to an active session. */
+  enum class RtcOfferStage : uint8_t { none, gathering };
+  /** Input lease of one RTC session; a released lease is never auto-assigned until the session reclaims it. */
+  enum class InputLease : uint8_t { idle, held, released };
+  struct ActiveRtcSession {
+    uint64_t session_id = 0;
+    std::shared_ptr<RtcSession> session;
+    std::shared_ptr<StreamHub::Subscriber> sub;
+    uint64_t subscriber_id = 0;
+    uint64_t grant_id = 0;
+    bool can_input = false;
+    InputLease lease = InputLease::idle;
+    bool can_receive_clipboard = false;
+    AudioStatus audio_status{};
+  };
+  struct PendingRtcOffer {
+    RtcOfferStage stage = RtcOfferStage::none;
+    lws* client = nullptr;
+    std::shared_ptr<RtcSession> session;
+    uint64_t grant_id = 0;
+    bool can_input = false;
+  };
+  struct RtcSlot {
+    std::vector<ActiveRtcSession> active;
+    PendingRtcOffer offer;
+    std::set<uint64_t> offer_uploads;
+    uint64_t next_session_id = 0;
+    bool hasOffer() const { return offer.stage != RtcOfferStage::none; }
+  };
+  RtcSlot rtc;
+#endif
+
   explicit Server(Config settings);
-  Stream* streamFor(lws* wsi);
+  ViewerSlot* slotFor(lws* wsi);
+  void wsViewerCounts(size_t& count, size_t& grantCount, bool& inputViewerHasGrant) const;
   ConnectionPlan planConnection(Socket socket, bool grant);
-  int startStream(lws* wsi, Socket socket, const ConnectionPlan& plan, bool clipboardNotices);
+#ifdef RELAY_RTC
+  RtcAdmission planRtcAdmission(uint64_t callerGrantId) const;
+  void abortPendingRtc(bool evictClient, uint16_t code = LWS_CLOSE_STATUS_POLICY_VIOLATION,
+                       const char* reason = "grant ended");
+  void closeActiveRtc(size_t index);
+  ActiveRtcSession* pickRtcInputOwner();
+  void assignRtcInput();
+#endif
+  int startStream(lws* wsi, const Target& target, const ConnectionPlan& plan);
+  /** Whether sub currently owns the desktop input. */
+  bool ownsInput(const std::shared_ptr<StreamHub::Subscriber>& sub) const;
+  /** The id of the subscriber that owns input right now, 0 when none does. */
+  uint64_t inputOwnerId() const;
+  /** Tells StreamHub which subscriber owns input and the microphone. */
+  void syncInputOwner();
+  /** Applies a type 11 track mask to the socket's subscriber and its input state. */
+  bool trackMessage(ViewerSlot& slot, uint8_t byte);
+  void applyTracks(const std::shared_ptr<StreamHub::Subscriber>& sub, const TrackMask& mask);
+  void updateSlotFlow(ViewerSlot& slot);
+  int writeSlot(ViewerSlot& slot);
   void release();
-  void endStream(lws* wsi);
-  void endControl();
+  void endStream(lws* wsi, bool handoff = true);
+  void endControl(bool handoff = true);
+  void endRtc();
   void end();
   void expireGrants();
-  /// Sends a close code from the timer callback; the default is the takeover code.
+  /** Sends a close code from the timer callback; defaults to the takeover code. */
   void evict(lws* wsi, uint16_t code = close_taken, const char* reason = "taken");
-  bool holdsInput() const { return control || input_viewer; }
-  bool streamMessage(Stream& stream);
+  bool holdsInput() const;
+  bool streamMessage(ViewerSlot& slot);
   bool controlMessage();
   std::string metrics();
-  /// Holds the HTTP response until the backend applied or dropped the batch; posted counts records that reached it.
+  std::string rtcConfigJson() const;
+  /** Holds the HTTP response until the input backend applies or drops the batch. */
   int deferInput(lws* wsi, InputStatus status, size_t applied, size_t posted);
   std::vector<std::shared_ptr<InputReply>> readyInputs();
   void forgetInput(lws* wsi);
   int writeControl(lws* wsi);
 };
+
 int callback(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t len);
 }  // namespace relay

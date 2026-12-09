@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-/** Fails when package-lock.json, CHANGELOG.md, or the docs changelog disagree with the version in package.json. */
+/** Fails when package-lock.json, the Python launcher, CHANGELOG.md, or the docs changelog disagree with the version in package.json. */
 import { readFileSync } from 'node:fs';
 
 const read = (path) => readFileSync(new URL(`../${path}`, import.meta.url), 'utf8');
@@ -9,6 +9,11 @@ const errors = [];
 
 if (lock.version !== version || lock.packages[''].version !== version) {
   errors.push(`package-lock.json is at ${lock.version}; run \`npm install --package-lock-only\`.`);
+}
+
+const pythonVersion = read('python/src/screen_relay/__init__.py').match(/^__version__ = "([^"]+)"$/m)?.[1];
+if (pythonVersion !== version) {
+  errors.push(`python/src/screen_relay/__init__.py is at ${pythonVersion ?? 'an unknown version'}; set __version__ to "${version}".`);
 }
 
 const sections = read('CHANGELOG.md').split(/^## /m).slice(1);

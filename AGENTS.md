@@ -17,7 +17,7 @@ A release is one PR, prepared by hand. The maintainer controls the changelog's v
 To prepare a release:
 
 1. Create a branch, such as `laf/prepare-v0.2.0`.
-2. Bump `version` in `package.json`, then run `npm install --package-lock-only` to update `package-lock.json`.
+2. Bump `version` in `package.json`, then run `npm install --package-lock-only` to update `package-lock.json`. Set `__version__` in `python/src/screen_relay/__init__.py` to the same version.
 3. Write the entry at the top of `CHANGELOG.md`, under a new `## <version>` heading, wrapped in `<!-- release:start -->` and `<!-- release:end -->` markers. Remove the markers from the previous entry so that only the new release has them.
 4. Add a matching entry at the top of `docs/content/docs/changelog.mdx`, below the frontmatter.
 5. Run `node scripts/check-version-sync.mjs`. CI runs the same check on every PR.
@@ -27,7 +27,9 @@ When the PR merges, the Release workflow checks whether npm already has the vers
 
 If npm already has the version but the GitHub release is missing, the workflow creates only the release. To retry a failed run, start the workflow from the Actions tab on `main`.
 
-Publishing uses npm trusted publishing from the `Release` environment, so the workflow needs no npm token. The `Release` environment has required reviewers, so the publish job waits in the Actions run until one of them approves it.
+The workflow also publishes the Python launcher in `python/` to PyPI as `screen-relay` when PyPI doesn't have the version yet. The launcher installs `screen-relay@<version>` into an isolated cache with `npm` and runs it with `node`, so it publishes only after npm has that version, and the build job checks that the wheel runs it. If npm already has the version but PyPI doesn't, the workflow publishes only the launcher.
+
+Publishing uses npm trusted publishing and PyPI trusted publishing from the `Release` environment, so the workflow needs no npm or PyPI token. The PyPI trusted publisher for `screen-relay` names the `vercel-labs/screen-relay` repository, the `release.yml` workflow, and the `Release` environment. The `Release` environment has required reviewers, so each publish job waits in the Actions run until one of them approves it.
 
 ### Writing the changelog
 

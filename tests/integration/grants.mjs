@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
-import { randomBytes } from 'node:crypto';
 import http from 'node:http';
+import { createWebSocketClient } from './ws.mjs';
 
 const [port, token, address = '127.0.0.2'] = [Number(process.argv[2]), process.argv[3], process.argv[4]];
 assert.ok(port > 0 && /^[0-9a-f]{64}$/.test(token ?? ''), 'usage: grants.mjs PORT OWNER_TOKEN [ADDRESS]');
 const host = `127.0.0.1:${port}`;
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const connect = createWebSocketClient(address, port, { retain: false });
 
 /** Sends one HTTP request to the engine and resolves with its status and body. */
 function request(method, path, credential) {
@@ -18,64 +19,6 @@ function request(method, path, credential) {
       response.on('end', () => resolve({ status: response.statusCode, body }));
     });
     req.on('error', reject);
-    req.end();
-  });
-}
-
-/** Builds the 20-byte NSL1 ACK for a frame, wrapped in a masked WebSocket binary frame. */
-function ack(generation, sequence) {
-  const message = Buffer.alloc(20);
-  message.write('NSL1', 0, 'ascii');
-  message[4] = 1;
-  message[5] = 2;
-  message.writeUInt32BE(generation, 8);
-  message.writeUInt32BE(sequence, 12);
-  const mask = randomBytes(4);
-  for (let index = 0; index < message.length; index++) message[index] ^= mask[index % 4];
-  return Buffer.concat([Buffer.from([0x82, 0x80 | message.length]), mask, message]);
-}
-
-/**
- * Opens a WebSocket with the credential as its bearer subprotocol and resolves with null when the engine refuses it.
- * An open connection acknowledges video frames so only the engine's own decision can close it; `done` settles then.
- */
-function connect(path, credential, origin) {
-  return new Promise((resolve) => {
-    const req = http.request({ path, host: address, port, headers: {
-      Host: host, Connection: 'Upgrade', Upgrade: 'websocket', 'Sec-WebSocket-Version': '13',
-      'Sec-WebSocket-Key': randomBytes(16).toString('base64'), 'Sec-WebSocket-Protocol': `nsl1, bearer.${credential}`,
-      ...(origin ? { Origin: origin } : {}),
-    } });
-    req.on('upgrade', (response, socket, head) => {
-      if (response.statusCode !== 101 || response.headers['sec-websocket-protocol'] !== 'nsl1') { socket.destroy(); resolve(null); return; }
-      const connection = { closed: false, close: () => socket.destroy() };
-      connection.done = new Promise((finish) => {
-        const end = () => { connection.closed = true; finish(); };
-        let buffer = Buffer.alloc(0);
-        const read = (chunk) => {
-          buffer = Buffer.concat([buffer, chunk]);
-          while (buffer.length >= 2) {
-            let length = buffer[1] & 127, offset = 2;
-            if (length === 126) { if (buffer.length < 4) return; length = buffer.readUInt16BE(2); offset = 4; }
-            else if (length === 127) { if (buffer.length < 10) return; length = Number(buffer.readBigUInt64BE(2)); offset = 10; }
-            if (buffer.length < offset + length) return;
-            const opcode = buffer[0] & 15, payload = buffer.subarray(offset, offset + length);
-            if (opcode === 8) { socket.destroy(); end(); return; }
-            if (opcode === 2 && payload.length >= 20 && payload.toString('ascii', 0, 4) === 'NSL1' && payload[5] === 1) {
-              socket.write(ack(payload.readUInt32BE(8), payload.readUInt32BE(12)));
-            }
-            buffer = buffer.subarray(offset + length);
-          }
-        };
-        socket.on('data', read);
-        socket.on('close', end);
-        socket.on('error', end);
-        read(head);
-      });
-      resolve(connection);
-    });
-    req.on('response', (response) => { response.resume(); resolve(null); });
-    req.on('error', () => resolve(null));
     req.end();
   });
 }
