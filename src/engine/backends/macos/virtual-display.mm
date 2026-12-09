@@ -3,12 +3,14 @@
 #import <Foundation/Foundation.h>
 #import <dispatch/dispatch.h>
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <mutex>
 #include <thread>
+#include <unistd.h>
 #include <vector>
 
 // CoreGraphics does not declare these in a public header. The declarations match the classes and selectors
@@ -116,7 +118,11 @@ bool placeDisplay(uint32_t id, const VirtualDisplaySpec& spec) {
     target_x = int32_t(std::lround(right));
   }
   CGDisplayConfigRef config = nullptr;
-  if (CGBeginDisplayConfiguration(&config) != kCGErrorSuccess) return false;
+  if (CGBeginDisplayConfiguration(&config) != kCGErrorSuccess) {
+    if (!spec.main)
+      std::fprintf(stderr, "Virtual display was created but could not be positioned; continuing at its default origin\n");
+    return false;
+  }
   bool placed = CGConfigureDisplayOrigin(config, id, target_x, 0) == kCGErrorSuccess;
   if (placed && spec.main) {
     for (const auto other : others) {
@@ -126,12 +132,27 @@ bool placeDisplay(uint32_t id, const VirtualDisplaySpec& spec) {
         placed = false;
     }
   }
-  if (!placed || CGCompleteDisplayConfiguration(config, kCGConfigureForSession) != kCGErrorSuccess) {
+  if (!placed || CGCompleteDisplayConfiguration(config, kCGConfigureForAppOnly) != kCGErrorSuccess) {
     if (!placed) CGCancelDisplayConfiguration(config);
-    std::fprintf(stderr, "Virtual display was created but could not be positioned; continuing at its default origin\n");
+    if (!spec.main)
+      std::fprintf(stderr, "Virtual display was created but could not be positioned; continuing at its default origin\n");
     return false;
   }
   return true;
+}
+
+uint32_t nextSerial() {
+  static std::atomic<uint32_t> counter{0};
+  const uint32_t serial = (uint32_t(getpid()) << 8) ^ (++counter);
+  return serial ? serial : 1u;
+}
+
+void clearOwnerLocked() {
+  owned = nil;
+  ownerDescriptor = nil;
+  ownerQueue = nil;
+  ownerModes = nil;
+  ownerTerminationHandler = nil;
 }
 }  // namespace
 
@@ -153,7 +174,7 @@ uint32_t createVirtualDisplay(const VirtualDisplaySpec& spec, std::string& error
     descriptor.name = @"Screen Relay Virtual Display";
     descriptor.vendorID = 0x1e6d;
     descriptor.productID = 0x5b11;
-    descriptor.serialNum = 1;
+    descriptor.serialNum = nextSerial();
     descriptor.sizeInMillimeters = CGSizeMake(double(spec.width) * 25.4 / pixels_per_inch,
                                              double(spec.height) * 25.4 / pixels_per_inch);
     descriptor.maxPixelsWide = uint32_t(spec.pixelWidth());
@@ -173,6 +194,7 @@ uint32_t createVirtualDisplay(const VirtualDisplaySpec& spec, std::string& error
     ownerDescriptor = descriptor;
     CGVirtualDisplay* display = [[classes.display alloc] initWithDescriptor:descriptor];
     if (!display) {
+      clearOwnerLocked();
       error = "Creating the virtual display failed";
       return 0;
     }
@@ -184,34 +206,39 @@ uint32_t createVirtualDisplay(const VirtualDisplaySpec& spec, std::string& error
                                            refreshRate:refresh_hz] ];
     settings.modes = ownerModes;
     if (![display applySettings:settings]) {
+      clearOwnerLocked();
       error = "Applying the virtual display mode failed";
       return 0;
     }
     const uint32_t id = display.displayID;
     if (!id) {
+      clearOwnerLocked();
       error = "The virtual display did not report a display ID";
       return 0;
     }
     if (!settle(id, spec)) {
+      clearOwnerLocked();
       error = "The virtual display did not settle at " + std::to_string(spec.pixelWidth()) + "x" +
               std::to_string(spec.pixelHeight()) + " at 60 Hz";
       return 0;
     }
+    if (!placeDisplay(id, spec) || (spec.main && CGMainDisplayID() != id)) {
+      if (spec.main) {
+        clearOwnerLocked();
+        error = "Moving the virtual display to the main position failed";
+        return 0;
+      }
+    }
     owned = display;
     static bool registered = false;
     if (!registered) { std::atexit(destroyVirtualDisplay); registered = true; }
-    placeDisplay(id, spec);
     return id;
   }
 }
 
 void destroyVirtualDisplay() {
   std::lock_guard<std::mutex> lock(ownerMutex);
-  owned = nil;
-  ownerDescriptor = nil;
-  ownerQueue = nil;
-  ownerModes = nil;
-  ownerTerminationHandler = nil;
+  clearOwnerLocked();
 }
 }  // namespace macos
 }  // namespace relay
