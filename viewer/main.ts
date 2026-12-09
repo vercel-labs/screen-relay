@@ -102,23 +102,23 @@ if (embeddedStream) {
   const fragmentJoin = params.get('join');
   const fragmentToken = params.get('token');
   if (fragmentJoin !== null || fragmentToken !== null) {
-    clearSession();
     history.replaceState(null, '', location.pathname + location.search);
   }
-  if (fragmentJoin !== null) {
-    if (validToken(fragmentJoin) && trustedPage) pendingJoin = fragmentJoin;
-    else startupError = 'Use a valid viewer link over HTTPS or a localhost tunnel';
-  } else if (fragmentToken !== null) {
-    if (validToken(fragmentToken) && trustedPage) {
-      access = parseAccessScope(params.get('scope'));
-      accessToken = (document.querySelector('#access-token') as HTMLInputElement).value = fragmentToken;
-      saveSession(fragmentToken, access);
-    }
+  if (fragmentJoin !== null && validToken(fragmentJoin) && trustedPage) {
+    clearSession();
+    pendingJoin = fragmentJoin;
+  } else if (fragmentJoin === null && fragmentToken !== null && validToken(fragmentToken) && trustedPage) {
+    clearSession();
+    access = parseAccessScope(params.get('scope'));
+    accessToken = (document.querySelector('#access-token') as HTMLInputElement).value = fragmentToken;
+    saveSession(fragmentToken, access);
   } else {
     const saved = loadSession();
     if (saved) {
       accessToken = saved.token;
       access = saved.scope;
+    } else if (fragmentJoin !== null) {
+      startupError = 'Use a valid viewer link over HTTPS or a localhost tunnel';
     }
   }
 }

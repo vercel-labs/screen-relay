@@ -1479,6 +1479,21 @@ test('an embedded viewer uses __RELAY_EMBED__ scope and token without touching s
   assert.equal(storage.getItem(SESSION_KEY), null);
 });
 
+test('a malformed #join or #token fragment preserves an existing saved session', async () => {
+  for (const badHash of ['#join=truncated', '#token=short']) {
+    const storage = memoryStorage();
+    const saved = JSON.stringify({ token: '4'.repeat(64), scope: 'control' });
+    storage.setItem(SESSION_KEY, saved);
+    const app = viewer({ hash: badHash, sessionStorage: storage });
+    await settle();
+    assert.equal(storage.getItem(SESSION_KEY), saved);
+    assert.equal(app.sockets.length, 1);
+    assert.equal(app.sockets[0].url, 'ws://localhost/stream');
+    app.sockets[0].onopen();
+    assert.deepEqual(app.sockets[0].auth, [authFrame('4'.repeat(64))]);
+  }
+});
+
 test('the MCP direct viewer embeds the built viewer without source replacements', async () => {
   const { transformSync } = await import('esbuild');
   const sourceUrl = new URL('../../examples/mcp-app/direct-viewer.ts', import.meta.url);
