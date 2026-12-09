@@ -91,7 +91,7 @@ Manage active grants with the host token:
 
 The engine keeps at most 32 active grants in memory and returns HTTP 503 `grant_limit` when full, HTTP 400 `invalid_ttl` when `ttl` is out of range, HTTP 400 `invalid_label` for an invalid label, or HTTP 400 `invalid_query` for an unknown or oversized query parameter. A live WebSocket closed because its grant ended receives close code `1008` with reason `grant ended`.
 
-When a session has a token, the engine also listens on a loopback-only `127.0.0.1` admin port (printed as `admin_port` in startup JSON) that serves `/token`, `/grants`, `/grants/*`, `/health`, and `/capabilities` and refuses WebSocket upgrades. Send `POST /token` (with optional `?revoke_grants=1`) on that loopback admin port with the current host token after atomically replacing `--token-file` to rotate the host token live, revoke `owner` (or all) grants, and close existing master-token connections with close code `1008` and reason `token rotated`.
+When a session has a token, the engine also listens on a loopback-only `127.0.0.1` admin port (printed as `admin_port` in startup JSON) that serves `/token`, `/grants`, `/grants/*`, `/health`, and `/capabilities`, and accepts host-token WebSocket upgrades with reserved local pre-auth capacity (rejecting grant WebSockets and other HTTP endpoints). Send `POST /token` (with optional `?revoke_grants=1`) on that loopback admin port with the current host token after atomically replacing `--token-file` to rotate the host token live, revoke `owner` (or all) grants, and close existing master-token connections with close code `1008` and reason `token rotated`.
 
 ### Messages
 
