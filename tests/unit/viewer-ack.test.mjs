@@ -1480,7 +1480,11 @@ test('an embedded viewer uses __RELAY_EMBED__ scope and token without touching s
 });
 
 test('the MCP direct viewer embeds the built viewer without source replacements', async () => {
-  const { directViewer } = await import(new URL('../../examples/mcp-app/direct-viewer.ts', import.meta.url).href);
+  const { transformSync } = await import('esbuild');
+  const sourceUrl = new URL('../../examples/mcp-app/direct-viewer.ts', import.meta.url);
+  const { code } = transformSync(readFileSync(sourceUrl, 'utf8'), { loader: 'ts', format: 'esm' });
+  const runnable = code.replaceAll('import.meta.url', JSON.stringify(sourceUrl.href));
+  const { directViewer } = await import(`data:text/javascript;base64,${Buffer.from(runnable).toString('base64')}`);
   const html = await directViewer('https://desktop.example.test');
   assert.match(html, /window\.__RELAY_EMBED__/);
   assert.match(html, /relayOrigin = "https:\/\/desktop\.example\.test"/);
