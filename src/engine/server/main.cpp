@@ -122,9 +122,10 @@ int main(int argc, char** argv) {
     const double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
     const double cpu_idle = relay::macos::hostCpuIdlePercent();
     s.host_cpu_idle_pct = cpu_idle;
+    const double* active_fps = (s.owned_virtual_display && window.fps) ? &*window.fps : nullptr;
     const auto decision =
         recovery.evaluate(relay::macos::screenLocked(), cpu_idle < 20.0, !error.empty(),
-                          s.owned_virtual_display, window.fps ? &*window.fps : nullptr, window.p95_ms, window.samples, now);
+                          s.owned_virtual_display, active_fps, window.p95_ms, window.samples, now);
     s.recovery_reason = decision.reason;
     s.recovery_tier = decision.tier;
     s.recovery_status = decision.status;

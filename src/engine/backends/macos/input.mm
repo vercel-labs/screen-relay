@@ -178,8 +178,6 @@ class MacInput final : public InputBackend {
       const auto display = macos::findDisplay();
       const CGRect previous = bounds;
       bounds = display.bounds;
-      width = uint16_t(display.width);
-      height = uint16_t(display.height);
       const double rx = previous.size.width > 0
                             ? std::clamp((position.x - previous.origin.x) / previous.size.width, 0.0, 1.0)
                             : 0.5;
