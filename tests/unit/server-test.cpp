@@ -493,6 +493,14 @@ int main() {
   controlReady(out, 2, 7, 1280, 720);
   const uint8_t ready[] = {0, 0, 'N', 'S', 'L', '1', 1, 4, 0, 0, 0, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0, 4, 5, 0, 2, 208};
   assert(out == std::vector<uint8_t>(ready, ready + sizeof(ready)));
+#ifdef RELAY_BACKEND_macos
+  {
+    const auto& macos = backendFor("macos");
+    assert(macos.windows && macos.windows->json && macos.windows->rect);
+    assert(macos.clips && macos.clips->start && macos.clips->status && macos.clips->stop && macos.clips->path &&
+           macos.clips->remove && macos.clips->stopAll);
+  }
+#endif
   Config engine;
   const std::string defaultName = defaultBackend().name;
   assert(engineConfig({}, engine) && engine.backend == defaultName && engine.fps == 60 &&

@@ -1,12 +1,17 @@
 #include "server.hpp"
 #include "backend.hpp"
 #include "core/capture-source.hpp"
-#include "metrics.hpp"
+#include "core/clip-request.hpp"
+#include "core/screenshot-query.hpp"
 #include <algorithm>
 #include <cstddef>
 #include <cstring>
+#include <exception>
+#include <filesystem>
 #include <iostream>
 #include <limits>
+#include <system_error>
+#include "metrics.hpp"
 #ifdef __linux__
 #include <sys/socket.h>
 #include <netinet/in.h>
@@ -604,6 +609,7 @@ int completeResponse(lws* wsi, HttpResponse* response) {
   if (response) response->closing = true;
   lws_callback_on_writable(wsi); return 0;
 }
+/// Sends a JSON body inline, or streams it when it does not fit the fixed body buffer.
 int jsonResponse(lws* wsi, HttpResponse* response, unsigned status, const std::string& json) {
   if (!response) return -1;
   if (json.size() > sizeof(response->body)) {
@@ -622,7 +628,37 @@ int jsonResponse(lws* wsi, HttpResponse* response, unsigned status, const std::s
 int errorResponse(lws* wsi, HttpResponse* response, unsigned status, const char* error) {
   return jsonResponse(wsi, response, status, "{\"error\":\"" + std::string(error) + "\"}");
 }
+/// Runs a backend hook, reporting an exception instead of letting it unwind into libwebsockets.
+template <typename Fn>
+bool backendCall(Fn&& call) {
+  try {
+    call();
+    return true;
+  } catch (const std::exception& error) {
+    std::cerr << "Backend call failed: " << error.what() << '\n';
+  } catch (...) {
+    std::cerr << "Backend call failed\n";
+  }
+  return false;
+}
+/// Reads the URI's query into name/value pairs; false when a fragment is too long to be valid.
+bool queryArguments(lws* wsi, std::vector<std::pair<std::string, std::string>>& args) {
+  char fragment[256];
+  for (int index = 0; lws_hdr_fragment_length(wsi, WSI_TOKEN_HTTP_URI_ARGS, index) > 0; ++index) {
+    const int length = lws_hdr_copy_fragment(wsi, fragment, sizeof(fragment), WSI_TOKEN_HTTP_URI_ARGS, index);
+    if (length < 0) return false;
+    const std::string pair(fragment, size_t(length));
+    const auto equals = pair.find('=');
+    if (equals == std::string::npos) args.emplace_back(pair, std::string{});
+    else args.emplace_back(pair.substr(0, equals), pair.substr(equals + 1));
+  }
+  return true;
+}
+constexpr unsigned accepted_status = 202;
 constexpr char fileCloseHeaders[] = "connection: close\r\n";
+constexpr char clipFileHeaders[] =
+    "connection: close\r\n"
+    "cache-control: no-store\r\n";
 constexpr char viewerHtmlHeaders[] =
     "connection: close\r\n"
     "content-security-policy: frame-ancestors 'none'\r\n"
@@ -658,6 +694,43 @@ int clipboardWrite(lws* wsi, HttpResponse* response, Server* s) {
   if (!validText(text)) return errorResponse(wsi, response, HTTP_STATUS_BAD_REQUEST, "invalid_text");
   if (!s->clipboard.submit(wsi, std::move(text))) return errorResponse(wsi, response, HTTP_STATUS_SERVICE_UNAVAILABLE, "clipboard_busy");
   return 0;
+}
+/// Finishes a `POST /clips` body: resolves a window, validates the rectangle, and starts the recording.
+int clipsStart(lws* wsi, HttpResponse* response, Server* s, const Backend& backend) {
+  if (!backend.clips) return errorResponse(wsi, response, HTTP_STATUS_BAD_REQUEST, "unsupported");
+  std::string body = response->upload ? std::move(*response->upload) : std::string{};
+  delete response->upload;
+  response->upload = nullptr;
+  response->clip_request = false;
+  ClipRequest request;
+  std::string error;
+  if (!parseClipRequest(body, request, error))
+    return errorResponse(wsi, response, HTTP_STATUS_BAD_REQUEST, "invalid_clip");
+  if (request.window) {
+    if (!backend.windows) return errorResponse(wsi, response, HTTP_STATUS_BAD_REQUEST, "invalid_clip");
+    bool found = false;
+    if (!backendCall([&] {
+          found = backend.windows->rect(request.window, s->config.point_scale_x, s->config.point_scale_y,
+                                        int(s->width), int(s->height), request.rect.x, request.rect.y,
+                                        request.rect.width, request.rect.height);
+        }))
+      return errorResponse(wsi, response, HTTP_STATUS_SERVICE_UNAVAILABLE, "backend_unavailable");
+    if (!found) return errorResponse(wsi, response, HTTP_STATUS_NOT_FOUND, "window_not_found");
+  }
+  const ClipHooks& clips = *backend.clips;
+  if (!validCrop(request.rect, int(s->width), int(s->height)) || request.rect.width % 2 || request.rect.height % 2)
+    return errorResponse(wsi, response, HTTP_STATUS_BAD_REQUEST, "invalid_clip");
+  std::string id;
+  if (!backendCall([&] { id = clips.start(request, error); }))
+    return errorResponse(wsi, response, HTTP_STATUS_SERVICE_UNAVAILABLE, "backend_unavailable");
+  if (id.empty()) {
+    std::cerr << "Clip start failed: " << error << '\n';
+    return errorResponse(wsi, response, HTTP_STATUS_SERVICE_UNAVAILABLE, error == "clip_busy" ? "clip_busy" : "clip_failed");
+  }
+  std::string status;
+  if (!backendCall([&] { status = clips.status(id); }) || status.empty())
+    return errorResponse(wsi, response, HTTP_STATUS_SERVICE_UNAVAILABLE, "clip_failed");
+  return jsonResponse(wsi, response, accepted_status, status);
 }
 #ifdef RELAY_RTC
 /** Queues a deferred JSON HTTP response on an open client socket when one is not already pending. */
@@ -715,26 +788,23 @@ int rtcOfferStart(lws* wsi, HttpResponse* response, Server* s) {
 }
 #endif
 int metricsResponse(lws* wsi, HttpResponse* response, Server* server) {
-  if (!response) return -1;
   std::string json;
   const bool available = cgroupMetrics(json);
   if (!available) json = "{\"resources_available\":false,\"usage_usec\":null,\"memory_current\":null,\"inactive_file\":null}";
   json.pop_back(); json += server->metrics() + "}";
-  if (json.size() > sizeof(response->body)) return -1;
-  std::memcpy(response->body, json.data(), json.size());
-  response->length = json.size();
-  return responseHeaders(wsi, HTTP_STATUS_OK,
-                         "application/json", response->length);
+  return jsonResponse(wsi, response, HTTP_STATUS_OK, json);
 }
 }  // namespace
-int callback(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t len) {
+namespace {
+int serve(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t len) {
   auto* s = static_cast<Server*>(lws_context_user(lws_get_context(wsi)));
   if (!s) return 0;
+  const Backend& backend = backendFor(s->config.backend);
   switch (reason) {
     case LWS_CALLBACK_HTTP: {
       const std::string path(static_cast<const char*>(in), len);
       auto* response = static_cast<HttpResponse*>(user);
-      if (response) { response->input_reply = false; response->input_headers = false; response->reply_status = 0; response->rtc_offer = false; response->rtc_session_id = 0; }
+      if (response) { response->input_reply = false; response->input_headers = false; response->clip_request = false; response->reply_status = 0; response->rtc_offer = false; response->rtc_session_id = 0; }
       if (path == "/input") {
         if (!response) return -1;
         if (lws_hdr_total_length(wsi, WSI_TOKEN_POST_URI) <= 0) {
@@ -867,6 +937,71 @@ int callback(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t
         response->upload_expected = length;
         return length ? 0 : clipboardWrite(wsi, response, s);
       }
+      if (path == "/clips" || path.rfind("/clips/", 0) == 0) {
+        if (!response) return -1;
+        if (!localRequest(s->config, wsi)) return errorResponse(wsi, response, HTTP_STATUS_FORBIDDEN, "forbidden");
+        if (!authenticated(s->config, wsi)) return errorResponse(wsi, response, HTTP_STATUS_UNAUTHORIZED, "unauthorized");
+        if (!backend.clips) return errorResponse(wsi, response, HTTP_STATUS_BAD_REQUEST, "unsupported");
+        const ClipHooks& clips = *backend.clips;
+        if (path == "/clips") {
+          if (lws_hdr_total_length(wsi, WSI_TOKEN_POST_URI) <= 0)
+            return errorResponse(wsi, response, HTTP_STATUS_METHOD_NOT_ALLOWED, "method_not_allowed");
+          uint64_t length = 0;
+          const std::string text = header(wsi, WSI_TOKEN_HTTP_CONTENT_LENGTH);
+          if (text.empty()) return errorResponse(wsi, response, HTTP_STATUS_LENGTH_REQUIRED, "length_required");
+          if (!unsignedNumber(text, length) || length > 16384)
+            return errorResponse(wsi, response, HTTP_STATUS_REQ_ENTITY_TOO_LARGE, "too_large");
+          response->upload = new std::string();
+          response->upload->reserve(size_t(length));
+          response->upload_expected = length;
+          response->clip_request = true;
+          return length ? 0 : clipsStart(wsi, response, s, backend);
+        }
+        const std::string name = path.substr(7);
+        if (name.rfind("clip", 0) != 0) return errorResponse(wsi, response, HTTP_STATUS_NOT_FOUND, "not_found");
+        const std::string id = name;
+        if (name.size() > 4 && name.compare(name.size() - 4, 4, ".mp4") == 0) {
+          if (lws_hdr_total_length(wsi, WSI_TOKEN_GET_URI) <= 0)
+            return errorResponse(wsi, response, HTTP_STATUS_METHOD_NOT_ALLOWED, "method_not_allowed");
+          std::string file;
+          if (!backendCall([&] { file = clips.path(name.substr(0, name.size() - 4)); }))
+            return errorResponse(wsi, response, HTTP_STATUS_SERVICE_UNAVAILABLE, "backend_unavailable");
+          std::error_code statError;
+          if (file.empty() || !std::filesystem::is_regular_file(file, statError) || statError)
+            return errorResponse(wsi, response, HTTP_STATUS_NOT_FOUND, "clip_not_ready");
+          return lws_serve_http_file(wsi, file.c_str(), "video/mp4", clipFileHeaders,
+                                     int(sizeof(clipFileHeaders) - 1)) < 0 ? -1 : 0;
+        }
+        if (name.size() > 5 && name.compare(name.size() - 5, 5, "/stop") == 0) {
+          if (lws_hdr_total_length(wsi, WSI_TOKEN_POST_URI) <= 0)
+            return errorResponse(wsi, response, HTTP_STATUS_METHOD_NOT_ALLOWED, "method_not_allowed");
+          const std::string stop_id = name.substr(0, name.size() - 5);
+          std::string error;
+          bool stopped = false;
+          if (!backendCall([&] { stopped = clips.stop(stop_id, error); }))
+            return errorResponse(wsi, response, HTTP_STATUS_SERVICE_UNAVAILABLE, "backend_unavailable");
+          if (!stopped) return errorResponse(wsi, response, HTTP_STATUS_NOT_FOUND, "not_found");
+          std::string status;
+          if (!backendCall([&] { status = clips.status(stop_id); }))
+            return errorResponse(wsi, response, HTTP_STATUS_SERVICE_UNAVAILABLE, "backend_unavailable");
+          if (status.empty()) return errorResponse(wsi, response, HTTP_STATUS_NOT_FOUND, "not_found");
+          return jsonResponse(wsi, response, HTTP_STATUS_OK, status);
+        }
+        if (lws_hdr_total_length(wsi, WSI_TOKEN_DELETE_URI) > 0) {
+          bool removed = false;
+          if (!backendCall([&] { removed = clips.remove(id); }))
+            return errorResponse(wsi, response, HTTP_STATUS_SERVICE_UNAVAILABLE, "backend_unavailable");
+          if (!removed) return errorResponse(wsi, response, HTTP_STATUS_NOT_FOUND, "not_found");
+          return jsonResponse(wsi, response, HTTP_STATUS_OK, "{\"deleted\":true}");
+        }
+        if (lws_hdr_total_length(wsi, WSI_TOKEN_GET_URI) <= 0)
+          return errorResponse(wsi, response, HTTP_STATUS_METHOD_NOT_ALLOWED, "method_not_allowed");
+        std::string status;
+        if (!backendCall([&] { status = clips.status(id); }))
+          return errorResponse(wsi, response, HTTP_STATUS_SERVICE_UNAVAILABLE, "backend_unavailable");
+        if (status.empty()) return errorResponse(wsi, response, HTTP_STATUS_NOT_FOUND, "not_found");
+        return jsonResponse(wsi, response, HTTP_STATUS_OK, status);
+      }
       if (path.rfind("/grants/", 0) == 0) {
         if (!response) return -1;
         if (!localRequest(s->config, wsi)) return errorResponse(wsi, response, HTTP_STATUS_FORBIDDEN, "forbidden");
@@ -919,21 +1054,56 @@ int callback(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t
         s->expireGrants();
         return jsonResponse(wsi, response, HTTP_STATUS_OK, "{\"revoked\":true}");
       }
-      if (path == "/metrics" || path == "/capabilities" || path == "/screenshot.png") {
+      if (path == "/metrics" || path == "/capabilities" || path == "/screenshot.png" || path == "/windows") {
         if (lws_hdr_total_length(wsi, WSI_TOKEN_GET_URI) <= 0) {
           return errorResponse(wsi, response, HTTP_STATUS_METHOD_NOT_ALLOWED, "method_not_allowed");
         }
         if (!localRequest(s->config, wsi)) return errorResponse(wsi, response, HTTP_STATUS_FORBIDDEN, "forbidden");
         if (!authenticated(s->config, wsi)) return errorResponse(wsi, response, HTTP_STATUS_UNAUTHORIZED, "unauthorized");
         if (path == "/metrics") return metricsResponse(wsi, response, s);
+        if (path == "/windows") {
+          if (!backend.windows) return errorResponse(wsi, response, HTTP_STATUS_BAD_REQUEST, "unsupported");
+          std::string json;
+          if (!backendCall([&] { json = backend.windows->json(s->config.point_scale_x, s->config.point_scale_y); }))
+            return errorResponse(wsi, response, HTTP_STATUS_SERVICE_UNAVAILABLE, "backend_unavailable");
+          return jsonResponse(wsi, response, HTTP_STATUS_OK, json);
+        }
         if (path == "/screenshot.png") {
-          if (s->screenshot_client || !s->screenshot.request()) {
+          std::vector<std::pair<std::string, std::string>> args;
+          if (!queryArguments(wsi, args)) return errorResponse(wsi, response, HTTP_STATUS_BAD_REQUEST, "invalid_query");
+          CropRect rect;
+          std::string regionError;
+          const std::string* window = nullptr;
+          const std::string* isolated = nullptr;
+          for (const auto& arg : args) {
+            if (arg.first == "window") window = &arg.second;
+            else if (arg.first == "isolated") isolated = &arg.second;
+          }
+          if (isolated && *isolated == "1") return errorResponse(wsi, response, HTTP_STATUS_BAD_REQUEST, "unsupported");
+          if (window) {
+            if (!backend.windows) return errorResponse(wsi, response, HTTP_STATUS_BAD_REQUEST, "unsupported");
+            uint64_t id = 0;
+            if (!unsignedNumber(*window, id) || !id || id > std::numeric_limits<uint32_t>::max())
+              return errorResponse(wsi, response, HTTP_STATUS_BAD_REQUEST, "invalid_region");
+            bool found = false;
+            if (!backendCall([&] {
+                  found = backend.windows->rect(uint32_t(id), s->config.point_scale_x, s->config.point_scale_y,
+                                                int(s->width), int(s->height), rect.x, rect.y, rect.width,
+                                                rect.height);
+                }))
+              return errorResponse(wsi, response, HTTP_STATUS_SERVICE_UNAVAILABLE, "backend_unavailable");
+            if (!found) return errorResponse(wsi, response, HTTP_STATUS_NOT_FOUND, "window_not_found");
+          } else if (!parseRegionQuery(args, s->config.point_scale_x, s->config.point_scale_y, int(s->width),
+                                       int(s->height), rect, regionError)) {
+            return errorResponse(wsi, response, HTTP_STATUS_BAD_REQUEST, "invalid_region");
+          }
+          if (s->screenshot_client || !s->screenshot.request(rect)) {
             return errorResponse(wsi, response, HTTP_STATUS_SERVICE_UNAVAILABLE, "busy");
           }
           s->screenshot_client = wsi; response->image_headers = false; response->offset = 0;
           lws_set_timer_usecs(wsi, 5000000); return 0;
         }
-        const std::string backend = s->input->name();
+        const std::string backend_name = s->input->name();
         const auto stats = s->hub.stats();
         const auto audio = s->hub.audioCapabilities();
         const auto audio_policy = s->hub.audioPolicy();
@@ -944,12 +1114,15 @@ int callback(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t
 #else
             false;
 #endif
-        const std::string json = "{\"version\":1,\"backend\":\"" + backend +
+        const std::string json = "{\"version\":1,\"backend\":\"" + backend_name +
             "\",\"width\":" + std::to_string(s->width) + ",\"height\":" + std::to_string(s->height) +
             ",\"fps\":" + std::to_string(s->config.fps) +
             ",\"input\":{\"keyboard\":true,\"pointer\":true,\"buttons\":true,\"wheel\":true}," +
-            "\"screenshot\":\"/screenshot.png\",\"control\":\"/control\",\"wayland\":" +
-            (backend == "wayland" ? "true" : "false") +
+            "\"screenshot\":\"/screenshot.png\",\"screenshot_region\":true" +
+            (backend.windows ? ",\"windows\":\"/windows\"" : "") +
+            (backend.clips ? ",\"clips\":\"/clips\"" : "") +
+            ",\"control\":\"/control\",\"wayland\":" +
+            (backend_name == "wayland" ? "true" : "false") +
             ",\"max_input_pending\":32,\"cursor\":" + (stats.cursor_supported ? "true" : "false") +
             ",\"encoder\":" + jsonString(stats.encoder) +
             ",\"hardware_encoder\":" + (stats.hardware_encoder ? "true" : "false") +
@@ -1034,6 +1207,10 @@ int callback(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t
     }
     case LWS_CALLBACK_HTTP_BODY_COMPLETION: {
       auto* response = static_cast<HttpResponse*>(user);
+      if (response && response->clip_request) {
+        if (!backend.clips) return errorResponse(wsi, response, HTTP_STATUS_BAD_REQUEST, "unsupported");
+        return clipsStart(wsi, response, s, backend);
+      }
 #ifdef RELAY_RTC
       if (response && response->upload && response->rtc_offer) return rtcOfferStart(wsi, response, s);
 #endif
@@ -1381,5 +1558,16 @@ int callback(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t
       return 0;
     default: return 0;
   }
+}
+}
+int callback(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t len) {
+  try {
+    return serve(wsi, reason, user, in, len);
+  } catch (const std::exception& error) {
+    std::cerr << "Request failed: " << error.what() << '\n';
+  } catch (...) {
+    std::cerr << "Request failed\n";
+  }
+  return reason == LWS_CALLBACK_EVENT_WAIT_CANCELLED ? 0 : -1;
 }
 }  // namespace relay

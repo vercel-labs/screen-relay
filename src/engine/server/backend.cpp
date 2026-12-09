@@ -15,7 +15,7 @@
 namespace relay {
 #ifdef RELAY_BACKEND_x11
 namespace x11 {
-bool initializeNativeBackend(const NativeOptions& options);
+bool initializeNativeBackend(NativeOptions& options);
 std::unique_ptr<CaptureSource> makeCaptureSource();
 std::unique_ptr<InputBackend> makeInputBackend();
 std::unique_ptr<ClipboardBackend> makeClipboard(ClipboardChanged changed);
@@ -23,7 +23,7 @@ std::unique_ptr<ClipboardBackend> makeClipboard(ClipboardChanged changed);
 #endif
 #ifdef RELAY_BACKEND_wayland
 namespace wayland {
-bool initializeNativeBackend(const NativeOptions& options);
+bool initializeNativeBackend(NativeOptions& options);
 std::unique_ptr<CaptureSource> makeCaptureSource();
 std::unique_ptr<InputBackend> makeInputBackend();
 std::unique_ptr<ClipboardBackend> makeClipboard(ClipboardChanged changed);
@@ -31,7 +31,7 @@ std::unique_ptr<ClipboardBackend> makeClipboard(ClipboardChanged changed);
 #endif
 #ifdef RELAY_BACKEND_windows
 namespace windows {
-bool initializeNativeBackend(const NativeOptions& options);
+bool initializeNativeBackend(NativeOptions& options);
 std::unique_ptr<CaptureSource> makeCaptureSource();
 std::unique_ptr<InputBackend> makeInputBackend();
 std::unique_ptr<ClipboardBackend> makeClipboard(ClipboardChanged changed);
@@ -39,15 +39,26 @@ std::unique_ptr<ClipboardBackend> makeClipboard(ClipboardChanged changed);
 #endif
 #ifdef RELAY_BACKEND_macos
 namespace macos {
-bool initializeNativeBackend(const NativeOptions& options);
+bool initializeNativeBackend(NativeOptions& options);
 std::unique_ptr<CaptureSource> makeCaptureSource();
 std::unique_ptr<InputBackend> makeInputBackend();
 std::unique_ptr<ClipboardBackend> makeClipboard(ClipboardChanged changed);
+std::string windowsJson(double scale_x, double scale_y);
+bool windowRect(uint32_t window_id, double scale_x, double scale_y, int frame_width, int frame_height, int& x, int& y,
+                int& width, int& height);
+std::string startClip(const ClipRequest& request, std::string& error);
+std::string clipStatusJson(const std::string& id);
+bool stopClip(const std::string& id, std::string& error);
+std::string clipFilePath(const std::string& id);
+bool deleteClip(const std::string& id);
+void stopAllClips();
+const WindowHooks windowHooks{windowsJson, windowRect};
+const ClipHooks clipHooks{startClip, clipStatusJson, stopClip, clipFilePath, deleteClip, stopAllClips};
 }
 #endif
 #ifdef RELAY_BACKEND_android
 namespace android {
-bool initializeNativeBackend(const NativeOptions& options);
+bool initializeNativeBackend(NativeOptions& options);
 std::unique_ptr<CaptureSource> makeCaptureSource();
 std::unique_ptr<InputBackend> makeInputBackend();
 std::unique_ptr<ClipboardBackend> makeClipboard(ClipboardChanged changed);
@@ -63,23 +74,23 @@ namespace {
 const Backend backends[] = {
 #ifdef RELAY_BACKEND_x11
   {"x11", x11::initializeNativeBackend, x11::makeCaptureSource, x11::makeInputBackend, x11::makeClipboard,
-   RELAY_AUDIO_FACTORY(linux_audio::makeAudioBackend)},
+   RELAY_AUDIO_FACTORY(linux_audio::makeAudioBackend), nullptr, nullptr},
 #endif
 #ifdef RELAY_BACKEND_wayland
-  {"wayland", wayland::initializeNativeBackend, wayland::makeCaptureSource, wayland::makeInputBackend, wayland::makeClipboard,
-   RELAY_AUDIO_FACTORY(linux_audio::makeAudioBackend)},
+  {"wayland", wayland::initializeNativeBackend, wayland::makeCaptureSource, wayland::makeInputBackend,
+   wayland::makeClipboard, RELAY_AUDIO_FACTORY(linux_audio::makeAudioBackend), nullptr, nullptr},
 #endif
 #ifdef RELAY_BACKEND_windows
-  {"windows", windows::initializeNativeBackend, windows::makeCaptureSource, windows::makeInputBackend, windows::makeClipboard,
-   RELAY_AUDIO_FACTORY(windows::makeAudioBackend)},
+  {"windows", windows::initializeNativeBackend, windows::makeCaptureSource, windows::makeInputBackend,
+   windows::makeClipboard, RELAY_AUDIO_FACTORY(windows::makeAudioBackend), nullptr, nullptr},
 #endif
 #ifdef RELAY_BACKEND_macos
   {"macos", macos::initializeNativeBackend, macos::makeCaptureSource, macos::makeInputBackend, macos::makeClipboard,
-   RELAY_AUDIO_FACTORY(macos::makeAudioBackend)},
+   RELAY_AUDIO_FACTORY(macos::makeAudioBackend), &macos::windowHooks, &macos::clipHooks},
 #endif
 #ifdef RELAY_BACKEND_android
-  {"android", android::initializeNativeBackend, android::makeCaptureSource, android::makeInputBackend, android::makeClipboard,
-   nullptr},
+  {"android", android::initializeNativeBackend, android::makeCaptureSource, android::makeInputBackend,
+   android::makeClipboard, nullptr, nullptr, nullptr},
 #endif
 };
 #undef RELAY_AUDIO_FACTORY

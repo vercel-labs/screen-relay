@@ -30,7 +30,7 @@ struct HttpResponse {
   size_t offset;
   Target target;
   uint64_t upload_expected, grant_id, rtc_session_id;
-  bool image_headers, input_reply, input_headers, closing, rtc_offer;
+  bool image_headers, input_reply, input_headers, clip_request, closing, rtc_offer;
   unsigned reply_status, image_status;
   const char* image_type;
 };

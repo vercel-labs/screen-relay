@@ -3,10 +3,12 @@
 #include "backends/macos/audio-sink.hpp"
 #include "backends/macos/audio.hpp"
 #include "backends/macos/display.hpp"
+#include "backends/macos/frame-tap.hpp"
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 #import <CoreMedia/CoreMedia.h>
 #import <CoreVideo/CoreVideo.h>
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -14,6 +16,7 @@
 #include <cstring>
 #include <functional>
 #include <iostream>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -134,6 +137,14 @@ class PixelLock {
   CVPixelBufferRef buffer;
 };
 
+/// Releases a retained CVPixelBufferRef when it leaves scope.
+struct BufferRelease {
+  CVPixelBufferRef buf = nullptr;
+  ~BufferRelease() {
+    if (buf) CVPixelBufferRelease(buf);
+  }
+};
+
 class MacCapture;
 }
 
@@ -145,11 +156,17 @@ struct CaptureState {
   ~CaptureState() {
     if (latest_buffer) CVPixelBufferRelease(latest_buffer);
   }
+  struct TapEntry {
+    int id;
+    TapRect rect;
+    FrameTap callback;
+  };
   Display display;
   std::mutex mutex;
   std::condition_variable arrived;
   CVPixelBufferRef latest_buffer = nullptr;
   std::vector<MacCapture*> sources;
+  std::vector<TapEntry> taps;
   bool haveFrame = false;
   std::string failure;
   AudioSink sink;
@@ -165,6 +182,9 @@ struct CaptureState {
 };
 
 namespace {
+std::mutex tapStateMutex;
+std::weak_ptr<CaptureState> tapState;
+
 /** Shares one ScreenCaptureKit display stream across capture consumers. */
 class SharedCapture final : public std::enable_shared_from_this<SharedCapture> {
  public:
@@ -182,7 +202,10 @@ class SharedCapture final : public std::enable_shared_from_this<SharedCapture> {
     return existing;
   }
 
-  SharedCapture() : state(std::make_shared<CaptureState>(findDisplay())) {}
+  SharedCapture() : state(std::make_shared<CaptureState>(findDisplay())) {
+    std::lock_guard<std::mutex> lock(tapStateMutex);
+    tapState = state;
+  }
   ~SharedCapture() { stop(); }
   /// Installs the audio restart hook and starts a stream with desktop audio when it is available.
   void start() {
@@ -595,22 +618,44 @@ void CaptureState::frame(CMSampleBufferRef sample) {
   for (const auto& rect : rects)
     if (rect.x == 0 && rect.y == 0 && rect.width == display.width && rect.height == display.height) full = true;
   CVPixelBufferRetain(buffer);
-  CVPixelBufferRef previous = nullptr;
+  BufferRelease frameGuard{buffer};
+  BufferRelease previousGuard;
+  std::vector<TapEntry> active;
   {
     std::lock_guard<std::mutex> lock(mutex);
-    if (!failure.empty()) {
-      CVPixelBufferRelease(buffer);
-      return;
-    }
-    previous = latest_buffer;
+    if (!failure.empty()) return;
+    previousGuard.buf = latest_buffer;
     latest_buffer = buffer;
+    frameGuard.buf = nullptr;
     full = full || !haveFrame;
     if (full) rects = {{0, 0, display.width, display.height}};
     haveFrame = true;
     arrived.notify_all();
     for (auto* source : sources) source->damaged(rects, full);
+    active = taps;
   }
-  if (previous) CVPixelBufferRelease(previous);
+  if (!active.empty()) {
+    try {
+      PixelLock pixelsLock(buffer);
+      const auto* pixels = static_cast<const uint8_t*>(CVPixelBufferGetBaseAddress(buffer));
+      const size_t stride = CVPixelBufferGetBytesPerRow(buffer);
+      if (pixels && stride >= size_t(display.width) * 4) {
+        const CMTime pts = CMSampleBufferGetPresentationTimeStamp(sample);
+        for (const auto& tap : active) {
+          const TapRect& rect = tap.rect;
+          if (rect.x < 0 || rect.y < 0 || rect.width <= 0 || rect.height <= 0 || rect.x + rect.width > display.width ||
+              rect.y + rect.height > display.height)
+            continue;
+          try {
+            tap.callback(pixels + size_t(rect.y) * stride + size_t(rect.x) * 4, int(stride), rect.width, rect.height, pts);
+          } catch (...) {
+          }
+        }
+      }
+      pixelsLock.unlock();
+    } catch (...) {
+    }
+  }
 }
 
 void CaptureState::audio(CMSampleBufferRef sample) {
@@ -679,6 +724,59 @@ void CaptureState::audio(CMSampleBufferRef sample) {
 }
 
 std::unique_ptr<CaptureSource> makeCaptureSource() { return std::make_unique<MacCapture>(); }
+
+int addFrameTap(TapRect rect, FrameTap tap) {
+  std::shared_ptr<CaptureState> state;
+  {
+    std::lock_guard<std::mutex> lock(tapStateMutex);
+    state = tapState.lock();
+  }
+  if (!state) {
+    state = SharedCapture::shared()->state;
+    std::lock_guard<std::mutex> lock(tapStateMutex);
+    tapState = state;
+  }
+  CVPixelBufferRef seed = nullptr;
+  int id = 0;
+  {
+    std::lock_guard<std::mutex> lock(state->mutex);
+    if (!state->failure.empty() || rect.width <= 0 || rect.height <= 0 || rect.x < 0 || rect.y < 0 ||
+        rect.x + rect.width > state->display.width || rect.y + rect.height > state->display.height)
+      return 0;
+    static std::atomic<int> next{1};
+    id = next++;
+    state->taps.push_back({id, rect, tap});
+    if (state->latest_buffer) seed = CVPixelBufferRetain(state->latest_buffer);
+  }
+  if (seed) {
+    BufferRelease seedGuard{seed};
+    @autoreleasepool {
+      try {
+        PixelLock pixelsLock(seed);
+        const auto* pixels = static_cast<const uint8_t*>(CVPixelBufferGetBaseAddress(seed));
+        const size_t stride = CVPixelBufferGetBytesPerRow(seed);
+        if (pixels && stride >= size_t(rect.width) * 4)
+          tap(pixels + size_t(rect.y) * stride + size_t(rect.x) * 4, int(stride), rect.width, rect.height,
+              kCMTimeZero);
+      } catch (...) {
+      }
+    }
+  }
+  return id;
+}
+
+void removeFrameTap(int id) {
+  std::shared_ptr<CaptureState> state;
+  {
+    std::lock_guard<std::mutex> lock(tapStateMutex);
+    state = tapState.lock();
+  }
+  if (!state) return;
+  std::lock_guard<std::mutex> lock(state->mutex);
+  state->taps.erase(std::remove_if(state->taps.begin(), state->taps.end(),
+                                   [id](const CaptureState::TapEntry& entry) { return entry.id == id; }),
+                    state->taps.end());
+}
 
 std::unique_ptr<AudioBackend> makeAudioBackend(const AudioBackendConfig& config) {
   if (@available(macOS 13.0, *)) return std::make_unique<MacAudio>(config);

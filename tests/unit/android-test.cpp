@@ -555,7 +555,10 @@ void testCaptureSocketSecurity() {
 
   ScopedEnv size_env("RELAY_ANDROID_SIZE", "320x240");
   ScopedEnv sock_env("RELAY_ANDROID_SOCK", sock_path);
-  require(relay::android::initializeNativeBackend(relay::NativeOptions{}), "init failed");
+  {
+    relay::NativeOptions options;
+    require(relay::android::initializeNativeBackend(options), "init failed");
+  }
 
   auto source = relay::android::makeCaptureSource();
   pollfd pfd{srv, POLLIN, 0};
@@ -573,7 +576,10 @@ void testCaptureRoundtripExtraFdsAndReusedMemfd() {
 
   ScopedEnv size_env("RELAY_ANDROID_SIZE", "320x240");
   ScopedEnv sock_env("RELAY_ANDROID_SOCK", sock_path);
-  require(relay::android::initializeNativeBackend(relay::NativeOptions{}), "init failed");
+  {
+    relay::NativeOptions options;
+    require(relay::android::initializeNativeBackend(options), "init failed");
+  }
 
   auto source = relay::android::makeCaptureSource();
 

@@ -531,7 +531,7 @@ void swizzleRgbaToBgra(const uint8_t* src, uint8_t* dst, size_t pixels) {
 #endif
 }
 
-bool initializeNativeBackend(const NativeOptions& options) {
+bool initializeNativeBackend(NativeOptions& options) {
   configured_fps.store((options.fps >= min_fps && options.fps <= max_fps) ? options.fps : 60u);
   return true;
 }

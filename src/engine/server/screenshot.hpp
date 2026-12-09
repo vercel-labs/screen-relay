@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/image-crop.hpp"
 #include <condition_variable>
 #include <cstdint>
 #include <mutex>
@@ -15,7 +16,8 @@ class Screenshot {
  public:
   ~Screenshot() { stop(); }
   void start(lws_context* context);
-  bool request();
+  /** Requests a capture of `rect` in frame pixels; an empty rectangle captures the whole frame. */
+  bool request(const CropRect& rect = {});
   bool take(std::vector<uint8_t>& bytes, std::string& error);
   void finish();
   void stop();
@@ -26,6 +28,7 @@ class Screenshot {
   bool busy_ = false, requested_ = false, complete_ = false, stopping_ = false;
   std::vector<uint8_t> bytes_;
   std::string error_;
+  CropRect rect_;
   void run(lws_context* context);
 };
 }  // namespace relay
