@@ -165,6 +165,7 @@ struct CaptureState {
   std::mutex mutex;
   std::condition_variable arrived;
   CVPixelBufferRef latest_buffer = nullptr;
+  CMTime latest_pts = kCMTimeInvalid;
   std::vector<MacCapture*> sources;
   std::vector<TapEntry> taps;
   bool haveFrame = false;
@@ -626,6 +627,7 @@ void CaptureState::frame(CMSampleBufferRef sample) {
     if (!failure.empty()) return;
     previousGuard.buf = latest_buffer;
     latest_buffer = buffer;
+    latest_pts = CMSampleBufferGetPresentationTimeStamp(sample);
     frameGuard.buf = nullptr;
     full = full || !haveFrame;
     if (full) rects = {{0, 0, display.width, display.height}};
@@ -736,34 +738,40 @@ int addFrameTap(TapRect rect, FrameTap tap) {
     std::lock_guard<std::mutex> lock(tapStateMutex);
     tapState = state;
   }
+  const auto valid = [&rect, &state] {
+    return rect.width > 0 && rect.height > 0 && rect.x >= 0 && rect.y >= 0 &&
+           rect.x + rect.width <= state->display.width && rect.y + rect.height <= state->display.height;
+  };
   CVPixelBufferRef seed = nullptr;
-  FrameTap seedTap;
-  int id = 0;
+  CMTime seed_pts = kCMTimeInvalid;
   {
     std::lock_guard<std::mutex> lock(state->mutex);
-    if (rect.width <= 0 || rect.height <= 0 || rect.x < 0 || rect.y < 0 ||
-        rect.x + rect.width > state->display.width || rect.y + rect.height > state->display.height)
-      return 0;
-    static std::atomic<int> next{1};
-    id = next++;
-    seedTap = tap;
-    state->taps.push_back({id, rect, std::move(tap)});
-    if (state->failure.empty() && state->latest_buffer) seed = CVPixelBufferRetain(state->latest_buffer);
-  }
-  if (!seed) return id;
-  @autoreleasepool {
-    try {
-      PixelLock pixelsLock(seed);
-      const auto* pixels = static_cast<const uint8_t*>(CVPixelBufferGetBaseAddress(seed));
-      const size_t stride = CVPixelBufferGetBytesPerRow(seed);
-      if (pixels && stride >= size_t(rect.width) * 4) {
-        const CMTime pts = CMClockGetTime(CMClockGetHostTimeClock());
-        seedTap(pixels + size_t(rect.y) * stride + size_t(rect.x) * 4, int(stride), rect.width, rect.height, pts);
-      }
-    } catch (...) {
+    if (!valid()) return 0;
+    if (state->failure.empty() && state->latest_buffer) {
+      seed = CVPixelBufferRetain(state->latest_buffer);
+      seed_pts = state->latest_pts;
     }
   }
-  CVPixelBufferRelease(seed);
+  if (seed) {
+    BufferRelease seedGuard{seed};
+    @autoreleasepool {
+      try {
+        PixelLock pixelsLock(seed);
+        const auto* pixels = static_cast<const uint8_t*>(CVPixelBufferGetBaseAddress(seed));
+        const size_t stride = CVPixelBufferGetBytesPerRow(seed);
+        if (pixels && stride >= size_t(rect.width) * 4) {
+          const CMTime pts = CMTIME_IS_VALID(seed_pts) ? seed_pts : CMClockGetTime(CMClockGetHostTimeClock());
+          tap(pixels + size_t(rect.y) * stride + size_t(rect.x) * 4, int(stride), rect.width, rect.height, pts);
+        }
+      } catch (...) {
+      }
+    }
+  }
+  std::lock_guard<std::mutex> lock(state->mutex);
+  if (!state->failure.empty() || !valid()) return 0;
+  static std::atomic<int> next{1};
+  const int id = next++;
+  state->taps.push_back({id, rect, std::move(tap)});
   return id;
 }
 
