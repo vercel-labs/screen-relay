@@ -678,17 +678,28 @@ struct RtcSession::Impl : public std::enable_shared_from_this<Impl> {
           std::lock_guard<std::mutex> lock(self->mutex);
           if (self->state == RtcState::closed || self->state == RtcState::closing) return;
           if (s == rtc::PeerConnection::State::Connected) {
-            self->state = RtcState::connected;
-            self->ever_connected = true;
-            self->connecting_at.reset();
-            self->disconnected_at.reset();
-            should_wake = true;
+            if (self->connectingExpiredLocked()) {
+              self->state = RtcState::closed;
+              self->connecting_at.reset();
+              self->disconnected_at.reset();
+              self->clearPendingLocked();
+              self->cv.notify_all();
+              self->send_cv.notify_all();
+              should_wake = true;
+            } else {
+              self->state = RtcState::connected;
+              self->ever_connected = true;
+              self->connecting_at.reset();
+              self->disconnected_at.reset();
+              should_wake = true;
+            }
           } else if (s == rtc::PeerConnection::State::Disconnected) {
             if (!self->disconnected_at) self->disconnected_at = Clock::now();
             should_wake = true;
           } else if (s == rtc::PeerConnection::State::Failed || s == rtc::PeerConnection::State::Closed) {
             self->answer.reject("rtc_failed");
             self->state = RtcState::closed;
+            self->connecting_at.reset();
             self->disconnected_at.reset();
             self->clearPendingLocked();
             self->cv.notify_all();
@@ -905,14 +916,16 @@ struct RtcSession::Impl : public std::enable_shared_from_this<Impl> {
     return std::exchange(input, {});
   }
 
+  bool connectingExpiredLocked() const {
+    return connecting_at &&
+           rtcConnectingTimedOut(state, uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - *connecting_at).count()));
+  }
+
   bool isClosed() const {
     std::lock_guard<std::mutex> lock(mutex);
     if (state == RtcState::closed) return true;
 #ifdef RELAY_RTC
-    if (connecting_at &&
-        rtcConnectingTimedOut(state, uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - *connecting_at).count()))) {
-      return true;
-    }
+    if (connectingExpiredLocked()) return true;
     if (disconnected_at && Clock::now() - *disconnected_at >= rtc_disconnect_grace) return true;
 #endif
     return false;

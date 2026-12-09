@@ -316,7 +316,10 @@ void Server::expireGrants() {
     abortPendingRtc(true, LWS_CLOSE_STATUS_POLICY_VIOLATION, "grant ended");
   }
   for (size_t i = rtc.active.size(); i > 0; --i) {
-    if (rtc.active[i - 1].grant_id && !grants.active(rtc.active[i - 1].grant_id, now)) closeActiveRtc(i - 1);
+    if ((rtc.active[i - 1].grant_id && !grants.active(rtc.active[i - 1].grant_id, now)) ||
+        rtc.active[i - 1].session->closed()) {
+      closeActiveRtc(i - 1);
+    }
   }
   const uint64_t now_us = steadyMicros();
   for (const auto& active : rtc.active) {
