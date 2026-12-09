@@ -50,7 +50,7 @@ const checkTypes = async () => {
   const grantToken: string | undefined = grant.token;
   const listedGrants = await grantsClient.grants.list();
   const firstGrantId: string = listedGrants[0].id;
-  const firstGrantPending: boolean = listedGrants[0].ticket_pending;
+  const firstGrantRedeemed: boolean = listedGrants[0].redeemed;
   await grantsClient.grants.revoke(grantId);
   const revokedGrants: number = await grantsClient.grants.revokeAll();
   // @ts-expect-error Only watch, control, and owner scopes are accepted.

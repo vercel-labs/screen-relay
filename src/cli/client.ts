@@ -284,10 +284,10 @@ function requireTokenTarget(target: Target): void {
     `Open ${target.publicUrl ?? target.url} directly, or start the session with --public or --bind.`);
 }
 
-async function issueViewerLink(args: Args, scope: 'owner' | 'watch' | 'control', maxTtl: number): Promise<number> {
+async function issueViewerLink(args: Args, scope: 'owner' | 'watch' | 'control', maxTtl: number, defaultTtl?: number): Promise<number> {
   const target = resolveTarget(args);
   requireTokenTarget(target);
-  const ttl = args.ttl !== undefined ? parseTtl(args.ttl, maxTtl) : undefined;
+  const ttl = args.ttl !== undefined ? parseTtl(args.ttl, maxTtl) : defaultTtl;
   if (args.ttl !== undefined && ttl === undefined) {
     throw new Failure('invalid_input', `TTL must be between 1s and ${maxTtl}s`, 'Examples: 10m, 1h, 600s.');
   }
@@ -313,7 +313,7 @@ export async function cmdLink(args: Args): Promise<number> {
 }
 
 export async function cmdShare(args: Args): Promise<number> {
-  return issueViewerLink(args, args.control ? 'control' : 'watch', 3600);
+  return issueViewerLink(args, args.control ? 'control' : 'watch', 3600, 600);
 }
 
 export async function cmdGrants(args: Args): Promise<number> {
@@ -323,7 +323,7 @@ export async function cmdGrants(args: Args): Promise<number> {
   const lines = grants.length
     ? grants.map((item) => [
       `#${item.id}`, item.scope, item.label ? `(${item.label})` : '',
-      item.ticket_pending ? 'pending' : 'redeemed',
+      item.redeemed ? 'redeemed' : 'pending',
       `expires in ${duration(item.expires_in)}`,
     ].filter(Boolean).join('  '))
     : ['No active grants.'];

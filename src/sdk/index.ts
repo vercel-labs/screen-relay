@@ -37,7 +37,7 @@ export interface GrantInfo {
   id: string;
   scope: GrantScope;
   expires_in: number;
-  ticket_pending: boolean;
+  redeemed: boolean;
   label?: string;
 }
 export interface GrantsClient {
