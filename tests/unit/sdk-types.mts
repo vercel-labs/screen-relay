@@ -65,7 +65,7 @@ const checkTypes = async () => {
   return {
     pixels, width, encoder, hardwareEncoder, encoderState, rtc, iceServers, transferTier, numericEncoder, error,
     legacySurface, output, written, unsubscribe, microphoneDemanded, microphoneInfo, audioSurface, recorded, injected,
-    grantId, grantScope, grantTicket, grantTicketExpires, grantExpires, grantToken, firstGrantId, firstGrantPending, revokedGrants,
+    grantId, grantScope, grantTicket, grantTicketExpires, grantExpires, grantToken, firstGrantId, firstGrantRedeemed, revokedGrants,
   };
 };
 void checkTypes;
