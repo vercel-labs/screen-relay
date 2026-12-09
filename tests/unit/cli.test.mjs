@@ -1018,7 +1018,7 @@ test('link, share, grants, and revoke call the documented grant endpoints', asyn
         ticket_expires_in: 600, expires_in: scope === 'owner' ? 43200 : 3600, ...(label ? { label } : {}) }));
     }
     if (request.method === 'GET' && parsed.pathname === '/grants') {
-      return response.end(JSON.stringify({ grants: [{ id: '7', scope: 'watch', expires_in: 600, ticket_pending: true, label: 'alice' }] }));
+      return response.end(JSON.stringify({ grants: [{ id: '7', scope: 'watch', expires_in: 600, redeemed: false, label: 'alice' }] }));
     }
     if (request.method === 'DELETE' && parsed.pathname === '/grants') return response.end(JSON.stringify({ revoked: 3 }));
     if (request.method === 'DELETE' && parsed.pathname.startsWith('/grants/')) return response.end(JSON.stringify({ revoked: 1 }));
@@ -1053,7 +1053,7 @@ test('link, share, grants, and revoke call the documented grant endpoints', asyn
     assert.equal(watch.status, 0, watch.stderr);
     assert.equal(JSON.parse(watch.stdout).grant.scope, 'watch');
     assert.equal(JSON.parse(watch.stdout).grant.viewer, `${url}/#join=${tickets.watch}`);
-    assert.deepEqual(requests.at(-1), { method: 'POST', url: '/grants/watch?label=alice', authorization: `Bearer ${token}` });
+    assert.deepEqual(requests.at(-1), { method: 'POST', url: '/grants/watch?ttl=600&label=alice', authorization: `Bearer ${token}` });
 
     const control = await run(['share', '--control', '--ttl', '15m', '--label', 'bob']);
     assert.equal(control.status, 0, control.stderr);
@@ -1062,7 +1062,7 @@ test('link, share, grants, and revoke call the documented grant endpoints', asyn
 
     const listed = await run(['grants']);
     assert.equal(listed.status, 0, listed.stderr);
-    assert.deepEqual(JSON.parse(listed.stdout), { grants: [{ id: '7', scope: 'watch', expires_in: 600, ticket_pending: true, label: 'alice' }] });
+    assert.deepEqual(JSON.parse(listed.stdout), { grants: [{ id: '7', scope: 'watch', expires_in: 600, redeemed: false, label: 'alice' }] });
     assert.deepEqual(requests.at(-1), { method: 'GET', url: '/grants', authorization: `Bearer ${token}` });
 
     const one = await run(['revoke', '2']);
@@ -1123,7 +1123,7 @@ test('rotate swaps the token file atomically and restores it when the admin endp
 
     writeFileSync(tokenFile, `${oldToken}\n`);
     assert.equal(await cmdRotate({ command: 'rotate', json: true, name: 'rotate', 'revoke-all': true }), 0);
-    assert.equal(requests.at(-1).url, '/token?revoke_all=1');
+    assert.equal(requests.at(-1).url, '/token?revoke_grants=1');
 
     writeFileSync(tokenFile, `${oldToken}\n`);
     status = 500;

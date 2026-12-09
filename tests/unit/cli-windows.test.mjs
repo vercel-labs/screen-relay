@@ -108,14 +108,24 @@ if [ "$1" = --help ]; then echo 'Compiled backends: windows'; exit 0; fi
 echo 'No display is attached to this session; start relay in the signed-in desktop session' >&2
 exit 1
 `);
+  const fakeRoot = join(home, 'fake-windows');
+  const psDir = join(fakeRoot, 'System32', 'WindowsPowerShell', 'v1.0');
+  mkdirSync(psDir, { recursive: true });
+  const aclLog = join(fakeRoot, 'acl.log');
+  writeFileSync(join(psDir, 'powershell.exe'), `#!/bin/sh\necho "$*" >> "${aclLog}"\nexit 0\n`, { mode: 0o755 });
+  const previousSystemRoot = process.env.SystemRoot;
+  process.env.SystemRoot = fakeRoot;
   const sessionDir = join(home, 'state', 'screen-relay', 'win');
   mkdirSync(sessionDir, { recursive: true });
   const session = new Session({ command: 'up', json: true, name: 'win', port: 8080, resolution: '1280x720', fps: 60, bitrateMin: 1000000, bitrateStart: 8000000, bitrateMax: 40000000, timeout: 5 }, sessionDir);
   await onPlatform('win32', async () => {
     try {
       await assert.rejects(session.start(), { reason: 'component_failed', message: /No display is attached to this session/ });
+      assert.match(readFileSync(aclLog, 'utf8'), /SetAccessControl/);
     } finally {
       await session.cleanup();
+      if (previousSystemRoot === undefined) delete process.env.SystemRoot;
+      else process.env.SystemRoot = previousSystemRoot;
     }
   });
 });

@@ -38,7 +38,7 @@ test('SDK grants create, list, and revoke call the documented endpoints', async 
         ticket_expires_in: 600, expires_in: scope === 'owner' ? 43200 : 3600, ...(label ? { label } : {}) }));
     }
     if (request.method === 'GET' && parsed.pathname === '/grants') {
-      return response.end(JSON.stringify({ grants: [{ id: '1', scope: 'watch', expires_in: 600, ticket_pending: true, label: 'alice' }] }));
+      return response.end(JSON.stringify({ grants: [{ id: '1', scope: 'watch', expires_in: 600, redeemed: false, label: 'alice' }] }));
     }
     if (request.method === 'DELETE' && parsed.pathname === '/grants') return response.end(JSON.stringify({ revoked: 4 }));
     if (request.method === 'DELETE' && parsed.pathname.startsWith('/grants/')) return response.end(JSON.stringify({ revoked: 1 }));
@@ -55,7 +55,7 @@ test('SDK grants create, list, and revoke call the documented endpoints', async 
     });
     assert.equal((await client.grants.create('control')).scope, 'control');
     assert.equal((await client.grants.create('owner')).expires_in, 43200);
-    assert.deepEqual(await client.grants.list(), [{ id: '1', scope: 'watch', expires_in: 600, ticket_pending: true, label: 'alice' }]);
+    assert.deepEqual(await client.grants.list(), [{ id: '1', scope: 'watch', expires_in: 600, redeemed: false, label: 'alice' }]);
     await client.grants.revoke('2');
     assert.equal(await client.grants.revokeAll(), 4);
     assert.deepEqual(requests.map(({ method, url, authorization }) => [method, url, authorization]), [

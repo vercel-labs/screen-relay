@@ -372,6 +372,7 @@ export async function cmdRun(args: Args): Promise<number> {
 export async function cmdRotate(args: Args): Promise<number> {
   requireHost();
   args.signal?.throwIfAborted();
+  const directory = stateDir(args.name);
   const session = readSession(args.name);
   if (!session || session.state !== 'ready' || !alive(session.supervisor)) {
     throw new Failure('not_running', `No running session named "${args.name}"`, `Start one with \`${sessionCommand('up -d', args.name)}\`.`);
@@ -381,38 +382,64 @@ export async function cmdRotate(args: Args): Promise<number> {
   if (!tokenFile || !adminPort) {
     throw new Failure('invalid_option', `Session "${args.name}" has no rotatable token`, 'Token rotation applies only to token-protected sessions.');
   }
-  const oldToken = readFileSync(tokenFile, 'utf8').trim();
-  const nextToken = randomBytes(32).toString('hex');
-  const revokeAll = Boolean(args['revoke-all']);
-  swapPrivateFile(tokenFile, `${nextToken}\n`);
+  const held = await lock(args.name, directory, 'rotate.lock');
   try {
-    const query = revokeAll ? '?revoke_all=1' : '';
-    const response = await fetch(`http://127.0.0.1:${adminPort}/token${query}`, {
-      method: 'POST',
-      redirect: 'error',
-      headers: { Authorization: `Bearer ${oldToken}` },
-      signal: args.signal,
-    });
-    if (!response.ok) {
-      let detail = `HTTP ${response.status}`;
-      try {
-        const body = await response.json() as { error?: string };
-        if (body?.error) detail = body.error;
-      } catch {}
-      throw new Failure('component_failed', `Token rotation failed (${detail})`, 'Check `screen-relay logs engine`.');
+    const oldToken = readFileSync(tokenFile, 'utf8').trim();
+    const nextToken = randomBytes(32).toString('hex');
+    const revokeAll = Boolean(args['revoke-all']);
+    swapPrivateFile(tokenFile, `${nextToken}\n`);
+    const requestSignal = args.signal
+      ? AbortSignal.any([args.signal, AbortSignal.timeout(10000)])
+      : AbortSignal.timeout(10000);
+    try {
+      const query = revokeAll ? '?revoke_grants=1' : '';
+      const response = await fetch(`http://127.0.0.1:${adminPort}/token${query}`, {
+        method: 'POST',
+        redirect: 'error',
+        headers: { Authorization: `Bearer ${oldToken}` },
+        signal: requestSignal,
+      });
+      if (!response.ok) {
+        let detail = `HTTP ${response.status}`;
+        try {
+          const body = await response.json() as { error?: string };
+          if (body?.error) detail = body.error;
+        } catch {}
+        throw new Failure('component_failed', `Token rotation failed (${detail})`, 'Check `screen-relay logs engine`.');
+      }
+      const result = await response.json() as { rotated?: boolean; revoked_grants?: number };
+      const revoked = typeof result.revoked_grants === 'number' ? result.revoked_grants : 0;
+      const lines = [
+        receipt('Rotated', `session token for "${args.name}"`, args),
+        row('Revoked grants', count(revoked, 'grant'), args),
+        nextStep('Mint a fresh owner link', sessionCommand('link', args.name), args),
+      ];
+      emit(args, { rotated: true, revoked_grants: revoked, outcome: 'rotated' }, lines.join('\n'), {});
+      return 0;
+    } catch (error) {
+      let committed = false;
+      if (typeof session.localUrl === 'string' && session.localUrl) {
+        try {
+          await createClient({
+            url: session.localUrl, token: nextToken, certificate: session.tlsCert ?? undefined,
+            connect: connectHost(session.bind) ?? undefined, timeout: 3000,
+          }).capabilities();
+          committed = true;
+        } catch {}
+      }
+      if (committed) {
+        const lines = [
+          receipt('Rotated', `session token for "${args.name}"`, args),
+          nextStep('Mint a fresh owner link', sessionCommand('link', args.name), args),
+        ];
+        emit(args, { rotated: true, outcome: 'rotated' }, lines.join('\n'), {});
+        return 0;
+      }
+      try { swapPrivateFile(tokenFile, `${oldToken}\n`); } catch {}
+      if (error instanceof Failure) throw error;
+      throw new Failure('component_failed', `Token rotation failed: ${error instanceof Error ? error.message : String(error)}`, 'Check `screen-relay logs engine`.');
     }
-    const result = await response.json() as { rotated?: boolean; revoked_grants?: number };
-    const revoked = typeof result.revoked_grants === 'number' ? result.revoked_grants : 0;
-    const lines = [
-      receipt('Rotated', `session token for "${args.name}"`, args),
-      row('Revoked grants', count(revoked, 'grant'), args),
-      nextStep('Mint a fresh owner link', sessionCommand('link', args.name), args),
-    ];
-    emit(args, { rotated: true, revoked_grants: revoked, outcome: 'rotated' }, lines.join('\n'), {});
-    return 0;
-  } catch (error) {
-    try { swapPrivateFile(tokenFile, `${oldToken}\n`); } catch {}
-    if (error instanceof Failure) throw error;
-    throw new Failure('component_failed', `Token rotation failed: ${error instanceof Error ? error.message : String(error)}`, 'Check `screen-relay logs engine`.');
+  } finally {
+    await held.close();
   }
 }
