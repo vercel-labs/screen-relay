@@ -1,3 +1,4 @@
+#include "core/capture-errors.hpp"
 #include "core/capture-source.hpp"
 #include "core/wait.hpp"
 #include "backends/macos/display.hpp"
@@ -112,24 +113,47 @@ struct CaptureState {
 namespace {
 std::mutex tapStateMutex;
 std::weak_ptr<CaptureState> tapState;
+std::mutex terminalMutex;
+std::string terminalFailure;
+
+void latchTerminalFailure(const std::string& message) {
+  if (!terminalCaptureError(message)) return;
+  std::lock_guard<std::mutex> lock(terminalMutex);
+  if (terminalFailure.empty()) terminalFailure = message;
+}
+
+std::string latchedTerminalFailure() {
+  std::lock_guard<std::mutex> lock(terminalMutex);
+  return terminalFailure;
+}
 
 /// Shares one screen capture stream across capture sources.
 class SharedCapture {
  public:
+  static std::weak_ptr<SharedCapture> current;
   static std::weak_ptr<SharedCapture> live;
-  static std::mutex liveMutex;
+  static std::recursive_mutex lifecycleMutex;
 
   static std::shared_ptr<SharedCapture> shared() {
-    static std::mutex mutex;
-    static std::weak_ptr<SharedCapture> current;
-    std::lock_guard<std::mutex> lock(mutex);
+    std::lock_guard<std::recursive_mutex> lock(lifecycleMutex);
     auto existing = current.lock();
+    const std::string terminal = latchedTerminalFailure();
+    if (!terminal.empty()) throw std::runtime_error(terminal);
+    if (existing && existing->failed()) {
+      const std::string failure = existing->failure();
+      latchTerminalFailure(failure);
+      if (terminalCaptureError(failure)) throw std::runtime_error(failure);
+    }
     if (!existing || existing->failed() || existing->retired()) {
       if (existing) existing->stop();
       existing = std::make_shared<SharedCapture>();
-      existing->start();
+      try {
+        existing->start();
+      } catch (const std::exception& error) {
+        latchTerminalFailure(error.what());
+        throw;
+      }
       current = existing;
-      std::lock_guard<std::mutex> liveLock(liveMutex);
       live = existing;
     }
     return existing;
@@ -141,6 +165,9 @@ class SharedCapture {
   }
   ~SharedCapture() { stop(); }
   void stop() {
+    std::lock_guard<std::mutex> lock(stopMutex);
+    if (stopped_) return;
+    stopped_ = true;
     @autoreleasepool {
       if (timer) { dispatch_source_cancel(timer); timer = nil; }
       if (stream) {
@@ -157,11 +184,16 @@ class SharedCapture {
       if (queue) dispatch_sync(queue, ^{});
       stream = nil;
       output = nil;
+      queue = nil;
     }
   }
   bool failed() const {
     std::lock_guard<std::mutex> lock(state->mutex);
     return !state->failure.empty();
+  }
+  std::string failure() const {
+    std::lock_guard<std::mutex> lock(state->mutex);
+    return state->failure;
   }
   /// Marks this capture as replaced, so a source created later starts a new stream even if another consumer
   /// still holds this one.
@@ -238,6 +270,8 @@ class SharedCapture {
   dispatch_queue_t queue = nil;
   dispatch_source_t timer = nil;
   std::atomic<bool> retired_{false};
+  std::mutex stopMutex;
+  bool stopped_ = false;
 };
 
 /// Provides frames and damage notifications to one capture consumer.
@@ -339,28 +373,33 @@ bool dirtyRects(id value, int width, int height, std::vector<DamageRect>& rects)
 }
 
 namespace {
+std::weak_ptr<SharedCapture> SharedCapture::current;
 std::weak_ptr<SharedCapture> SharedCapture::live;
-std::mutex SharedCapture::liveMutex;
+std::recursive_mutex SharedCapture::lifecycleMutex;
 }  // namespace
 
+std::unique_lock<std::recursive_mutex> holdCaptureLifecycle() {
+  return std::unique_lock<std::recursive_mutex>(SharedCapture::lifecycleMutex);
+}
+
 void resetCapture() {
-  std::shared_ptr<SharedCapture> capture;
-  {
-    std::lock_guard<std::mutex> lock(SharedCapture::liveMutex);
-    capture = SharedCapture::live.lock();
-    SharedCapture::live.reset();
-  }
+  std::lock_guard<std::recursive_mutex> lock(SharedCapture::lifecycleMutex);
+  std::shared_ptr<SharedCapture> capture = SharedCapture::live.lock();
+  if (!capture) capture = SharedCapture::current.lock();
+  SharedCapture::live.reset();
+  SharedCapture::current.reset();
   if (capture) {
     capture->retire();
     capture->stop();
   }
-  std::lock_guard<std::mutex> lock(tapStateMutex);
+  std::lock_guard<std::mutex> tapLock(tapStateMutex);
   tapState.reset();
 }
 
 void CaptureState::fail(const std::string& message) {
+  latchTerminalFailure(message);
   std::lock_guard<std::mutex> lock(mutex);
-  if (!failure.empty()) return;
+  if (!failure.empty() && !terminalCaptureError(message)) return;
   failure = message;
   arrived.notify_all();
   for (auto* source : sources) source->damaged({}, true);

@@ -49,6 +49,7 @@ int main(int argc, char** argv) {
   relay::Server s(config);
 #ifdef RELAY_BACKEND_macos
   s.owned_virtual_display = config.virtual_display;
+  s.recovery_enabled = true;
   if (config.virtual_display) relay::macos::holdDisplaySleepAssertion();
 #endif
   std::string captureError;
@@ -91,7 +92,7 @@ int main(int argc, char** argv) {
   relay::RecoveryPolicy recovery;
   double recoveryDue = 0;
   const auto recoveryCheck = [&]() {
-    std::string error = s.streams[0]->capture.error();
+    const std::string error = s.captureError();
     const bool display_changed = relay::displayIdentityError(error) && !s.owned_virtual_display;
     if (relay::terminalCaptureError(error) || display_changed) {
       std::cerr << "Capture worker failed: " << error << '\n';
@@ -99,33 +100,39 @@ int main(int argc, char** argv) {
     }
     const auto window = relay::macos::captureWindow(15.0);
     const double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    const double cpu_idle = relay::macos::hostCpuIdlePercent();
+    s.host_cpu_idle_pct = cpu_idle;
     const auto decision =
-        recovery.evaluate(relay::macos::screenLocked(), relay::macos::hostCpuIdlePercent() < 20.0, !error.empty(),
+        recovery.evaluate(relay::macos::screenLocked(), cpu_idle < 20.0, !error.empty(),
                           s.owned_virtual_display, window.fps ? &*window.fps : nullptr, window.p95_ms, window.samples, now);
     s.recovery_reason = decision.reason;
     s.recovery_tier = decision.tier;
+    s.recovery_status = decision.status;
     if (decision.status == relay::RecoveryStatus::reboot_recommended) s.reboot_recommended = true;
     if (decision.status == relay::RecoveryStatus::recovering) {
       std::string failure;
+      bool replaced = true;
       if (decision.tier == 1) {
         // Start a fresh stream even if a screenshot source still holds the old shared capture.
         relay::macos::resetCapture();
       } else if (decision.tier == 2 && s.owned_virtual_display) {
         // Release the stream on the old display before WindowServer creates the replacement; an active capture
         // on the display being replaced keeps the new one from settling at its mode.
+        auto lifecycle = relay::macos::holdCaptureLifecycle();
         relay::macos::resetCapture();
         if (const uint32_t id = relay::macos::replaceVirtualDisplay(failure)) {
           relay::macos::selectDisplay(id);
           ++s.display_recreates;
         } else {
           std::cerr << "Display recreate failed: " << failure << '\n';
+          replaced = false;
         }
+        failure.clear();
       }
-      if (s.streams[0]->capture.restart(failure)) {
-        if (decision.tier == 1) ++s.stream_recreates;
-      } else {
-        std::cerr << "Capture restart failed: " << failure << '\n';
-      }
+      const size_t restarted = s.restartCaptures(failure);
+      if (!failure.empty()) std::cerr << "Capture restart failed: " << failure << '\n';
+      if (decision.tier == 1 && restarted > 0) ++s.stream_recreates;
+      if (!replaced || !failure.empty()) s.recovery_status = relay::RecoveryStatus::degraded;
     }
     return true;
   };
@@ -143,7 +150,7 @@ int main(int argc, char** argv) {
       if (!recoveryCheck()) { result = 1; break; }
     }
 #else
-    captureError = s.streams[0]->capture.error();
+    captureError = s.captureError();
     if (!captureError.empty()) {
       std::cerr << "Capture worker failed: " << captureError << '\n';
       result = 1; break;

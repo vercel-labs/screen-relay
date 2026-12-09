@@ -5,6 +5,7 @@
 #include "core/capture.hpp"
 #include "core/flow.hpp"
 #include "core/input.hpp"
+#include "core/recovery-policy.hpp"
 #include "screenshot.hpp"
 #include "wire.hpp"
 #include <libwebsockets.h>
@@ -53,6 +54,7 @@ struct Server {
     lws_context* context = nullptr;
   };
   struct Stream {
+    Server& owner;
     lws* viewer = nullptr;
     std::mutex mutex;
     std::deque<EncodedFrame> pending;
@@ -70,9 +72,10 @@ struct Server {
     CaptureEncoder capture;
     explicit Stream(Server& server);
     void begin(lws* wsi, uint32_t gen);
+    /// Whether this viewer must be disconnected for a capture failure or stalled flow.
+    bool timedOut();
     void end();
     void updateFlow(bool proxy);
-    bool timedOut();
     std::string metrics();
     int write(bool proxy);
   };
@@ -98,7 +101,9 @@ struct Server {
   std::unique_ptr<InputController> input;
   uint32_t nextGeneration = 0;
   uint16_t width = 0, height = 0;
-  bool owned_virtual_display = false, reboot_recommended = false;
+  bool owned_virtual_display = false, reboot_recommended = false, recovery_enabled = false;
+  RecoveryStatus recovery_status = RecoveryStatus::healthy;
+  double host_cpu_idle_pct = 100.0;
   int recovery_tier = 0;
   std::string recovery_reason = "healthy";
   uint64_t stream_recreates = 0, display_recreates = 0;
@@ -107,6 +112,10 @@ struct Server {
   ConnectionPlan planConnection(Socket socket, bool grant);
   int startStream(lws* wsi, Socket socket, const ConnectionPlan& plan, bool clipboardNotices);
   void release();
+  /// The first capture failure among live streams, reporting terminal and display-identity failures first.
+  std::string captureError() const;
+  /// Restarts every stream capture that still exists and returns how many restarted.
+  size_t restartCaptures(std::string& error);
   void endStream(lws* wsi);
   void endControl();
   void end();

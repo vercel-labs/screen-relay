@@ -1,5 +1,6 @@
 #include "server.hpp"
 #include "backend.hpp"
+#include "core/capture-errors.hpp"
 #include "core/capture-source.hpp"
 #include "core/screenshot-query.hpp"
 #ifdef RELAY_BACKEND_macos
@@ -71,7 +72,7 @@ std::optional<FlowControl::TransportSample> streamTransportSample(lws* wsi, size
 }
 #endif
 }  // namespace
-Server::Stream::Stream(Server& server) : capture([this, &server](EncodedFrame&& frame) {
+Server::Stream::Stream(Server& server) : owner(server), capture([this, &server](EncodedFrame&& frame) {
   std::lock_guard<std::mutex> lock(mutex);
   if (!generation || frame.generation != generation) return false;
   if (!flow.enqueue(frame.sequence, frame.annex_b.size(), frame.pts_us, nowUs())) {
@@ -157,6 +158,28 @@ int Server::startStream(lws* wsi, Socket socket, const ConnectionPlan& plan, boo
   return 0;
 }
 void Server::release() { if (input) input->releaseAll(); }
+std::string Server::captureError() const {
+  std::string identity, recoverable;
+  for (const auto& stream : streams) {
+    if (!stream) continue;
+    const std::string error = stream->capture.error();
+    if (error.empty()) continue;
+    if (terminalCaptureError(error)) return error;
+    if (displayIdentityError(error)) { if (identity.empty()) identity = error; }
+    else if (recoverable.empty()) recoverable = error;
+  }
+  return identity.empty() ? recoverable : identity;
+}
+size_t Server::restartCaptures(std::string& error) {
+  size_t restarted = 0;
+  for (auto& stream : streams) {
+    if (!stream) continue;
+    std::string failure;
+    if (stream->capture.restart(failure)) ++restarted;
+    else if (error.empty()) error = failure;
+  }
+  return restarted;
+}
 void Server::endStream(lws* wsi) {
   for (auto slot = streams.begin(); slot != streams.end(); ++slot) {
     if (!*slot || (*slot)->viewer != wsi) continue;
@@ -265,7 +288,12 @@ void Server::Stream::updateFlow([[maybe_unused]] bool proxy) {
   capture.setFlowControl(gen, window, bitrate, paused, admit_until);
 }
 bool Server::Stream::timedOut() {
-  if (!capture.error().empty()) return true;
+  const std::string error = capture.error();
+  const bool fatal = terminalCaptureError(error) || (displayIdentityError(error) && !owner.owned_virtual_display);
+  if (!error.empty() &&
+      (fatal || !owner.recovery_enabled || owner.recovery_status == RecoveryStatus::reboot_recommended ||
+       owner.reboot_recommended))
+    return true;
   std::lock_guard<std::mutex> lock(mutex);
   return failed || flow.timedOut(nowUs());
 }
@@ -530,6 +558,16 @@ int metricsResponse(lws* wsi, HttpResponse* response, Server* server) {
   return responseHeaders(wsi, HTTP_STATUS_OK,
                          "application/json", response->length);
 }
+const char* recoveryStatusName(RecoveryStatus status, bool reboot_recommended) {
+  if (reboot_recommended || status == RecoveryStatus::reboot_recommended) return "reboot_recommended";
+  switch (status) {
+    case RecoveryStatus::healthy: return "ok";
+    case RecoveryStatus::degraded:
+    case RecoveryStatus::recovering: return "degraded";
+    case RecoveryStatus::reboot_recommended: return "reboot_recommended";
+  }
+  return "ok";
+}
 }  // namespace
 std::string Server::captureMetrics() {
 #ifdef RELAY_BACKEND_macos
@@ -547,8 +585,7 @@ std::string Server::captureMetrics() {
 }
 
 std::string Server::healthJson() {
-  std::string status = reboot_recommended ? "reboot_recommended"
-                       : (recovery_reason == "screen_locked" || recovery_reason == "host_cpu_saturated") ? "degraded" : "ok";
+  const std::string status = recoveryStatusName(recovery_status, reboot_recommended);
   const double scale = config.point_scale > 0 ? config.point_scale : 1.0;
   std::string json = "{\"status\":\"" + status + "\",\"display\":{\"owned_virtual\":" +
                      (owned_virtual_display ? "true" : "false") + ",\"width_px\":" + std::to_string(width) +
@@ -567,7 +604,7 @@ std::string Server::healthJson() {
           ",\"drops_gt25ms_60s\":" + std::to_string(capture.drops_gt25ms_60s) +
           ",\"idle_frames_60s\":" + std::to_string(capture.idle_frames_60s) +
           ",\"total_complete_frames\":" + std::to_string(capture.total_complete) +
-          "},\"host\":{\"cpu_idle_pct\":" + jsonDouble(macos::hostCpuIdlePercent()) +
+          "},\"host\":{\"cpu_idle_pct\":" + jsonDouble(host_cpu_idle_pct) +
           ",\"power_assertion_active\":" + (owned_virtual_display ? "true" : "false") + "}";
 #else
   json += "\"stream_uptime_s\":0}, \"host\":{\"cpu_idle_pct\":100,\"power_assertion_active\":false}";

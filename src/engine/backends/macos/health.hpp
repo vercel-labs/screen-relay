@@ -1,12 +1,15 @@
 #pragma once
 
 #include "core/capture-telemetry.hpp"
+#include <mutex>
 
 namespace relay {
 namespace macos {
 /** Delivered-frame statistics of the shared capture; empty when capture is not running. */
 /** Stops the shared capture and drops it, so the next capture source starts a new stream (tier 2). */
 void resetCapture();
+/** Serializes shared capture creation with a tier-2 display replacement; release it before restarting streams. */
+std::unique_lock<std::recursive_mutex> holdCaptureLifecycle();
 TelemetrySnapshot captureTelemetry();
 /** Active-burst statistics over the last `seconds`, for the recovery evaluation. */
 CaptureTelemetry::WindowStats captureWindow(double seconds);
