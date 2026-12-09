@@ -175,52 +175,106 @@ bool secureRandom(unsigned char* out, size_t size) {
   return true;
 #endif
 }
-uint64_t Grants::issue(std::string token, GrantScope scope, Clock::time_point now, uint64_t ttl, bool single) {
+bool readTokenFile(const std::string& path, std::string& token, std::string* error) {
+  if (!privateTokenFile(path)) {
+    if (error) *error = "Token file must be private, owned by this user and contain 64 hexadecimal characters";
+    return false;
+  }
+  std::ifstream file(path);
+  std::string line;
+  std::getline(file, line);
+  if (!line.empty() && line.back() == '\r') line.pop_back();
+  if (!file || line.size() != 64 || line.find_first_not_of("0123456789abcdef") != std::string::npos) {
+    if (error) *error = "Token must contain 64 lowercase hexadecimal characters";
+    return false;
+  }
+  token = std::move(line);
+  return true;
+}
+bool validGrantLabel(const std::string& label) {
+  if (label.size() > Grants::max_label) return false;
+  for (unsigned char c : label) {
+    if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+          c == '.' || c == '_' || c == '-' || c == ' ')) return false;
+  }
+  return true;
+}
+const char* grantScopeName(GrantScope scope) {
+  switch (scope) {
+    case GrantScope::watch: return "watch";
+    case GrantScope::control: return "control";
+    case GrantScope::owner: return "owner";
+  }
+  return "watch";
+}
+uint64_t Grants::maxTtl(GrantScope scope) {
+  return scope == GrantScope::owner ? max_owner_ttl : max_ttl;
+}
+void Grants::prune(Clock::time_point now) {
   grants.erase(std::remove_if(grants.begin(), grants.end(), [now](const auto& grant) { return now >= grant.expires; }), grants.end());
-  if (grants.size() >= capacity || last_id == UINT64_MAX || !ttl || ttl > max_ttl || token.empty() || find(token, now)) return 0;
+}
+uint64_t Grants::issue(std::string token, std::string ticket, GrantScope scope, Clock::time_point now,
+                       uint64_t ttl, std::string label) {
+  prune(now);
+  const uint64_t limit = maxTtl(scope);
+  if (grants.size() >= capacity || last_id == UINT64_MAX || !ttl || ttl > limit ||
+      token.empty() || ticket.empty() || secretEqual(token, ticket) || !validGrantLabel(label)) return 0;
+  for (const auto& existing : grants) {
+    if (secretEqual(token, existing.token) || secretEqual(ticket, existing.token) ||
+        (!existing.ticket.empty() && (secretEqual(token, existing.ticket) || secretEqual(ticket, existing.ticket)))) {
+      return 0;
+    }
+  }
   const auto id = ++last_id;
-  grants.push_back({id, std::move(token), scope, now + std::chrono::seconds(ttl), single});
+  const uint64_t ticket_ttl = std::min<uint64_t>(ttl, max_ticket_ttl);
+  grants.push_back({id, std::move(token), std::move(ticket), scope, std::move(label),
+                    now + std::chrono::seconds(ttl), now + std::chrono::seconds(ticket_ttl), false});
   return id;
+}
+bool Grants::redeem(const std::string& ticket, Clock::time_point now, Redeemed& out) {
+  prune(now);
+  if (ticket.empty()) return false;
+  for (auto& grant : grants) {
+    if (grant.ticket.empty() || now >= grant.ticket_expires || !secretEqual(ticket, grant.ticket)) continue;
+    grant.ticket.clear();
+    grant.redeemed = true;
+    const auto remaining = std::chrono::duration_cast<std::chrono::seconds>(grant.expires - now).count();
+    out = {grant.id, grant.token, grant.scope, remaining > 0 ? uint64_t(remaining) : 1};
+    return true;
+  }
+  return false;
 }
 const Grants::Grant* Grants::find(const std::string& token, Clock::time_point now) const {
   if (token.empty()) return nullptr;
   for (const auto& grant : grants) {
-    if (now < grant.expires && secretEqual(token, grant.token)) return &grant;
+    if (now >= grant.expires) continue;
+    if (grant.scope == GrantScope::owner && !grant.redeemed) continue;
+    if (secretEqual(token, grant.token)) return &grant;
   }
   return nullptr;
 }
-const Grants::Grant* Grants::available(const std::string& token, Clock::time_point now) const {
-  const auto* grant = find(token, now);
-  return grant && (!grant->single || grant->use == Use::unused) ? grant : nullptr;
-}
-bool Grants::claim(uint64_t id) {
-  const auto entry = std::find_if(grants.begin(), grants.end(), [id](const auto& grant) { return grant.id == id; });
-  if (entry == grants.end() || (entry->single && entry->use != Use::unused)) return false;
-  if (entry->single) entry->use = Use::used;
-  return true;
-}
-bool Grants::reserve(uint64_t id) {
-  const auto entry = std::find_if(grants.begin(), grants.end(), [id](const auto& grant) { return grant.id == id; });
-  if (entry == grants.end() || (entry->single && entry->use != Use::unused)) return false;
-  if (entry->single) entry->use = Use::reserved;
-  return true;
-}
-void Grants::commit(uint64_t id) {
-  const auto entry = std::find_if(grants.begin(), grants.end(), [id](const auto& grant) { return grant.id == id; });
-  if (entry != grants.end() && entry->single && entry->use == Use::reserved) entry->use = Use::used;
-}
-void Grants::release(uint64_t id) {
-  const auto entry = std::find_if(grants.begin(), grants.end(), [id](const auto& grant) { return grant.id == id; });
-  if (entry != grants.end() && entry->single && entry->use == Use::reserved) entry->use = Use::unused;
-}
 bool Grants::active(uint64_t id, Clock::time_point now) const {
   return std::any_of(grants.begin(), grants.end(), [id, now](const auto& grant) { return id == grant.id && now < grant.expires; });
+}
+std::vector<Grants::Grant> Grants::list(Clock::time_point now) {
+  prune(now);
+  return grants;
 }
 bool Grants::revoke(uint64_t id) {
   const auto entry = std::find_if(grants.begin(), grants.end(), [id](const auto& grant) { return grant.id == id; });
   if (entry == grants.end()) return false;
   grants.erase(entry);
   return true;
+}
+size_t Grants::revokeAll(bool owner_only) {
+  const size_t before = grants.size();
+  if (!owner_only) {
+    grants.clear();
+    return before;
+  }
+  grants.erase(std::remove_if(grants.begin(), grants.end(),
+      [](const auto& grant) { return grant.scope == GrantScope::owner; }), grants.end());
+  return before - grants.size();
 }
 bool loopbackOrigin(const std::string& origin) {
   const auto scheme = origin.find("://");
@@ -539,11 +593,9 @@ bool parseConfig(int argc, char** argv, Config& config) {
         config.allowed_origins.push_back(origin);
       }
     } else if (option == "--token-file") {
-      if (!privateTokenFile(value))
-        throw std::runtime_error("Token file must be private, owned by this user and contain 64 hexadecimal characters");
-      std::ifstream file(value); std::getline(file, config.token);
-      if (!file || config.token.size() != 64 || config.token.find_first_not_of("0123456789abcdef") != std::string::npos)
-        throw std::runtime_error("Token must contain 64 lowercase hexadecimal characters");
+      std::string error;
+      if (!readTokenFile(value, config.token, &error)) throw std::runtime_error(error);
+      config.token_file = value;
     } else if (option == "--tls-cert") config.cert = value;
     else if (option == "--tls-key") config.key = value;
     else throw std::runtime_error("Unknown option: " + option);

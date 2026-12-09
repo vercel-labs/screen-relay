@@ -31,7 +31,7 @@ struct HttpResponse {
   size_t offset;
   Target target;
   uint64_t upload_expected, grant_id, rtc_session_id;
-  bool image_headers, input_reply, input_headers, clip_request, closing, rtc_offer;
+  bool image_headers, input_reply, input_headers, clip_request, closing, rtc_offer, guest;
   unsigned reply_status, image_status;
   const char* image_type;
 };
@@ -66,6 +66,7 @@ struct Server {
   Config config;
   Grants grants;
   lws_context* context = nullptr;
+  lws_vhost* admin_vhost = nullptr;
   std::shared_ptr<InputWake> wake = std::make_shared<InputWake>();
   StreamHub hub;
   std::array<ViewerSlot, max_viewers> viewers;
@@ -104,17 +105,21 @@ struct Server {
     std::shared_ptr<StreamHub::Subscriber> sub;
     uint64_t subscriber_id = 0;
     uint64_t grant_id = 0;
+    bool guest = false;
     bool can_input = false;
     InputLease lease = InputLease::idle;
     bool can_receive_clipboard = false;
     AudioStatus audio_status{};
+    uint64_t guestKey() const { return guest ? grant_id : 0; }
   };
   struct PendingRtcOffer {
     RtcOfferStage stage = RtcOfferStage::none;
     lws* client = nullptr;
     std::shared_ptr<RtcSession> session;
     uint64_t grant_id = 0;
+    bool guest = false;
     bool can_input = false;
+    uint64_t guestKey() const { return guest ? grant_id : 0; }
   };
   struct RtcSlot {
     std::vector<ActiveRtcSession> active;
@@ -128,9 +133,9 @@ struct Server {
   explicit Server(Config settings);
   ViewerSlot* slotFor(lws* wsi);
   void wsViewerCounts(size_t& count, size_t& grantCount, bool& inputViewerHasGrant) const;
-  ConnectionPlan planConnection(Socket socket, bool grant);
+  ConnectionPlan planConnection(Socket socket, bool guest);
 #ifdef RELAY_RTC
-  RtcAdmission planRtcAdmission(uint64_t callerGrantId) const;
+  RtcAdmission planRtcAdmission(uint64_t callerGrantId, bool callerIsGuest) const;
   void abortPendingRtc(bool evictClient, uint16_t code = LWS_CLOSE_STATUS_POLICY_VIOLATION,
                        const char* reason = "grant ended");
   void closeActiveRtc(size_t index);
@@ -155,6 +160,8 @@ struct Server {
   void endRtc();
   void end();
   void expireGrants();
+  /** Reloads the host token file, revokes owner (or all) grants, and closes master-token connections. */
+  bool rotateToken(bool revoke_all_grants, size_t& revoked_count);
   /** Sends a close code from the timer callback; defaults to the takeover code. */
   void evict(lws* wsi, uint16_t code = close_taken, const char* reason = "taken");
   bool holdsInput() const;
