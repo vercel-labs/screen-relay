@@ -174,7 +174,6 @@ struct CaptureState {
   std::condition_variable arrived;
   CVPixelBufferRef latest_buffer = nullptr;
   std::vector<MacCapture*> sources;
-  std::vector<TapEntry> taps;
   std::mutex telemetryMutex;
   CaptureTelemetry telemetry;
   std::atomic<bool> retired{false};
@@ -195,6 +194,8 @@ struct CaptureState {
 namespace {
 std::mutex tapStateMutex;
 std::weak_ptr<CaptureState> tapState;
+std::mutex activeTapsMutex;
+std::vector<CaptureState::TapEntry> activeTaps;
 std::mutex terminalMutex;
 std::string terminalFailure;
 
@@ -739,7 +740,10 @@ void CaptureState::frame(CMSampleBufferRef sample) {
     haveFrame = true;
     arrived.notify_all();
     for (auto* source : sources) source->damaged(rects, full);
-    active = taps;
+  }
+  {
+    std::lock_guard<std::mutex> lock(activeTapsMutex);
+    active = activeTaps;
   }
   if (!active.empty()) {
     try {
@@ -852,7 +856,10 @@ int addFrameTap(TapRect rect, FrameTap tap) {
       return 0;
     static std::atomic<int> next{1};
     id = next++;
-    state->taps.push_back({id, rect, tap});
+    {
+      std::lock_guard<std::mutex> tapLock(activeTapsMutex);
+      activeTaps.push_back({id, rect, tap});
+    }
     if (state->latest_buffer) seed = CVPixelBufferRetain(state->latest_buffer);
   }
   if (seed) {
@@ -895,16 +902,10 @@ TelemetrySnapshot captureTelemetry() {
 }
 
 void removeFrameTap(int id) {
-  std::shared_ptr<CaptureState> state;
-  {
-    std::lock_guard<std::mutex> lock(tapStateMutex);
-    state = tapState.lock();
-  }
-  if (!state) return;
-  std::lock_guard<std::mutex> lock(state->mutex);
-  state->taps.erase(std::remove_if(state->taps.begin(), state->taps.end(),
-                                   [id](const CaptureState::TapEntry& entry) { return entry.id == id; }),
-                    state->taps.end());
+  std::lock_guard<std::mutex> lock(activeTapsMutex);
+  activeTaps.erase(std::remove_if(activeTaps.begin(), activeTaps.end(),
+                                  [id](const CaptureState::TapEntry& entry) { return entry.id == id; }),
+                   activeTaps.end());
 }
 
 std::unique_ptr<AudioBackend> makeAudioBackend(const AudioBackendConfig& config) {
