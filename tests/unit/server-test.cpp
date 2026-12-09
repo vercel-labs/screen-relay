@@ -296,18 +296,21 @@ int main() {
   }
   {
     PreauthQueue queue;
-    int keys[80] = {};
-    for (int i = 0; i < 4; ++i) assert(queue.admit(&keys[i], "203.0.113.10", false));
-    assert(!queue.admit(&keys[4], "203.0.113.10", false));
-    assert(queue.admit(&keys[5], "203.0.113.11", false));
-    assert(queue.admit(&keys[6], "127.0.0.1", false));
-    assert(queue.admit(&keys[7], "127.0.0.2", false));
+    int keys[90] = {};
+    void* evicted = nullptr;
+    for (int i = 0; i < 4; ++i) assert(queue.admit(&keys[i], "203.0.113.10", false, false, evicted) && !evicted);
+    assert(!queue.admit(&keys[4], "203.0.113.10", false, false, evicted));
+    assert(queue.admit(&keys[5], "203.0.113.11", false, false, evicted) && !evicted);
+    assert(queue.admit(&keys[6], "127.0.0.1", true, false, evicted) && !evicted);
+    assert(queue.admit(&keys[7], "127.0.0.2", true, false, evicted) && !evicted);
+    assert(isLoopbackPeer("127.0.0.2") && isLoopbackPeer("::1") && !isLoopbackPeer("203.0.113.10"));
     assert(queue.release(&keys[0]));
-    assert(queue.admit(&keys[4], "203.0.113.10", false));
+    assert(queue.admit(&keys[4], "203.0.113.10", false, false, evicted) && !evicted);
     PreauthQueue proxied;
-    for (int i = 0; i < 64; ++i) assert(proxied.admit(&keys[i], "10.0.0.1", true));
-    assert(!proxied.admit(&keys[64], "10.0.0.1", true));
-    assert(proxied.admit(&keys[65], "127.0.0.1", true));
+    for (int i = 0; i < 64; ++i) assert(proxied.admit(&keys[i], "127.0.0.1", false, true, evicted) && !evicted);
+    assert(proxied.admit(&keys[64], "127.0.0.1", false, true, evicted) && evicted == &keys[0]);
+    for (int i = 0; i < 16; ++i) assert(proxied.admit(&keys[70 + i], "127.0.0.1", true, true, evicted) && !evicted);
+    assert(!proxied.admit(&keys[86], "127.0.0.1", true, true, evicted));
   }
   {
     unsigned char first[300] = {}, second[300] = {};

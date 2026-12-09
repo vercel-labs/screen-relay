@@ -1534,7 +1534,7 @@ int serve(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t le
     }
     case LWS_CALLBACK_HTTP_FILE_COMPLETION: return completeResponse(wsi, static_cast<HttpResponse*>(user));
     case LWS_CALLBACK_FILTER_PROTOCOL_CONNECTION: {
-      if (onAdminVhost(*s, wsi)) return 1;
+      const bool on_admin = onAdminVhost(*s, wsi);
       char uri[256] = {}, arg[256] = {};
       if (lws_hdr_copy(wsi, uri, sizeof(uri), WSI_TOKEN_GET_URI) <= 0 || !user) return 1;
       std::string target(uri);
@@ -1551,17 +1551,21 @@ int serve(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t le
       response->auth_epoch = 0;
       response->guest = false;
       response->auth_len = 0;
+      response->local_preauth = false;
+      response->admin_only = on_admin;
       response->target = parsed;
       if (!s->config.token.empty()) {
         const std::string peer = peerAddress(wsi);
-        if (!s->preauth.canAdmit(peer, s->config.proxy)) return 1;
+        const bool local_listener = on_admin || (!s->config.proxy && isLoopbackPeer(peer));
+        if (!s->preauth.canAdmit(peer, local_listener, s->config.proxy)) return 1;
         std::memset(response->peer_ip, 0, sizeof(response->peer_ip));
         std::memcpy(response->peer_ip, peer.data(), std::min(peer.size(), sizeof(response->peer_ip) - 1));
         response->origin_allowed = allowedOrigin(s->config, wsi);
+        response->local_preauth = local_listener;
         response->awaiting_auth = true;
         return 0;
       }
-      if (!allowedOrigin(s->config, wsi)) return 1;
+      if (on_admin || !allowedOrigin(s->config, wsi)) return 1;
       response->origin_allowed = true;
       response->awaiting_auth = false;
       if (openOutcome(parsed, s->planConnection(parsed.socket, false).open, s->holdsInput()) == OpenOutcome::reject) return 1;
@@ -1571,7 +1575,14 @@ int serve(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t le
       auto* response = static_cast<HttpResponse*>(user);
       if (!response || s->nextGeneration == UINT32_MAX) return -1;
       if (response->awaiting_auth) {
-        if (!s->preauth.admit(wsi, response->peer_ip, s->config.proxy)) return -1;
+        void* evicted = nullptr;
+        if (!s->preauth.admit(wsi, response->peer_ip, response->local_preauth, s->config.proxy, evicted)) return -1;
+        if (evicted) {
+          auto* stale = static_cast<lws*>(evicted);
+          clearPreauth(s, stale, static_cast<HttpResponse*>(lws_wsi_user(stale)));
+          s->closing.insert(stale);
+          lws_set_timer_usecs(stale, 1);
+        }
         lws_set_timer_usecs(wsi, 2000000);
         return 0;
       }
@@ -1604,6 +1615,10 @@ int serve(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t le
           response->grant_id = 0;
           response->guest = false;
         } else {
+          if (response->admin_only) {
+            s->evict(wsi, LWS_CLOSE_STATUS_POLICY_VIOLATION, "unauthorized");
+            return 0;
+          }
           const auto* grant = s->grants.find(token, Grants::Clock::now());
           if (!grant) {
             s->evict(wsi, LWS_CLOSE_STATUS_POLICY_VIOLATION, "unauthorized");

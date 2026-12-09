@@ -214,37 +214,51 @@ bool trackMask(uint8_t byte, TrackMask& out) {
 namespace {
 constexpr size_t max_pending_auth = 64;
 constexpr size_t max_pending_auth_per_peer = 4;
-constexpr size_t max_pending_auth_loopback = 16;
+constexpr size_t max_pending_auth_local = 16;
+}
 bool isLoopbackPeer(const std::string& ip) {
   return ip.rfind("127.", 0) == 0 || ip == "::1" || ip.rfind("::ffff:127.", 0) == 0;
 }
-}
-bool PreauthQueue::canAdmit(const std::string& peer, bool proxy) const {
-  if (isLoopbackPeer(peer)) return loopback_ < max_pending_auth_loopback;
-  if (entries_.size() - loopback_ >= max_pending_auth) return false;
+bool PreauthQueue::canAdmit(const std::string& peer, bool local_listener, bool proxy) const {
+  if (local_listener) return local_ < max_pending_auth_local;
   if (!proxy) {
     const auto it = by_peer_.find(peer);
     if (it != by_peer_.end() && it->second >= max_pending_auth_per_peer) return false;
   }
   return true;
 }
-bool PreauthQueue::admit(void* key, const std::string& peer, bool proxy) {
-  if (!canAdmit(peer, proxy)) return false;
-  entries_[key] = peer;
-  ++by_peer_[peer];
-  if (isLoopbackPeer(peer)) ++loopback_;
+bool PreauthQueue::admit(void* key, const std::string& peer, bool local_listener, bool proxy, void*& evicted) {
+  evicted = nullptr;
+  if (!canAdmit(peer, local_listener, proxy)) return false;
+  if (!local_listener && external_order_.size() >= max_pending_auth) {
+    void* oldest = external_order_.front();
+    release(oldest);
+    evicted = oldest;
+  }
+  entries_[key] = Entry{peer, local_listener};
+  if (local_listener) {
+    ++local_;
+  } else {
+    external_order_.push_back(key);
+    ++by_peer_[peer];
+  }
   return true;
 }
 bool PreauthQueue::release(void* key) {
   const auto it = entries_.find(key);
   if (it == entries_.end()) return false;
-  const std::string peer = std::move(it->second);
+  const Entry entry = std::move(it->second);
   entries_.erase(it);
-  if (isLoopbackPeer(peer) && loopback_) --loopback_;
-  const auto count = by_peer_.find(peer);
-  if (count != by_peer_.end()) {
-    if (count->second <= 1) by_peer_.erase(count);
-    else --count->second;
+  if (entry.local) {
+    if (local_) --local_;
+  } else {
+    const auto order = std::find(external_order_.begin(), external_order_.end(), key);
+    if (order != external_order_.end()) external_order_.erase(order);
+    const auto count = by_peer_.find(entry.peer);
+    if (count != by_peer_.end()) {
+      if (count->second <= 1) by_peer_.erase(count);
+      else --count->second;
+    }
   }
   return true;
 }
