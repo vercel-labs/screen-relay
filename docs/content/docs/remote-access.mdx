@@ -70,7 +70,7 @@ For the host token and an `owner` grant, the engine accepts these origins on Web
 | Started with `--public` | The `--public` origin, each origin in `--allow-origin`, and a loopback page whose origin uses the same `HOST:PORT` it connects to, such as `http://127.0.0.1:8080`. |
 | Started without `--public` | Loopback origins (`http` or `https`, `localhost` or `127.0.0.1`, any port), and each origin in `--allow-origin`. |
 
-A request from any other origin gets 403 `forbidden`, and a WebSocket fails its handshake. The CLI, the Node SDK, and other clients that send no `Origin` header are not affected.
+An HTTP request from any other origin gets 403 `forbidden`. A tokenless or admin-port WebSocket fails its handshake, and a token-protected WebSocket on the main port closes after authentication with code `1008` and reason `forbidden`. The CLI, the Node SDK, and other clients that send no `Origin` header are not affected.
 
 A WebSocket that uses a `watch` or `control` grant skips this check. It connects from any origin, including `null`, so a viewer embedded on an opaque or changing origin, such as in an MCP App host, can connect with one of those grants. The check still applies to an `owner` grant, and every HTTP request that uses a grant follows the same `Host` and `Origin` rules as the host token.
 
@@ -94,7 +94,7 @@ screen-relay up -d --public https://desktop.example.com --allow-origin http://lo
 
 ### Embedded viewers and CORS
 
-A page on an allowed origin can open the WebSocket stream with the host token or an `owner` grant. A page with a `watch` or `control` grant needs no entry in `--allow-origin`, because those grant WebSockets connect from any origin. The engine checks the `Origin` header during the WebSocket handshake, and browsers do not apply CORS to WebSocket connections.
+A page on an allowed origin can open the WebSocket stream with the host token or an `owner` grant. A page with a `watch` or `control` grant needs no entry in `--allow-origin`, because those grant WebSockets connect from any origin. The engine reads the `Origin` header from the WebSocket handshake and enforces it against the token or grant sent in the `AUTH` frame, and browsers do not apply CORS to WebSocket connections.
 
 Browser HTTP requests do follow CORS. The engine sends no `Access-Control-Allow-Origin` header, so a page on another origin cannot read `/capabilities`, `/metrics`, `/screenshot.png`, `/rtc/config`, or the clipboard endpoint, and cannot send `POST /rtc`, even when `--allow-origin` lists it. Serve the viewer from the relay origin when it needs those endpoints. An embedded viewer that only uses the WebSocket works from another origin.
 
@@ -141,8 +141,8 @@ screen-relay revoke 2
 screen-relay revoke --all
 ```
 
-- `share` prints a `watch` link. Add `--control` for a `control` link. `--ttl` accepts `30s`, `15m`, or `2h`.
-- `link` prints an `owner` link.
+- `share` prints a `watch` link. Add `--control` for a `control` link. `--ttl` accepts values up to 1 hour, such as `30s`, `15m`, or `1h`.
+- `link` prints an `owner` link. `--ttl` accepts values up to 12 hours, such as `1h` or `12h`.
 - `grants` lists active grants with their id, scope, label, redemption state, and remaining time.
 - `revoke ID` ends one grant, and `revoke --all` ends every grant.
 
