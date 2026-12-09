@@ -1905,6 +1905,7 @@ int serve(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t le
         s->updateSlotFlow(*slot);
         return 0;
       }
+      if (s->control == wsi) return 0;
       return -1;
     case LWS_CALLBACK_CLOSED:
       s->closing.erase(wsi);

@@ -301,6 +301,7 @@ int main() {
     assert(!queue.admit(&keys[4], "203.0.113.10", false));
     assert(queue.admit(&keys[5], "203.0.113.11", false));
     assert(queue.admit(&keys[6], "127.0.0.1", false));
+    assert(queue.admit(&keys[7], "127.0.0.2", false));
     assert(queue.release(&keys[0]));
     assert(queue.admit(&keys[4], "203.0.113.10", false));
     PreauthQueue proxied;
