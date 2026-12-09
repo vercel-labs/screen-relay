@@ -52,7 +52,8 @@ int main(int argc, char** argv) {
 #ifdef RELAY_BACKEND_macos
   s.owned_virtual_display = config.virtual_display;
   s.recovery_enabled = true;
-  if (config.virtual_display) relay::macos::holdDisplaySleepAssertion();
+  s.hub.setRecoveryMode(true, config.virtual_display);
+  if (config.virtual_display) s.power_assertion_active = relay::macos::holdDisplaySleepAssertion();
 #endif
   std::string captureError;
   if (!s.hub.start(captureError)) {
@@ -104,8 +105,14 @@ int main(int argc, char** argv) {
   relay::RecoveryPolicy recovery;
   double recoveryDue = 0;
   bool errorSeen = false;
+  const auto currentCaptureError = [&]() {
+    std::string error = s.hub.error();
+    const std::string source_error = relay::macos::captureFailure();
+    if (relay::terminalCaptureError(source_error) || error.empty()) error = source_error;
+    return error;
+  };
   const auto recoveryCheck = [&]() {
-    const std::string error = s.hub.error();
+    const std::string error = currentCaptureError();
     const bool display_changed = relay::displayIdentityError(error) && !s.owned_virtual_display;
     if (relay::terminalCaptureError(error) || display_changed) {
       std::cerr << "Capture worker failed: " << error << '\n';
@@ -121,7 +128,10 @@ int main(int argc, char** argv) {
     s.recovery_reason = decision.reason;
     s.recovery_tier = decision.tier;
     s.recovery_status = decision.status;
-    if (decision.status == relay::RecoveryStatus::reboot_recommended) s.reboot_recommended = true;
+    if (decision.status == relay::RecoveryStatus::reboot_recommended) {
+      s.reboot_recommended = true;
+      s.hub.setRecoveryExhausted(true);
+    }
     if (decision.status == relay::RecoveryStatus::recovering) {
       std::string failure;
       bool replaced = true;
@@ -144,7 +154,7 @@ int main(int argc, char** argv) {
       if (decision.tier == 1 && restarted) ++s.stream_recreates;
       if (!replaced || !restarted) s.recovery_status = relay::RecoveryStatus::degraded;
     }
-    errorSeen = !s.hub.error().empty();
+    errorSeen = !currentCaptureError().empty();
     return true;
   };
 #endif
@@ -157,7 +167,7 @@ int main(int argc, char** argv) {
     s.hub.refreshAudioCapabilities();
 #ifdef RELAY_BACKEND_macos
     const double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
-    const bool new_error = !errorSeen && !s.hub.error().empty();
+    const bool new_error = !errorSeen && !currentCaptureError().empty();
     if (now >= recoveryDue || new_error) {
       recoveryDue = now + 15.0;
       if (!recoveryCheck()) { result = 1; break; }

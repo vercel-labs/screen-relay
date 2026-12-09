@@ -10,6 +10,8 @@ namespace macos {
 void resetCapture();
 /** Serializes shared capture creation with a tier-2 display replacement; release it before restarting streams. */
 std::unique_lock<std::recursive_mutex> holdCaptureLifecycle();
+/** Returns any latched terminal failure or active shared-capture error, even when no viewer is pulling frames. */
+std::string captureFailure();
 TelemetrySnapshot captureTelemetry();
 /** Active-burst statistics over the last `seconds`, for the recovery evaluation. */
 CaptureTelemetry::WindowStats captureWindow(double seconds);

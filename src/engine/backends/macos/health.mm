@@ -33,9 +33,11 @@ bool screenLocked() {
 double hostCpuIdlePercent() {
   host_cpu_load_info_data_t sample{};
   mach_msg_type_number_t count = HOST_CPU_LOAD_INFO_COUNT;
-  if (host_statistics64(mach_host_self(), HOST_CPU_LOAD_INFO, reinterpret_cast<host_info64_t>(&sample), &count) !=
-      KERN_SUCCESS)
-    return 100.0;
+  const mach_port_t host = mach_host_self();
+  const kern_return_t kr =
+      host_statistics64(host, HOST_CPU_LOAD_INFO, reinterpret_cast<host_info64_t>(&sample), &count);
+  mach_port_deallocate(mach_task_self(), host);
+  if (kr != KERN_SUCCESS) return 100.0;
   std::lock_guard<std::mutex> lock(hostMutex);
   if (!haveHostSample) {
     previousHostSample = sample;

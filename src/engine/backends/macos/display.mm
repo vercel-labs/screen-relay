@@ -3,6 +3,7 @@
 #include "core/capture-source.hpp"
 #include "core/native-options.hpp"
 #include "core/surface-budget.hpp"
+#include <atomic>
 #include <charconv>
 #include <iostream>
 #include <mutex>
@@ -21,6 +22,7 @@ unsigned target_fps = 60;
 // cannot silently move sharing onto a different physical display.
 bool pinned = false;
 CGDirectDisplayID pinned_id = 0;
+std::atomic<uint64_t> epoch{0};
 }
 Display findDisplay() {
   std::lock_guard<std::mutex> lock(displayMutex);
@@ -70,11 +72,15 @@ Display findDisplay() {
                            "; online displays: " + names);
 }
 void selectDisplay(uint32_t id) {
-  std::lock_guard<std::mutex> lock(displayMutex);
-  chosen = std::to_string(id);
-  pinned = true;
-  pinned_id = id;
+  {
+    std::lock_guard<std::mutex> lock(displayMutex);
+    chosen = std::to_string(id);
+    pinned = true;
+    pinned_id = id;
+  }
+  epoch.fetch_add(1, std::memory_order_release);
 }
+uint64_t displayEpoch() { return epoch.load(std::memory_order_acquire); }
 /// Checks screen capture and event posting permissions, requests each missing one once, and validates --output.
 bool initializeNativeBackend(NativeOptions& options) {
   {

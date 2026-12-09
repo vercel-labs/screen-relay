@@ -23,5 +23,7 @@ struct Display {
 Display findDisplay();
 /** Points later findDisplay() calls at another display, used after a tier-2 display recreate. */
 void selectDisplay(uint32_t id);
+/** Monotonic generation incremented whenever selectDisplay() retargets the active display. */
+uint64_t displayEpoch();
 }
 }

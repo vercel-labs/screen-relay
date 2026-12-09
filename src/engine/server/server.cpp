@@ -851,7 +851,7 @@ std::string Server::healthJson() {
           ",\"idle_frames_60s\":" + std::to_string(capture.idle_frames_60s) +
           ",\"total_complete_frames\":" + std::to_string(capture.total_complete) +
           "},\"host\":{\"cpu_idle_pct\":" + jsonDouble(host_cpu_idle_pct) +
-          ",\"power_assertion_active\":" + (owned_virtual_display ? "true" : "false") + "}";
+          ",\"power_assertion_active\":" + (power_assertion_active ? "true" : "false") + "}";
 #else
   json += "\"stream_uptime_s\":0},\"host\":{\"cpu_idle_pct\":100,\"power_assertion_active\":false}";
 #endif

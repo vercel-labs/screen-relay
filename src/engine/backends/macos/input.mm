@@ -40,6 +40,7 @@ constexpr CGEventFlags modifierFlag(NativeKey key) {
 class MacInput final : public InputBackend {
   CGRect bounds{};
   uint16_t width = 0, height = 0;
+  uint64_t display_epoch = 0;
   CGEventSourceRef source = nullptr;
   CGPoint position{}, clickPoint{};
   std::set<NativeKey> held;
@@ -57,6 +58,7 @@ class MacInput final : public InputBackend {
  public:
   MacInput() {
     const auto display = macos::findDisplay();
+    display_epoch = macos::displayEpoch();
     bounds = display.bounds;
     width = uint16_t(display.width);
     height = uint16_t(display.height);
@@ -169,7 +171,28 @@ class MacInput final : public InputBackend {
     CGEventPost(eventTap, event);
     CFRelease(event);
   }
+  void refreshDisplay() {
+    const uint64_t latest = macos::displayEpoch();
+    if (latest == display_epoch) return;
+    try {
+      const auto display = macos::findDisplay();
+      const CGRect previous = bounds;
+      bounds = display.bounds;
+      width = uint16_t(display.width);
+      height = uint16_t(display.height);
+      const double rx = previous.size.width > 0
+                            ? std::clamp((position.x - previous.origin.x) / previous.size.width, 0.0, 1.0)
+                            : 0.5;
+      const double ry = previous.size.height > 0
+                            ? std::clamp((position.y - previous.origin.y) / previous.size.height, 0.0, 1.0)
+                            : 0.5;
+      position = CGPointMake(bounds.origin.x + rx * bounds.size.width, bounds.origin.y + ry * bounds.size.height);
+      display_epoch = latest;
+    } catch (...) {
+    }
+  }
   void apply(const InputJob& job) {
+    refreshDisplay();
     const CGEventFlags state = flags();
     switch (job.kind) {
       case InputJob::Kind::key:

@@ -86,7 +86,8 @@ struct Server {
   std::unique_ptr<InputController> input;
   uint32_t nextGeneration = 0;
   uint16_t width = 0, height = 0;
-  bool owned_virtual_display = false, reboot_recommended = false, recovery_enabled = false;
+  bool owned_virtual_display = false, power_assertion_active = false, reboot_recommended = false,
+       recovery_enabled = false;
   RecoveryStatus recovery_status = RecoveryStatus::healthy;
   double host_cpu_idle_pct = 100.0;
   int recovery_tier = 0;

@@ -108,10 +108,10 @@ std::vector<CGDirectDisplayID> activeDisplays() {
 }
 
 /// Moves the owned display to the main position, or to the right of every other active display.
-bool placeDisplay(uint32_t id, const VirtualDisplaySpec& spec) {
+bool placeDisplay(uint32_t id, const VirtualDisplaySpec& spec, uint32_t ignored_id = 0) {
   std::vector<CGDirectDisplayID> others;
   for (const auto other : activeDisplays())
-    if (other != id) others.push_back(other);
+    if (other != id && other != ignored_id) others.push_back(other);
   if (!spec.main && others.empty()) return true;
   int32_t target_x = 0;
   if (!spec.main) {
@@ -167,7 +167,7 @@ uint32_t createVirtualDisplay(const VirtualDisplaySpec& spec, std::string& error
   return createLocked(spec, error);
 }
 
-uint32_t createLocked(const VirtualDisplaySpec& spec, std::string& error) {
+uint32_t createLocked(const VirtualDisplaySpec& spec, std::string& error, uint32_t ignored_id = 0) {
   if (owned) {
     error = "This engine already owns a virtual display";
     return 0;
@@ -230,7 +230,7 @@ uint32_t createLocked(const VirtualDisplaySpec& spec, std::string& error) {
               std::to_string(spec.pixelHeight()) + " at 60 Hz";
       return 0;
     }
-    if (!placeDisplay(id, spec) || (spec.main && CGMainDisplayID() != id)) {
+    if (!placeDisplay(id, spec, ignored_id) || (spec.main && CGMainDisplayID() != id)) {
       if (spec.main) {
         clearOwnerLocked();
         error = "Moving the virtual display to the main position failed";
@@ -260,12 +260,13 @@ uint32_t replaceVirtualDisplay(std::string& error) {
   dispatch_queue_t previousQueue = ownerQueue;
   NSArray* previousModes = ownerModes;
   id previousHandler = ownerTerminationHandler;
+  const uint32_t previous_id = previous ? previous.displayID : 0;
   owned = nil;
   ownerDescriptor = nil;
   ownerQueue = nil;
   ownerModes = nil;
   ownerTerminationHandler = nil;
-  const uint32_t id = createLocked(spec, error);
+  const uint32_t id = createLocked(spec, error, previous_id);
   if (!id) {
     owned = previous;
     ownerDescriptor = previousDescriptor;
