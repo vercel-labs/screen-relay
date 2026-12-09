@@ -1556,13 +1556,14 @@ int serve(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t le
       response->saw_first_message = false;
       response->target = parsed;
       if (!s->config.token.empty()) {
-        const std::string peer = peerAddress(wsi);
-        const bool local_listener = on_admin || (!s->config.proxy && isLoopbackPeer(peer));
-        if (!s->preauth.canAdmit(peer, local_listener, s->config.proxy)) return 1;
+        const bool origin_ok = allowedOrigin(s->config, wsi);
+        if (on_admin && !origin_ok) return 1;
+        const std::string peer = origin_ok ? peerAddress(wsi) : peerAddress(wsi) + ":untrusted";
+        if (!s->preauth.canAdmit(peer, on_admin, s->config.proxy)) return 1;
         std::memset(response->peer_ip, 0, sizeof(response->peer_ip));
         std::memcpy(response->peer_ip, peer.data(), std::min(peer.size(), sizeof(response->peer_ip) - 1));
-        response->origin_allowed = allowedOrigin(s->config, wsi);
-        response->local_preauth = local_listener;
+        response->origin_allowed = origin_ok;
+        response->local_preauth = on_admin;
         response->awaiting_auth = true;
         return 0;
       }

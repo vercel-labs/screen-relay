@@ -52,9 +52,7 @@ constexpr uint8_t message_audio_state = 10;
 constexpr uint8_t message_track_mask = 11;
 constexpr uint8_t message_auth = 12;
 constexpr size_t auth_frame_size = 52;
-/** Returns true when ip is an IPv4/IPv6 loopback address. */
-bool isLoopbackPeer(const std::string& ip);
-/** Bounded pending-auth WebSocket queue separating trusted local listeners from proxied/remote traffic. */
+/** Bounded pending-auth WebSocket queue separating the admin listener reserve from main-listener traffic. */
 class PreauthQueue {
  public:
   /** Returns true if a handshake from peer on this listener class may proceed to auth. */

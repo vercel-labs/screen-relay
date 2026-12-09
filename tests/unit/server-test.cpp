@@ -301,9 +301,10 @@ int main() {
     for (int i = 0; i < 4; ++i) assert(queue.admit(&keys[i], "203.0.113.10", false, false, evicted) && !evicted);
     assert(!queue.admit(&keys[4], "203.0.113.10", false, false, evicted));
     assert(queue.admit(&keys[5], "203.0.113.11", false, false, evicted) && !evicted);
-    assert(queue.admit(&keys[6], "127.0.0.1", true, false, evicted) && !evicted);
-    assert(queue.admit(&keys[7], "127.0.0.2", true, false, evicted) && !evicted);
-    assert(isLoopbackPeer("127.0.0.2") && isLoopbackPeer("::1") && !isLoopbackPeer("203.0.113.10"));
+    for (int i = 0; i < 4; ++i) assert(queue.admit(&keys[6 + i], "127.0.0.1:untrusted", false, false, evicted) && !evicted);
+    assert(!queue.admit(&keys[10], "127.0.0.1:untrusted", false, false, evicted));
+    assert(queue.admit(&keys[11], "127.0.0.1", false, false, evicted) && !evicted);
+    assert(queue.admit(&keys[12], "127.0.0.1", true, false, evicted) && !evicted);
     assert(queue.release(&keys[0]));
     assert(queue.admit(&keys[4], "203.0.113.10", false, false, evicted) && !evicted);
     PreauthQueue proxied;

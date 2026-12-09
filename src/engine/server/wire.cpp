@@ -216,9 +216,6 @@ constexpr size_t max_pending_auth = 64;
 constexpr size_t max_pending_auth_per_peer = 4;
 constexpr size_t max_pending_auth_local = 16;
 }
-bool isLoopbackPeer(const std::string& ip) {
-  return ip.rfind("127.", 0) == 0 || ip == "::1" || ip.rfind("::ffff:127.", 0) == 0;
-}
 bool PreauthQueue::canAdmit(const std::string& peer, bool local_listener, bool proxy) const {
   if (local_listener) return local_ < max_pending_auth_local;
   if (!proxy) {
