@@ -44,7 +44,7 @@ cd /path/to/ext-apps/examples/basic-host
 npm install && npm run start
 ```
 
-Open `http://localhost:8081`, choose `open_desktop`, and call it with the viewer URL. Use `desktop_screenshot` afterwards to capture the same session.
+Open `http://localhost:8081`, choose `open_desktop`, and call it with the bare configured origin (`SCREEN_RELAY_ORIGIN`, without any `#join=` fragment). Use `desktop_screenshot` afterwards to capture the same session.
 
 The host serves its page from a loopback HTTP origin. The viewer uses a `watch` or `control` grant, so it connects without an `--allow-origin` entry. See [Browser origins](#browser-origins).
 
@@ -88,7 +88,7 @@ agent-desktop reads the accessibility tree, so it only sees apps that publish on
 
 The MCP app's viewer connects with a `watch` or `control` grant. A WebSocket that uses one of those grants accepts any `Origin`, including the MCP host's origin or `null`, so the viewer needs no `--allow-origin` entry. The MCP server sends the host token over HTTP and sends no `Origin` header, so its own requests pass as well.
 
-`--allow-origin` applies to the host token and an `owner` grant. Add the exact page origin when a browser page connects with either one, for example an embedded page that holds the host token or an owner link. Use an HTTPS origin for a page on a remote host, or a loopback HTTP origin such as `http://localhost:8081` for a page served on your machine.
+`--allow-origin` applies to the host token and a redeemed `owner` grant token. Add the exact page origin when a cross-origin browser page opens a WebSocket with either token (same-origin pages still redeem `#join=` links over HTTP first). Use an HTTPS origin for a page on a remote host, or a loopback HTTP origin such as `http://localhost:8081` for a page served on your machine.
 
 ```sh
 screen-relay up -d --bind 0.0.0.0 --public https://your-sandbox.vercel.run --allow-origin https://app.example.com

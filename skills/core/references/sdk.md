@@ -69,7 +69,11 @@ const origin = 'https://desktop.example.com';
 const client = createClient({ url: origin, token: process.env.SCREEN_RELAY_TOKEN });
 const grant = await client.grants.create('watch', { ttl: 900, label: 'alice' });
 console.log(`${origin}/#join=${grant.ticket}`);
+```
 
+List active grants or revoke one later when access should end:
+
+```js
 for (const item of await client.grants.list()) console.log(item.id, item.scope, item.redeemed);
 await client.grants.revoke(grant.id);
 ```

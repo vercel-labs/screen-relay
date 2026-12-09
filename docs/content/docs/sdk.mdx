@@ -183,16 +183,24 @@ An audio session from `connect({ audio: true })` exposes the same session method
 
 ## Grants
 
-A token-protected session exposes `client.grants` for viewer links. Each grant carries a single-use `#join=<ticket>` link.
+A token-protected session exposes `client.grants` for viewer links. Pass the host token from `screen-relay status --show-token`. Each grant carries a single-use `#join=<ticket>` link.
 
 ```ts
 import { createClient } from 'screen-relay';
 
-const desktop = createClient();
-const link = await desktop.grants.create('watch', { ttl: 600, label: 'alice' });
+const origin = 'https://desktop.example.com';
+const desktop = createClient({ url: origin, token: process.env.SCREEN_RELAY_TOKEN });
+const grant = await desktop.grants.create('watch', { ttl: 600, label: 'alice' });
+console.log(`${origin}/#join=${grant.ticket}`);
+```
+
+Inspect active grants or revoke them explicitly when access should end:
+
+```ts
 const active = await desktop.grants.list();
-await desktop.grants.revoke(link.id);
-const revoked = await desktop.grants.revokeAll();
+await desktop.grants.revoke(grant.id);
+// Or end every active grant at once:
+// const revoked = await desktop.grants.revokeAll();
 ```
 
 | Method | Result or action |
