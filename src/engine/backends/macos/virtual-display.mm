@@ -160,14 +160,14 @@ void clearOwnerLocked() {
 
 bool virtualDisplayAvailable() { return classesAvailable(); }
 
-uint32_t createLocked(const VirtualDisplaySpec& spec, std::string& error);
+uint32_t createLocked(const VirtualDisplaySpec& spec, std::string& error, uint32_t ignored_id = 0);
 
 uint32_t createVirtualDisplay(const VirtualDisplaySpec& spec, std::string& error) {
   std::lock_guard<std::mutex> lock(ownerMutex);
   return createLocked(spec, error);
 }
 
-uint32_t createLocked(const VirtualDisplaySpec& spec, std::string& error, uint32_t ignored_id = 0) {
+uint32_t createLocked(const VirtualDisplaySpec& spec, std::string& error, uint32_t ignored_id) {
   if (owned) {
     error = "This engine already owns a virtual display";
     return 0;

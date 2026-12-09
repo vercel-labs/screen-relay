@@ -6,6 +6,7 @@
 #import <Foundation/Foundation.h>
 #include <algorithm>
 #include <atomic>
+#include <cstdint>
 #include <cstring>
 #include <chrono>
 #include <condition_variable>
@@ -37,16 +38,33 @@ constexpr int max_in_flight_frames = 4;
 constexpr uint64_t max_clip_bytes = 256ull * 1024ull * 1024ull;
 constexpr uint64_t min_free_bytes = 2ull * 1024ull * 1024ull * 1024ull;
 
+enum class ClipState : uint8_t { recording, draining, complete, failed };
+
+/// The API state name for a clip; a draining clip still reports recording.
+const char* clipStateName(ClipState state) {
+  switch (state) {
+    case ClipState::complete: return "complete";
+    case ClipState::failed: return "failed";
+    case ClipState::recording:
+    case ClipState::draining: return "recording";
+  }
+  return "recording";
+}
+
 struct Clip {
-  std::string id, path, codec, state = "recording", error;
+  std::string id, path, codec, error;
   int width = 0, height = 0, duration_ms = 0, bitrate_bps = 0;
   std::atomic<int> tap{0};
   __strong RelayClip* relay = nil;
+  dispatch_source_t timer = nil;
   std::atomic<long long> frames{0}, dropped{0};
   std::atomic<int> in_flight{0};
-  std::atomic<bool> finishing{false};
   std::atomic<bool> remove_on_finish{false};
+  /// Guarded by registryMutex; a deleted clip is hidden from every route until its writer finishes.
+  bool deleted = false;
   std::mutex mutex;
+  /// Guarded by mutex; only finish() moves a clip out of recording.
+  ClipState state = ClipState::recording;
   std::chrono::steady_clock::time_point started = std::chrono::steady_clock::now();
   CMTime first_pts = kCMTimeInvalid;
   CMTime last_pts = kCMTimeInvalid;
@@ -87,14 +105,20 @@ size_t recordingClips() {
   }
   for (const auto& clip : all) {
     std::lock_guard<std::mutex> lock(clip->mutex);
-    if (clip->state == "recording") ++count;
+    if (clip->state == ClipState::recording || clip->state == ClipState::draining) ++count;
   }
   return count;
 }
 
 /// Records one crop of the shared capture into an MP4 through VideoToolbox.
 void deliver(const std::shared_ptr<Clip>& clip, const uint8_t* pixels, int stride, int width, int height, CMTime pts) {
-  if (clip->finishing.load()) return;
+  {
+    std::lock_guard<std::mutex> lock(clip->mutex);
+    if (clip->state != ClipState::recording) {
+      ++clip->dropped;
+      return;
+    }
+  }
   struct PendingFrame {
     std::shared_ptr<Clip> clip;
     CVPixelBufferRef buffer = nullptr;
@@ -143,28 +167,52 @@ void deliver(const std::shared_ptr<Clip>& clip, const uint8_t* pixels, int strid
       return;
     }
 
-    CMTime relative = kCMTimeInvalid;
-    {
-      std::lock_guard<std::mutex> lock(clip->mutex);
-      if (!CMTIME_IS_VALID(clip->first_pts)) clip->first_pts = pts;
-      if (!CMTIME_IS_VALID(clip->last_pts) || CMTimeCompare(pts, clip->last_pts) > 0) clip->last_pts = pts;
-      relative = CMTimeSubtract(pts, clip->first_pts);
-    }
     AVAssetWriterInputPixelBufferAdaptor* adaptor = clip->relay.adaptor;
+    std::lock_guard<std::mutex> lock(clip->mutex);
+    if (clip->state != ClipState::recording) {
+      ++clip->dropped;
+      return;
+    }
     dispatch_async(clip->relay.queue, ^{
-      if (!frame->clip->finishing.load() && CMTIME_IS_VALID(relative) && adaptor.assetWriterInput.readyForMoreMediaData &&
-          [adaptor appendPixelBuffer:frame->buffer withPresentationTime:relative]) {
-        ++frame->clip->frames;
-      } else {
-        ++frame->clip->dropped;
+      @autoreleasepool {
+        bool accepted = false;
+        {
+          std::lock_guard<std::mutex> lock(frame->clip->mutex);
+          accepted = frame->clip->state == ClipState::recording || frame->clip->state == ClipState::draining;
+        }
+        if (!accepted || !CMTIME_IS_VALID(pts) || !adaptor.assetWriterInput.readyForMoreMediaData) {
+          ++frame->clip->dropped;
+          return;
+        }
+        Clip* current = frame->clip.get();
+        if (!CMTIME_IS_VALID(current->first_pts)) current->first_pts = pts;
+        const CMTime relative = CMTimeSubtract(pts, current->first_pts);
+        if (!CMTIME_IS_VALID(relative) || CMTimeCompare(relative, kCMTimeZero) < 0 ||
+            (current->frames.load() > 0 && CMTimeCompare(relative, current->last_pts) <= 0)) {
+          ++current->dropped;
+          return;
+        }
+        if ([adaptor appendPixelBuffer:frame->buffer withPresentationTime:relative]) {
+          ++current->frames;
+          current->last_pts = relative;
+        } else {
+          ++current->dropped;
+        }
       }
     });
   }
 }
 
 void finish(const std::shared_ptr<Clip>& clip) {
-  bool expected = false;
-  if (!clip->finishing.compare_exchange_strong(expected, true)) return;
+  {
+    std::lock_guard<std::mutex> lock(clip->mutex);
+    if (clip->state != ClipState::recording) return;
+    clip->state = ClipState::draining;
+    if (clip->timer) {
+      dispatch_source_cancel(clip->timer);
+      clip->timer = nil;
+    }
+  }
   const int id = clip->tap.exchange(0);
   if (id) removeFrameTap(id);
   const std::shared_ptr<Clip> held = clip;
@@ -172,19 +220,13 @@ void finish(const std::shared_ptr<Clip>& clip) {
   AVAssetWriterInput* input = held->relay.input;
   dispatch_async(held->relay.queue, ^{
     @autoreleasepool {
-      if (held->frames.load() > 0) {
+      if (held->frames.load() > 0 && CMTIME_IS_VALID(held->first_pts) && CMTIME_IS_VALID(held->last_pts)) {
         CMTime end = kCMTimeInvalid;
-        {
-          std::lock_guard<std::mutex> lock(held->mutex);
-          if (CMTIME_IS_VALID(held->first_pts) && CMTIME_IS_VALID(held->last_pts)) {
-            const CMTime last = CMTimeSubtract(held->last_pts, held->first_pts);
-            const CMTime elapsed = CMTimeSubtract(CMClockGetTime(CMClockGetHostTimeClock()), held->first_pts);
-            const CMTime requested = CMTimeMake(held->duration_ms, 1000);
-            if (CMTIME_IS_VALID(elapsed)) {
-              const CMTime target = CMTimeCompare(elapsed, requested) < 0 ? elapsed : requested;
-              if (CMTimeCompare(target, last) > 0) end = target;
-            }
-          }
+        const CMTime elapsed = CMTimeSubtract(CMClockGetTime(CMClockGetHostTimeClock()), held->first_pts);
+        const CMTime requested = CMTimeMake(held->duration_ms, 1000);
+        if (CMTIME_IS_VALID(elapsed)) {
+          const CMTime target = CMTimeCompare(elapsed, requested) < 0 ? elapsed : requested;
+          if (CMTimeCompare(target, held->last_pts) > 0) end = target;
         }
         if (CMTIME_IS_VALID(end)) [writer endSessionAtSourceTime:end];
       }
@@ -195,16 +237,20 @@ void finish(const std::shared_ptr<Clip>& clip) {
           {
             std::lock_guard<std::mutex> lock(held->mutex);
             completed = writer.status == AVAssetWriterStatusCompleted;
-            if (completed) {
-              held->state = "complete";
-            } else {
-              held->state = "failed";
+            held->state = completed ? ClipState::complete : ClipState::failed;
+            if (!completed)
               held->error = writer.error ? writer.error.localizedDescription.UTF8String : "recording failed";
-            }
           }
           if (!completed || held->remove_on_finish.load()) {
             std::error_code removeError;
             std::filesystem::remove(held->path, removeError);
+          }
+          {
+            std::lock_guard<std::mutex> lock(registryMutex);
+            if (held->deleted) {
+              const auto found = clips.find(held->id);
+              if (found != clips.end() && found->second == held) clips.erase(found);
+            }
           }
           {
             std::lock_guard<std::mutex> lock(held->done_mutex);
@@ -336,10 +382,18 @@ std::string startClip(const ClipRequest& request, std::string& error) {
       return {};
     }
     clip->tap.store(tap_id);
-    // Finalize on schedule even when the desktop goes idle and no more frames arrive.
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, int64_t(request.duration_ms) * NSEC_PER_MSEC), relay.queue, ^{
-      finish(clip);
+    std::weak_ptr<Clip> deadline = clip;
+    dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, relay.queue);
+    dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, int64_t(request.duration_ms) * NSEC_PER_MSEC),
+                              DISPATCH_TIME_FOREVER, 0);
+    dispatch_source_set_event_handler(timer, ^{
+      if (auto current = deadline.lock()) finish(current);
     });
+    {
+      std::lock_guard<std::mutex> lock(clip->mutex);
+      clip->timer = timer;
+    }
+    dispatch_resume(timer);
     {
       std::lock_guard<std::mutex> lock(registryMutex);
       clips[id] = clip;
@@ -353,13 +407,13 @@ std::string clipStatusJson(const std::string& id) {
   {
     std::lock_guard<std::mutex> lock(registryMutex);
     const auto found = clips.find(id);
-    if (found == clips.end()) return {};
+    if (found == clips.end() || found->second->deleted) return {};
     clip = found->second;
   }
   std::string state, error;
   {
     std::lock_guard<std::mutex> lock(clip->mutex);
-    state = clip->state;
+    state = clipStateName(clip->state);
     error = clip->error;
   }
   const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() -
@@ -385,7 +439,7 @@ bool stopClip(const std::string& id, std::string& error) {
   {
     std::lock_guard<std::mutex> lock(registryMutex);
     const auto found = clips.find(id);
-    if (found == clips.end()) {
+    if (found == clips.end() || found->second->deleted) {
       error = "not_found";
       return false;
     }
@@ -400,33 +454,33 @@ std::string clipFilePath(const std::string& id) {
   {
     std::lock_guard<std::mutex> lock(registryMutex);
     const auto found = clips.find(id);
-    if (found == clips.end()) return {};
+    if (found == clips.end() || found->second->deleted) return {};
     clip = found->second;
   }
   std::lock_guard<std::mutex> lock(clip->mutex);
-  return clip->state == "complete" ? clip->path : std::string{};
+  return clip->state == ClipState::complete ? clip->path : std::string{};
 }
 
 bool deleteClip(const std::string& id) {
   std::shared_ptr<Clip> clip;
+  ClipState state = ClipState::recording;
   {
     std::lock_guard<std::mutex> lock(registryMutex);
     const auto found = clips.find(id);
-    if (found == clips.end()) return false;
+    if (found == clips.end() || found->second->deleted) return false;
     clip = found->second;
-    clips.erase(found);
+    clip->deleted = true;
+    clip->remove_on_finish = true;
+    std::lock_guard<std::mutex> clipLock(clip->mutex);
+    state = clip->state;
+    if (state == ClipState::complete || state == ClipState::failed) clips.erase(found);
   }
-  clip->remove_on_finish = true;
-  finish(clip);
-  bool settled = false;
-  {
-    std::lock_guard<std::mutex> lock(clip->mutex);
-    settled = clip->state != "recording";
-  }
-  if (settled) {
+  if (state == ClipState::complete || state == ClipState::failed) {
     std::error_code error;
     std::filesystem::remove(clip->path, error);
+    return true;
   }
+  finish(clip);
   return true;
 }
 

@@ -400,6 +400,50 @@ int main() {
     mixed_hub.stop();
   }
 
+  {
+    auto rec_src = std::make_shared<FakeSourceState>();
+    std::atomic<int> starts{0};
+    StreamHub rec_hub(CaptureSettings{60, 1000000, 8000000, 40000000, "auto"},
+                      [rec_src, &starts]() -> std::unique_ptr<CaptureSource> {
+                        if (starts++ == 1) return nullptr;
+                        return std::make_unique<FakeSource>(rec_src);
+                      },
+                      [] {});
+    rec_hub.setRecoveryMode(true, false);
+    std::string rec_err;
+    require(rec_hub.start(rec_err), "recovery hub start failed");
+    auto first_viewer = rec_hub.attach(SubscriberRole::controller, 90, false);
+    ViewerPacket p1;
+    require(waitPacket(rec_hub, first_viewer, p1), "first recovery viewer did not receive initial IDR");
+    require(rec_hub.markSent(first_viewer, p1.sequence, nowUs()), "markSent first recovery viewer failed");
+    require(rec_hub.acknowledge(first_viewer, 90, p1.sequence, nowUs(), 0), "ack first recovery viewer failed");
+    rec_err.clear();
+    require(!rec_hub.restart(rec_err) && !rec_err.empty(), "expected first restart to fail");
+    require(!rec_hub.timedOut(first_viewer, nowUs() + FlowControl::timeout_us + 1000),
+            "recoverable error must not time out an active viewer during recovery");
+    rec_hub.detach(first_viewer->id);
+    auto reconnected = rec_hub.attach(SubscriberRole::controller, 91, false);
+    require(reconnected != nullptr, "viewer must be able to reconnect while capture is failed");
+    require(!rec_hub.timedOut(reconnected, nowUs() + FlowControl::timeout_us + 1000),
+            "reconnected viewer must not time out awaiting IDR during active recovery");
+    unsigned w = 0;
+    uint64_t deadline = 0;
+    uint32_t lowat = 0;
+    const uint64_t later = nowUs() + FlowControl::timeout_us + 1000;
+    rec_hub.updateFlow(reconnected, later, std::nullopt, w, deadline, lowat);
+    require(deadline > later, "awaiting_idr deadline must not fire early while recovery is active");
+    rec_err.clear();
+    require(rec_hub.restart(rec_err), "second recovery restart failed");
+    rec_src->shade = 210;
+    rec_src->damage();
+    ViewerPacket p2;
+    require(waitPacket(rec_hub, reconnected, p2), "reconnected viewer did not receive IDR after recovery");
+    require(p2.frame && p2.frame->keyframe, "reconnected viewer first frame after recovery must be IDR");
+    rec_hub.setRecoveryExhausted(true);
+    rec_hub.detach(reconnected->id);
+    rec_hub.stop();
+  }
+
   hub.stop();
   require(hub.state() == HubState::stopped, "stopped hub must report stopped");
   std::puts("stream hub state machine checks passed");
