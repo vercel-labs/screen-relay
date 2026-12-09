@@ -38,7 +38,9 @@ struct Resources {
             "unsupported screenshot frame");
     std::vector<uint8_t> cropped;
     FrameView view = image;
-    if (!rect.empty()) {
+    const bool whole_frame = rect.empty() || (rect.x == 0 && rect.y == 0 && rect.width == image.width &&
+                                              rect.height == image.height);
+    if (!whole_frame) {
       require(validCrop(rect, image.width, image.height), "region is outside the captured frame");
       cropped = cropBgra(image.data, size_t(image.stride), rect);
       view = FrameView{cropped.data(), rect.width * 4, rect.width, rect.height, image.format};

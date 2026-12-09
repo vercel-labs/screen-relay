@@ -11,8 +11,9 @@ namespace relay {
  * the whole frame. With any of them, all four are required, units defaults to px, and the region must be
  * inside the frame with a non-zero, even size.
  */
-inline bool parseRegionQuery(const std::vector<std::pair<std::string, std::string>>& args, double scale,
-                             int frame_width, int frame_height, CropRect& rect, std::string& error) {
+inline bool parseRegionQuery(const std::vector<std::pair<std::string, std::string>>& args, double scale_x,
+                             double scale_y, int frame_width, int frame_height, CropRect& rect,
+                             std::string& error) {
   const auto find = [&](const char* name) -> const std::string* {
     for (const auto& arg : args)
       if (arg.first == name) return &arg.second;
@@ -48,7 +49,7 @@ inline bool parseRegionQuery(const std::vector<std::pair<std::string, std::strin
   const std::string* units = find("units");
   const std::string unit = units ? *units : "px";
   if (unit == "pt") {
-    rect = pointsToPixels(left, top, width, height, scale);
+    rect = pointsToPixels(left, top, width, height, scale_x, scale_y);
   } else if (unit == "px") {
     rect = {left, top, width, height};
   } else {

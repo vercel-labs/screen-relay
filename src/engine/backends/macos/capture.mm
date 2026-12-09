@@ -144,6 +144,14 @@ class PixelLock {
   CVPixelBufferRef buffer;
 };
 
+/// Releases a retained CVPixelBufferRef when it leaves scope.
+struct BufferRelease {
+  CVPixelBufferRef buf = nullptr;
+  ~BufferRelease() {
+    if (buf) CVPixelBufferRelease(buf);
+  }
+};
+
 class MacCapture;
 }
 
@@ -706,16 +714,15 @@ void CaptureState::frame(CMSampleBufferRef sample) {
   for (const auto& rect : rects)
     if (rect.x == 0 && rect.y == 0 && rect.width == display.width && rect.height == display.height) full = true;
   CVPixelBufferRetain(buffer);
-  CVPixelBufferRef previous = nullptr;
+  BufferRelease frameGuard{buffer};
+  BufferRelease previousGuard;
   std::vector<TapEntry> active;
   {
     std::lock_guard<std::mutex> lock(mutex);
-    if (!failure.empty()) {
-      CVPixelBufferRelease(buffer);
-      return;
-    }
-    previous = latest_buffer;
+    if (!failure.empty()) return;
+    previousGuard.buf = latest_buffer;
     latest_buffer = buffer;
+    frameGuard.buf = nullptr;
     full = full || !haveFrame;
     if (full) rects = {{0, 0, display.width, display.height}};
     haveFrame = true;
@@ -723,25 +730,27 @@ void CaptureState::frame(CMSampleBufferRef sample) {
     for (auto* source : sources) source->damaged(rects, full);
     active = taps;
   }
-  if (previous) CVPixelBufferRelease(previous);
   if (!active.empty()) {
-    PixelLock pixelsLock(buffer);
-    const auto* pixels = static_cast<const uint8_t*>(CVPixelBufferGetBaseAddress(buffer));
-    const size_t stride = CVPixelBufferGetBytesPerRow(buffer);
-    if (pixels && stride >= size_t(display.width) * 4) {
-      const CMTime pts = CMSampleBufferGetPresentationTimeStamp(sample);
-      for (const auto& tap : active) {
-        const TapRect& rect = tap.rect;
-        if (rect.x < 0 || rect.y < 0 || rect.width <= 0 || rect.height <= 0 || rect.x + rect.width > display.width ||
-            rect.y + rect.height > display.height)
-          continue;
-        try {
-          tap.callback(pixels + size_t(rect.y) * stride + size_t(rect.x) * 4, int(stride), rect.width, rect.height, pts);
-        } catch (...) {
+    try {
+      PixelLock pixelsLock(buffer);
+      const auto* pixels = static_cast<const uint8_t*>(CVPixelBufferGetBaseAddress(buffer));
+      const size_t stride = CVPixelBufferGetBytesPerRow(buffer);
+      if (pixels && stride >= size_t(display.width) * 4) {
+        const CMTime pts = CMSampleBufferGetPresentationTimeStamp(sample);
+        for (const auto& tap : active) {
+          const TapRect& rect = tap.rect;
+          if (rect.x < 0 || rect.y < 0 || rect.width <= 0 || rect.height <= 0 || rect.x + rect.width > display.width ||
+              rect.y + rect.height > display.height)
+            continue;
+          try {
+            tap.callback(pixels + size_t(rect.y) * stride + size_t(rect.x) * 4, int(stride), rect.width, rect.height, pts);
+          } catch (...) {
+          }
         }
       }
+      pixelsLock.unlock();
+    } catch (...) {
     }
-    pixelsLock.unlock();
   }
 }
 
@@ -823,13 +832,34 @@ int addFrameTap(TapRect rect, FrameTap tap) {
     std::lock_guard<std::mutex> lock(tapStateMutex);
     tapState = state;
   }
-  std::lock_guard<std::mutex> lock(state->mutex);
-  if (rect.width <= 0 || rect.height <= 0 || rect.x < 0 || rect.y < 0 || rect.x + rect.width > state->display.width ||
-      rect.y + rect.height > state->display.height)
-    return 0;
-  static std::atomic<int> next{1};
-  const int id = next++;
-  state->taps.push_back({id, rect, std::move(tap)});
+  CVPixelBufferRef seed = nullptr;
+  FrameTap seedTap;
+  int id = 0;
+  {
+    std::lock_guard<std::mutex> lock(state->mutex);
+    if (rect.width <= 0 || rect.height <= 0 || rect.x < 0 || rect.y < 0 ||
+        rect.x + rect.width > state->display.width || rect.y + rect.height > state->display.height)
+      return 0;
+    static std::atomic<int> next{1};
+    id = next++;
+    seedTap = tap;
+    state->taps.push_back({id, rect, std::move(tap)});
+    if (state->failure.empty() && state->latest_buffer) seed = CVPixelBufferRetain(state->latest_buffer);
+  }
+  if (!seed) return id;
+  @autoreleasepool {
+    try {
+      PixelLock pixelsLock(seed);
+      const auto* pixels = static_cast<const uint8_t*>(CVPixelBufferGetBaseAddress(seed));
+      const size_t stride = CVPixelBufferGetBytesPerRow(seed);
+      if (pixels && stride >= size_t(rect.width) * 4) {
+        const CMTime pts = CMClockGetTime(CMClockGetHostTimeClock());
+        seedTap(pixels + size_t(rect.y) * stride + size_t(rect.x) * 4, int(stride), rect.width, rect.height, pts);
+      }
+    } catch (...) {
+    }
+  }
+  CVPixelBufferRelease(seed);
   return id;
 }
 

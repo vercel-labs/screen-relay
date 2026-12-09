@@ -71,12 +71,12 @@ std::vector<Window> windowsOnDisplay(const Display& display, uint32_t wanted = 0
 }
 
 /// A window's rectangle relative to the display, in frame pixels, clipped to the frame and aligned to even pixels.
-CropRect windowPixels(const Display& display, const CGRect& bounds, double scale, int frame_width,
-                      int frame_height) {
-  const int left = int(std::lround((bounds.origin.x - display.bounds.origin.x) * scale));
-  const int top = int(std::lround((bounds.origin.y - display.bounds.origin.y) * scale));
-  const int right = int(std::lround((CGRectGetMaxX(bounds) - display.bounds.origin.x) * scale));
-  const int bottom = int(std::lround((CGRectGetMaxY(bounds) - display.bounds.origin.y) * scale));
+CropRect windowPixels(const Display& display, const CGRect& bounds, double scale_x, double scale_y,
+                      int frame_width, int frame_height) {
+  const int left = int(std::lround((bounds.origin.x - display.bounds.origin.x) * scale_x));
+  const int top = int(std::lround((bounds.origin.y - display.bounds.origin.y) * scale_y));
+  const int right = int(std::lround((CGRectGetMaxX(bounds) - display.bounds.origin.x) * scale_x));
+  const int bottom = int(std::lround((CGRectGetMaxY(bounds) - display.bounds.origin.y) * scale_y));
   const int x0 = std::max(0, std::min(frame_width, left));
   const int y0 = std::max(0, std::min(frame_height, top));
   const int x1 = std::max(0, std::min(frame_width, right));
@@ -91,13 +91,13 @@ std::string jsonNumber(double value) {
 }
 }  // namespace
 
-std::string windowsJson(double point_scale) {
+std::string windowsJson(double scale_x, double scale_y) {
   std::string json = "[";
   @autoreleasepool {
     const Display display = findDisplay();
     bool first = true;
     for (const auto& window : windowsOnDisplay(display)) {
-      const CropRect px = windowPixels(display, window.bounds, point_scale, display.width, display.height);
+      const CropRect px = windowPixels(display, window.bounds, scale_x, scale_y, display.width, display.height);
       if (px.empty()) continue;
       if (!first) json += ',';
       first = false;
@@ -115,12 +115,12 @@ std::string windowsJson(double point_scale) {
   return json + "]";
 }
 
-bool windowRect(uint32_t window_id, double point_scale, int frame_width, int frame_height, int& x, int& y, int& width,
-                int& height) {
+bool windowRect(uint32_t window_id, double scale_x, double scale_y, int frame_width, int frame_height, int& x, int& y,
+                int& width, int& height) {
   @autoreleasepool {
     const Display display = findDisplay();
     for (const auto& window : windowsOnDisplay(display, window_id)) {
-      const CropRect px = windowPixels(display, window.bounds, point_scale, frame_width, frame_height);
+      const CropRect px = windowPixels(display, window.bounds, scale_x, scale_y, frame_width, frame_height);
       if (px.empty()) return false;
       x = px.x;
       y = px.y;

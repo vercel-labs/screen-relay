@@ -43,9 +43,9 @@ bool initializeNativeBackend(NativeOptions& options);
 std::unique_ptr<CaptureSource> makeCaptureSource();
 std::unique_ptr<InputBackend> makeInputBackend();
 std::unique_ptr<ClipboardBackend> makeClipboard(ClipboardChanged changed);
-std::string windowsJson(double point_scale);
-bool windowRect(uint32_t window_id, double point_scale, int frame_width, int frame_height, int& x, int& y, int& width,
-                int& height);
+std::string windowsJson(double scale_x, double scale_y);
+bool windowRect(uint32_t window_id, double scale_x, double scale_y, int frame_width, int frame_height, int& x, int& y,
+                int& width, int& height);
 std::string startClip(const ClipRequest& request, std::string& error);
 std::string clipStatusJson(const std::string& id);
 bool stopClip(const std::string& id, std::string& error);

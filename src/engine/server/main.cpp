@@ -44,7 +44,8 @@ int main(int argc, char** argv) {
   native.virtual_spec.scale = int(config.virtual_scale);
   native.virtual_spec.main = config.virtual_display_main;
   if (!backend.initialize(native)) { std::cerr << "Native backend initialization failed\n"; return 1; }
-  config.point_scale = native.point_scale;
+  config.point_scale_x = native.point_scale_x;
+  config.point_scale_y = native.point_scale_y;
   if (config.check) return 0;
   std::signal(SIGINT, signalStop); std::signal(SIGTERM, signalStop);
   relay::Server s(config);
