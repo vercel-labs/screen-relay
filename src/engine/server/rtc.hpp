@@ -18,6 +18,9 @@ enum class RtcState : uint8_t { idle, gathering, connecting, connected, closing,
 
 /** Returns a stable lowercase name for an RtcState value. */
 const char* rtcStateName(RtcState state);
+constexpr uint64_t rtc_connect_timeout_ms = 15000;
+/** True when an RTC session stayed in connecting past the connection deadline. */
+bool rtcConnectingTimedOut(RtcState state, uint64_t elapsed_ms);
 
 /** Explicit lifecycle of one WebRTC offer's answer. */
 enum class RtcAnswerState : uint8_t { idle, pending, answered, failed };
