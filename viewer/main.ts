@@ -47,7 +47,7 @@ interface EmbeddedStream {
 }
 const embeddedStream = (window as any).__RELAY_EMBED__ as EmbeddedStream | undefined;
 const SESSION_KEY = 'relay.session';
-let accessToken = '', access: Access = 'owner', pendingJoin = '', startupError = '';
+let accessToken = '', access: Access = 'owner', pendingJoin = '', startupError = '', credentialGeneration = 0;
 const trustedPage = Boolean(embeddedStream) || location.protocol === 'https:' || isLoopback(location.hostname);
 function loadSession(): { token: string; scope: Access } | null {
   if (embeddedStream || !trustedPage) return null;
@@ -71,10 +71,16 @@ function clearSession() {
   try { (globalThis as any).sessionStorage?.removeItem(SESSION_KEY); } catch {}
 }
 /** Parses a pasted viewer URL, #join=/#token= fragment, or raw 64-character hex credential. */
-function parseCredentialInput(raw: string): { kind: 'empty' | 'invalid' } | { kind: 'join' | 'token'; secret: string } {
+function parseAccessScope(value: string | null): Access {
+  return value === 'watch' ? 'watch' : value === 'control' ? 'control' : 'owner';
+}
+function parseCredentialInput(raw: string):
+  | { kind: 'empty' | 'invalid' }
+  | { kind: 'join'; secret: string }
+  | { kind: 'token'; secret: string; scope: Access } {
   const value = raw.trim();
   if (!value) return { kind: 'empty' };
-  if (validToken(value)) return { kind: 'token', secret: value };
+  if (validToken(value)) return { kind: 'token', secret: value, scope: 'owner' };
   let fragment = '';
   const hashIndex = value.indexOf('#');
   if (hashIndex >= 0) fragment = value.slice(hashIndex + 1);
@@ -84,18 +90,19 @@ function parseCredentialInput(raw: string): { kind: 'empty' | 'invalid' } | { ki
     const join = params.get('join');
     if (join !== null) return validToken(join) ? { kind: 'join', secret: join } : { kind: 'invalid' };
     const token = params.get('token');
-    if (token !== null) return validToken(token) ? { kind: 'token', secret: token } : { kind: 'invalid' };
+    if (token !== null) return validToken(token) ? { kind: 'token', secret: token, scope: parseAccessScope(params.get('scope')) } : { kind: 'invalid' };
   }
   return { kind: 'invalid' };
 }
 if (embeddedStream) {
-  access = embeddedStream.scope === 'watch' || embeddedStream.scope === 'control' ? embeddedStream.scope : 'owner';
+  access = parseAccessScope(embeddedStream.scope);
   if (validToken(embeddedStream.token ?? '')) accessToken = embeddedStream.token!;
 } else {
   const params = new URLSearchParams(location.hash.slice(1));
   const fragmentJoin = params.get('join');
   const fragmentToken = params.get('token');
   if (fragmentJoin !== null || fragmentToken !== null) {
+    clearSession();
     history.replaceState(null, '', location.pathname + location.search);
   }
   if (fragmentJoin !== null) {
@@ -103,8 +110,9 @@ if (embeddedStream) {
     else startupError = 'Use a valid viewer link over HTTPS or a localhost tunnel';
   } else if (fragmentToken !== null) {
     if (validToken(fragmentToken) && trustedPage) {
+      access = parseAccessScope(params.get('scope'));
       accessToken = (document.querySelector('#access-token') as HTMLInputElement).value = fragmentToken;
-      saveSession(fragmentToken, 'owner');
+      saveSession(fragmentToken, access);
     }
   } else {
     const saved = loadSession();
@@ -1707,18 +1715,23 @@ function watchMicPermission() {
     status.onchange = apply;
   }, () => {});
 }
-/** Closes the stream while the tab is hidden, the behavior for a tab with no audio worth keeping. */
-function pauseHidden() {
+/** Tears down active WebSocket, WebRTC, and background probe transports and cancels pending reconnect timers. */
+function stopStream(reason: string) {
   release();
   epoch++;
   retireDecoded();
   if (socket) socket.close();
-  abandonProbe('the page was hidden');
+  abandonProbe(reason);
   endRtc();
   reset();
   clearTimeout(retryTimer);
+  clearTimeout(deadline);
   resetAudioStream();
   dispatchAudio({ type: 'link', link: 'closed' });
+}
+/** Closes the stream while the tab is hidden, the behavior for a tab with no audio worth keeping. */
+function pauseHidden() {
+  stopStream('the page was hidden');
   if (reconnectMode === 'automatic') setStatus('Paused while hidden');
 }
 (window as any).__relayAudio = () => ({ model: audio, worklet: workletState });
@@ -2369,6 +2382,8 @@ panels.keys.addEventListener('click', (e) => {
   focusSurface();
 });
 function replaceAccess(value: string, next: Access) {
+  credentialGeneration++;
+  stopStream('switching credentials');
   clipboardAvailable = false;
   accessToken = value;
   access = next;
@@ -2379,13 +2394,18 @@ function replaceAccess(value: string, next: Access) {
   retry = 0;
   dispatchAudio({ type: 'session-reset' });
   applyControl();
+  if (document.hidden && !embeddedStream) {
+    setStatus('Paused while hidden');
+    return;
+  }
   connect();
 }
 async function redeemJoin(ticket: string) {
-  const current = ++epoch;
-  clearTimeout(retryTimer);
-  clearTimeout(deadline);
-  socket?.close();
+  const attempt = ++credentialGeneration;
+  clearSession();
+  stopStream('redeeming join link');
+  accessToken = '';
+  clipboardAvailable = false;
   reconnectMode = 'grant-ended';
   setStatus('Opening viewer link…');
   try {
@@ -2393,18 +2413,18 @@ async function redeemJoin(ticket: string) {
       method: 'POST', cache: 'no-store', redirect: 'error',
       headers: { Authorization: `Bearer ${ticket}` },
     });
-    if (current !== epoch) return;
+    if (attempt !== credentialGeneration) return;
     if (!response.ok) throw new Error('Viewer link expired or already used');
     const body = await response.json();
     const scope = body?.scope;
     if (!validToken(body?.token ?? '') || (scope !== 'owner' && scope !== 'watch' && scope !== 'control')) {
       throw new Error('Viewer link response was invalid');
     }
-    if (current !== epoch) return;
+    if (attempt !== credentialGeneration) return;
     saveSession(body.token, scope);
     replaceAccess(body.token, scope);
   } catch (error: any) {
-    if (current !== epoch) return;
+    if (attempt !== credentialGeneration) return;
     clearSession();
     reconnectMode = 'grant-ended';
     setStatus(error?.message || 'Viewer link expired or already used');
@@ -2433,8 +2453,8 @@ panels.connection.addEventListener('submit', (e) => {
     replaceAccess('', 'owner');
     return;
   }
-  saveSession(parsed.secret, 'owner');
-  replaceAccess(parsed.secret, 'owner');
+  saveSession(parsed.secret, parsed.scope);
+  replaceAccess(parsed.secret, parsed.scope);
 });
 audioMute.addEventListener('click', () => dispatchAudio({ type: 'output', choice: audioView(audio).output.muted === 'muted' ? 'on' : 'muted' }));
 audioVolume.addEventListener('input', () => changeAudioSettings({ volume: Number(audioVolume.value) / 100 }));
