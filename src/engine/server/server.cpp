@@ -1553,6 +1553,7 @@ int serve(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t le
       response->auth_len = 0;
       response->local_preauth = false;
       response->admin_only = on_admin;
+      response->saw_first_message = false;
       response->target = parsed;
       if (!s->config.token.empty()) {
         const std::string peer = peerAddress(wsi);
@@ -1594,7 +1595,9 @@ int serve(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t le
       if (response && response->awaiting_auth) {
         if (!lws_frame_is_binary(wsi) || len > auth_frame_size - response->auth_len) {
           clearPreauth(s, wsi, response);
-          return -1;
+          lws_set_timer_usecs(wsi, LWS_SET_TIMER_USEC_CANCEL);
+          s->evict(wsi, LWS_CLOSE_STATUS_POLICY_VIOLATION, "unauthorized");
+          return 0;
         }
         std::memcpy(response->auth_buf + response->auth_len, in, len);
         response->auth_len += len;
@@ -1650,8 +1653,19 @@ int serve(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t le
       auto& received = slot ? slot->sub->received : s->control_received;
       if (!lws_frame_is_binary(wsi) || len > 65536 - received.size()) return -1;
       received.insert(received.end(), static_cast<uint8_t*>(in), static_cast<uint8_t*>(in) + len);
-      if (received.size() > (slot ? inboundLimit(slot->sub->audio_format) : 36)) return -1;
+      const size_t normal_limit = slot ? inboundLimit(slot->sub->audio_format) : size_t(36);
+      const bool allow_auth = s->config.token.empty() && response && !response->saw_first_message;
+      if (received.size() > std::max(normal_limit, allow_auth ? auth_frame_size : size_t(0))) return -1;
       if (lws_is_final_fragment(wsi) && !lws_remaining_packet_payload(wsi)) {
+        if (response) response->saw_first_message = true;
+        if (allow_auth) {
+          std::string ignored;
+          if (parseAuthToken(received.data(), received.size(), ignored)) {
+            received.clear();
+            return 0;
+          }
+          if (received.size() > normal_limit) return -1;
+        }
         if (!(slot ? s->streamMessage(*slot) : s->controlMessage())) return -1;
         received.clear();
       }
@@ -1894,7 +1908,10 @@ int serve(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t le
     }
     case LWS_CALLBACK_TIMER:
       if (s->closing.erase(wsi)) return -1;
-      if (clearPreauth(s, wsi, static_cast<HttpResponse*>(user))) return -1;
+      if (clearPreauth(s, wsi, static_cast<HttpResponse*>(user))) {
+        s->evict(wsi, LWS_CLOSE_STATUS_POLICY_VIOLATION, "unauthorized");
+        return 0;
+      }
       if (s->screenshot_client == wsi) { closeScreenshot(s, wsi, static_cast<HttpResponse*>(user)); return -1; }
 #ifdef RELAY_RTC
       if (auto* response = static_cast<HttpResponse*>(user); response && response->rtc_offer) {
