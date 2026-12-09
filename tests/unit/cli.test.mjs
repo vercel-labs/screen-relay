@@ -1135,6 +1135,47 @@ test('rotate swaps the token file atomically and restores it when the admin endp
     status = 500;
     await assert.rejects(cmdRotate({ command: 'rotate', json: true, name: 'rotate' }), { reason: 'component_failed' });
     assert.equal(readFileSync(tokenFile, 'utf8'), `${oldToken}\n`);
+
+    let activeToken = oldToken;
+    let activeGrants = [{ id: '1', scope: 'owner', expires_in: 3600, redeemed: true }];
+    const dropServer = createHttpServer(async (request, response) => {
+      for await (const chunk of request);
+      if (request.method === 'POST' && request.url === '/token') {
+        activeToken = readFileSync(tokenFile, 'utf8').trim();
+        activeGrants = [];
+        request.socket.destroy();
+        return;
+      }
+      if (request.headers.authorization !== `Bearer ${activeToken}`) {
+        response.writeHead(401, { 'content-type': 'application/json' });
+        response.end('{"error":"unauthorized"}');
+        return;
+      }
+      response.writeHead(200, { 'content-type': 'application/json' });
+      response.end(JSON.stringify(request.url === '/grants' ? { grants: activeGrants } : { version: 1 }));
+    });
+    dropServer.listen(0, '127.0.0.1');
+    try {
+      await new Promise((resolve) => dropServer.once('listening', resolve));
+      const dropPort = dropServer.address().port;
+      writeFileSync(tokenFile, `${oldToken}\n`);
+      writeFileSync(join(sessionDir, 'session.json'), JSON.stringify({
+        state: 'ready', supervisor: identity(process.pid), tokenFile, adminPort: dropPort, localUrl: `http://127.0.0.1:${dropPort}`,
+      }));
+      let captured = '';
+      const originalWrite = process.stdout.write.bind(process.stdout);
+      process.stdout.write = (chunk) => { captured += String(chunk); return true; };
+      try {
+        assert.equal(await cmdRotate({ command: 'rotate', json: true, name: 'rotate' }), 0);
+      } finally {
+        process.stdout.write = originalWrite;
+      }
+      assert.deepEqual(JSON.parse(captured), { rotated: true, revoked_grants: 1, outcome: 'rotated' });
+      assert.equal(readFileSync(tokenFile, 'utf8').trim(), activeToken);
+    } finally {
+      dropServer.closeAllConnections();
+      dropServer.close();
+    }
   } finally {
     server.closeAllConnections();
     server.close();

@@ -34,6 +34,10 @@ test('SDK grants create, list, and revoke call the documented endpoints', async 
     if (request.method === 'POST' && parsed.pathname.startsWith('/grants/')) {
       const scope = parsed.pathname.split('/').pop();
       const label = parsed.searchParams.get('label');
+      if (label === 'full') {
+        response.statusCode = 503;
+        return response.end(JSON.stringify({ error: 'grant_limit' }));
+      }
       return response.end(JSON.stringify({ id: scope === 'owner' ? '3' : scope === 'control' ? '2' : '1', scope, ticket,
         ticket_expires_in: 600, expires_in: scope === 'owner' ? 43200 : 3600, ...(label ? { label } : {}) }));
     }
@@ -55,6 +59,10 @@ test('SDK grants create, list, and revoke call the documented endpoints', async 
     });
     assert.equal((await client.grants.create('control')).scope, 'control');
     assert.equal((await client.grants.create('owner')).expires_in, 43200);
+    await assert.rejects(() => client.grants.create('watch', { label: 'full' }), {
+      reason: 'busy',
+      message: 'The engine already has the maximum number of active grants.',
+    });
     assert.deepEqual(await client.grants.list(), [{ id: '1', scope: 'watch', expires_in: 600, redeemed: false, label: 'alice' }]);
     await client.grants.revoke('2');
     assert.equal(await client.grants.revokeAll(), 4);
@@ -62,6 +70,7 @@ test('SDK grants create, list, and revoke call the documented endpoints', async 
       ['POST', '/grants/watch?ttl=600&label=alice', `Bearer ${token}`],
       ['POST', '/grants/control', `Bearer ${token}`],
       ['POST', '/grants/owner', `Bearer ${token}`],
+      ['POST', '/grants/watch?label=full', `Bearer ${token}`],
       ['GET', '/grants', `Bearer ${token}`],
       ['DELETE', '/grants/2', `Bearer ${token}`],
       ['DELETE', '/grants', `Bearer ${token}`],

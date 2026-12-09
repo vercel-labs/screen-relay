@@ -387,10 +387,27 @@ export async function cmdRotate(args: Args): Promise<number> {
     const oldToken = readFileSync(tokenFile, 'utf8').trim();
     const nextToken = randomBytes(32).toString('hex');
     const revokeAll = Boolean(args['revoke-all']);
+    const localOptions = (token: string) => ({
+      url: String(session.localUrl), token, certificate: session.tlsCert ?? undefined,
+      connect: connectHost(session.bind) ?? undefined, timeout: 3000,
+    });
+    let beforeGrants: number | undefined;
+    if (typeof session.localUrl === 'string' && session.localUrl) {
+      try { beforeGrants = (await createClient(localOptions(oldToken)).grants.list()).length; } catch {}
+    }
     swapPrivateFile(tokenFile, `${nextToken}\n`);
     const requestSignal = args.signal
       ? AbortSignal.any([args.signal, AbortSignal.timeout(10000)])
       : AbortSignal.timeout(10000);
+    const reportRotated = (revoked: number) => {
+      const lines = [
+        receipt('Rotated', `session token for "${args.name}"`, args),
+        row('Revoked grants', count(revoked, 'grant'), args),
+        nextStep('Mint a fresh owner link', sessionCommand('link', args.name), args),
+      ];
+      emit(args, { rotated: true, revoked_grants: revoked, outcome: 'rotated' }, lines.join('\n'), {});
+      return 0;
+    };
     try {
       const query = revokeAll ? '?revoke_grants=1' : '';
       const response = await fetch(`http://127.0.0.1:${adminPort}/token${query}`, {
@@ -408,32 +425,21 @@ export async function cmdRotate(args: Args): Promise<number> {
         throw new Failure('component_failed', `Token rotation failed (${detail})`, 'Check `screen-relay logs engine`.');
       }
       const result = await response.json() as { rotated?: boolean; revoked_grants?: number };
-      const revoked = typeof result.revoked_grants === 'number' ? result.revoked_grants : 0;
-      const lines = [
-        receipt('Rotated', `session token for "${args.name}"`, args),
-        row('Revoked grants', count(revoked, 'grant'), args),
-        nextStep('Mint a fresh owner link', sessionCommand('link', args.name), args),
-      ];
-      emit(args, { rotated: true, revoked_grants: revoked, outcome: 'rotated' }, lines.join('\n'), {});
-      return 0;
+      return reportRotated(typeof result.revoked_grants === 'number' ? result.revoked_grants : 0);
     } catch (error) {
       let committed = false;
+      let afterGrants: number | undefined;
       if (typeof session.localUrl === 'string' && session.localUrl) {
         try {
-          await createClient({
-            url: session.localUrl, token: nextToken, certificate: session.tlsCert ?? undefined,
-            connect: connectHost(session.bind) ?? undefined, timeout: 3000,
-          }).capabilities();
+          const probe = createClient(localOptions(nextToken));
+          await probe.capabilities();
           committed = true;
+          try { afterGrants = (await probe.grants.list()).length; } catch {}
         } catch {}
       }
       if (committed) {
-        const lines = [
-          receipt('Rotated', `session token for "${args.name}"`, args),
-          nextStep('Mint a fresh owner link', sessionCommand('link', args.name), args),
-        ];
-        emit(args, { rotated: true, outcome: 'rotated' }, lines.join('\n'), {});
-        return 0;
+        const revoked = beforeGrants !== undefined && afterGrants !== undefined ? Math.max(0, beforeGrants - afterGrants) : 0;
+        return reportRotated(revoked);
       }
       try { swapPrivateFile(tokenFile, `${oldToken}\n`); } catch {}
       if (error instanceof Failure) throw error;
