@@ -1,8 +1,5 @@
 #include "server.hpp"
 #include "backend.hpp"
-#ifdef RELAY_BACKEND_macos
-#include "backends/macos/clip-recorder.hpp"
-#endif
 #include <csignal>
 #include <iostream>
 #include <unistd.h>
@@ -89,9 +86,13 @@ int main(int argc, char** argv) {
     }
     s.expireGrants();
   }
-#ifdef RELAY_BACKEND_macos
-  relay::macos::stopAllClips();
-#endif
+  if (backend.clips && backend.clips->stopAll) {
+    try {
+      backend.clips->stopAll();
+    } catch (const std::exception& error) {
+      std::cerr << "Stopping clips failed: " << error.what() << '\n';
+    }
+  }
   s.end(); s.streams[0]->capture.stop(); s.screenshot.stop(); s.clipboard.stop(); s.input.reset();
   const auto stats=s.streams[0]->capture.stats();
   std::cerr << "capture_stats captures=" << stats.captures << " encoded=" << stats.encoded

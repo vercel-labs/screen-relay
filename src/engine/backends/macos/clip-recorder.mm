@@ -366,7 +366,12 @@ bool deleteClip(const std::string& id) {
   }
   clip->remove_on_finish = true;
   finish(clip);
-  if (clip->state == "complete") {
+  bool settled = false;
+  {
+    std::lock_guard<std::mutex> lock(clip->mutex);
+    settled = clip->state != "recording";
+  }
+  if (settled) {
     std::error_code error;
     std::filesystem::remove(clip->path, error);
   }

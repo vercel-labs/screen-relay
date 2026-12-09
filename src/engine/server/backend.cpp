@@ -32,22 +32,37 @@ bool initializeNativeBackend(NativeOptions& options);
 std::unique_ptr<CaptureSource> makeCaptureSource();
 std::unique_ptr<InputBackend> makeInputBackend();
 std::unique_ptr<ClipboardBackend> makeClipboard(ClipboardChanged changed);
+std::string windowsJson(double point_scale);
+bool windowRect(uint32_t window_id, double point_scale, int frame_width, int frame_height, int& x, int& y, int& width,
+                int& height);
+std::string startClip(const ClipRequest& request, std::string& error);
+std::string clipStatusJson(const std::string& id);
+bool stopClip(const std::string& id, std::string& error);
+std::string clipFilePath(const std::string& id);
+bool deleteClip(const std::string& id);
+void stopAllClips();
+const WindowHooks windowHooks{windowsJson, windowRect};
+const ClipHooks clipHooks{startClip, clipStatusJson, stopClip, clipFilePath, deleteClip, stopAllClips};
 }
 #endif
 
 namespace {
 const Backend backends[] = {
 #ifdef RELAY_BACKEND_x11
-  {"x11", x11::initializeNativeBackend, x11::makeCaptureSource, x11::makeInputBackend, x11::makeClipboard},
+  {"x11", x11::initializeNativeBackend, x11::makeCaptureSource, x11::makeInputBackend, x11::makeClipboard, nullptr,
+   nullptr},
 #endif
 #ifdef RELAY_BACKEND_wayland
-  {"wayland", wayland::initializeNativeBackend, wayland::makeCaptureSource, wayland::makeInputBackend, wayland::makeClipboard},
+  {"wayland", wayland::initializeNativeBackend, wayland::makeCaptureSource, wayland::makeInputBackend,
+   wayland::makeClipboard, nullptr, nullptr},
 #endif
 #ifdef RELAY_BACKEND_windows
-  {"windows", windows::initializeNativeBackend, windows::makeCaptureSource, windows::makeInputBackend, windows::makeClipboard},
+  {"windows", windows::initializeNativeBackend, windows::makeCaptureSource, windows::makeInputBackend,
+   windows::makeClipboard, nullptr, nullptr},
 #endif
 #ifdef RELAY_BACKEND_macos
-  {"macos", macos::initializeNativeBackend, macos::makeCaptureSource, macos::makeInputBackend, macos::makeClipboard},
+  {"macos", macos::initializeNativeBackend, macos::makeCaptureSource, macos::makeInputBackend, macos::makeClipboard,
+   &macos::windowHooks, &macos::clipHooks},
 #endif
 };
 }
