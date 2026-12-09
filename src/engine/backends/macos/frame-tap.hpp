@@ -20,7 +20,7 @@ struct TapRect {
  */
 using FrameTap = std::function<void(const uint8_t* pixels, int stride, int width, int height, CMTime pts)>;
 
-/** Registers a tap for the shared capture's frames; returns its id, or 0 when capture is unavailable. */
+/** Registers a tap and delivers the latest frame once when one exists; returns its id, or 0 when capture is unavailable. */
 int addFrameTap(TapRect rect, FrameTap tap);
 /** Unregisters a tap. A callback already copied for delivery may still run once. */
 void removeFrameTap(int id);

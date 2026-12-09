@@ -85,7 +85,8 @@ bool initializeNativeBackend(NativeOptions& options) {
   }
   try {
     const Display display = findDisplay();
-    if (display.bounds.size.width > 0) options.point_scale = double(display.width) / display.bounds.size.width;
+    if (display.bounds.size.width > 0) options.point_scale_x = double(display.width) / display.bounds.size.width;
+    if (display.bounds.size.height > 0) options.point_scale_y = double(display.height) / display.bounds.size.height;
   } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return false; }
   return true;
 }

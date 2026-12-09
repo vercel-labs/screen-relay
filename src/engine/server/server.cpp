@@ -710,8 +710,9 @@ int clipsStart(lws* wsi, HttpResponse* response, Server* s, const Backend& backe
     if (!backend.windows) return errorResponse(wsi, response, HTTP_STATUS_BAD_REQUEST, "invalid_clip");
     bool found = false;
     if (!backendCall([&] {
-          found = backend.windows->rect(request.window, s->config.point_scale, int(s->width), int(s->height),
-                                        request.rect.x, request.rect.y, request.rect.width, request.rect.height);
+          found = backend.windows->rect(request.window, s->config.point_scale_x, s->config.point_scale_y,
+                                        int(s->width), int(s->height), request.rect.x, request.rect.y,
+                                        request.rect.width, request.rect.height);
         }))
       return errorResponse(wsi, response, HTTP_STATUS_SERVICE_UNAVAILABLE, "backend_unavailable");
     if (!found) return errorResponse(wsi, response, HTTP_STATUS_NOT_FOUND, "window_not_found");
@@ -981,8 +982,9 @@ int serve(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t le
             return errorResponse(wsi, response, HTTP_STATUS_SERVICE_UNAVAILABLE, "backend_unavailable");
           if (!stopped) return errorResponse(wsi, response, HTTP_STATUS_NOT_FOUND, "not_found");
           std::string status;
-          if (!backendCall([&] { status = clips.status(stop_id); }) || status.empty())
-            return errorResponse(wsi, response, HTTP_STATUS_NOT_FOUND, "not_found");
+          if (!backendCall([&] { status = clips.status(stop_id); }))
+            return errorResponse(wsi, response, HTTP_STATUS_SERVICE_UNAVAILABLE, "backend_unavailable");
+          if (status.empty()) return errorResponse(wsi, response, HTTP_STATUS_NOT_FOUND, "not_found");
           return jsonResponse(wsi, response, HTTP_STATUS_OK, status);
         }
         if (lws_hdr_total_length(wsi, WSI_TOKEN_DELETE_URI) > 0) {
@@ -1062,7 +1064,7 @@ int serve(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t le
         if (path == "/windows") {
           if (!backend.windows) return errorResponse(wsi, response, HTTP_STATUS_BAD_REQUEST, "unsupported");
           std::string json;
-          if (!backendCall([&] { json = backend.windows->json(s->config.point_scale); }))
+          if (!backendCall([&] { json = backend.windows->json(s->config.point_scale_x, s->config.point_scale_y); }))
             return errorResponse(wsi, response, HTTP_STATUS_SERVICE_UNAVAILABLE, "backend_unavailable");
           return jsonResponse(wsi, response, HTTP_STATUS_OK, json);
         }
@@ -1081,15 +1083,18 @@ int serve(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t le
           if (window) {
             if (!backend.windows) return errorResponse(wsi, response, HTTP_STATUS_BAD_REQUEST, "unsupported");
             uint64_t id = 0;
-            if (!unsignedNumber(*window, id) || !id) return errorResponse(wsi, response, HTTP_STATUS_BAD_REQUEST, "invalid_region");
+            if (!unsignedNumber(*window, id) || !id || id > std::numeric_limits<uint32_t>::max())
+              return errorResponse(wsi, response, HTTP_STATUS_BAD_REQUEST, "invalid_region");
             bool found = false;
             if (!backendCall([&] {
-                  found = backend.windows->rect(uint32_t(id), s->config.point_scale, int(s->width), int(s->height),
-                                                rect.x, rect.y, rect.width, rect.height);
+                  found = backend.windows->rect(uint32_t(id), s->config.point_scale_x, s->config.point_scale_y,
+                                                int(s->width), int(s->height), rect.x, rect.y, rect.width,
+                                                rect.height);
                 }))
               return errorResponse(wsi, response, HTTP_STATUS_SERVICE_UNAVAILABLE, "backend_unavailable");
             if (!found) return errorResponse(wsi, response, HTTP_STATUS_NOT_FOUND, "window_not_found");
-          } else if (!parseRegionQuery(args, s->config.point_scale, int(s->width), int(s->height), rect, regionError)) {
+          } else if (!parseRegionQuery(args, s->config.point_scale_x, s->config.point_scale_y, int(s->width),
+                                       int(s->height), rect, regionError)) {
             return errorResponse(wsi, response, HTTP_STATUS_BAD_REQUEST, "invalid_region");
           }
           if (s->screenshot_client || !s->screenshot.request(rect)) {

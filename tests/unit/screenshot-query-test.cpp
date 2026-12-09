@@ -15,8 +15,9 @@ void require(bool condition, const char* message) {
   }
 }
 
-bool parse(const Args& args, relay::CropRect& rect, std::string& error, double scale = 2.0) {
-  return relay::parseRegionQuery(args, scale, 3024, 1964, rect, error);
+bool parse(const Args& args, relay::CropRect& rect, std::string& error, double scale_x = 2.0,
+           double scale_y = 2.0) {
+  return relay::parseRegionQuery(args, scale_x, scale_y, 3024, 1964, rect, error);
 }
 }  // namespace
 
@@ -30,6 +31,11 @@ int main() {
   require(parse({{"x", "20"}, {"y", "40"}, {"w", "1120"}, {"h", "720"}, {"units", "pt"}}, rect, error),
           "a point region is valid");
   require(rect.x == 40 && rect.y == 80 && rect.width == 2240 && rect.height == 1440, "points convert at 2x");
+
+  require(parse({{"x", "0"}, {"y", "10"}, {"w", "1120"}, {"h", "190"}, {"units", "pt"}}, rect, error, 2.0, 1.99),
+          "a point region with non-uniform scale is valid");
+  require(rect.x == 0 && rect.y == 20 && rect.width == 2240 && rect.height == 378,
+          "x uses the horizontal scale and y uses the vertical one");
 
   require(parse({{"x", "20"}, {"y", "40"}, {"w", "1120"}, {"h", "720"}}, rect, error), "units default to px");
   require(rect.x == 20 && rect.width == 1120 && rect.height == 720, "px region stays in pixels");
@@ -48,13 +54,12 @@ int main() {
   require(parse({{"x", "0"}, {"y", "0"}, {"w", "1"}, {"h", "1"}, {"units", "pt"}}, rect, error), "a one-point region at 2x is two px");
   require(rect.width == 2 && rect.height == 2, "one point at 2x is two pixels");
 
-  // A one-point region at 1x has an odd pixel width and is refused.
   relay::CropRect single;
   std::string single_error;
-  require(!relay::parseRegionQuery({{"x", "0"}, {"y", "0"}, {"w", "1"}, {"h", "1"}}, 1.0, 100, 100, single, single_error),
+  require(!relay::parseRegionQuery({{"x", "0"}, {"y", "0"}, {"w", "1"}, {"h", "1"}}, 1.0, 1.0, 100, 100, single,
+                                   single_error),
           "odd 1x region is refused");
 
-  // Unrelated keys do not affect the region.
   require(parse({{"window", "42"}, {"x", "0"}, {"y", "0"}, {"w", "10"}, {"h", "10"}, {"isolated", "1"}}, rect, error),
           "unrelated keys are ignored");
 

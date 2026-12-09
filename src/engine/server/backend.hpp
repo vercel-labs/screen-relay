@@ -13,9 +13,9 @@
 namespace relay {
 /// Window enumeration and geometry a desktop exposes over HTTP.
 struct WindowHooks {
-  std::string (*json)(double point_scale);
-  bool (*rect)(uint32_t window_id, double point_scale, int frame_width, int frame_height, int& x, int& y, int& width,
-               int& height);
+  std::string (*json)(double scale_x, double scale_y);
+  bool (*rect)(uint32_t window_id, double scale_x, double scale_y, int frame_width, int frame_height, int& x, int& y,
+               int& width, int& height);
 };
 /// Clip recording and retrieval a desktop exposes over HTTP.
 struct ClipHooks {
