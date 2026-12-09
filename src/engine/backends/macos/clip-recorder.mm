@@ -60,13 +60,15 @@ struct Clip {
   std::atomic<long long> frames{0}, dropped{0};
   std::atomic<int> in_flight{0};
   std::atomic<bool> remove_on_finish{false};
+  std::atomic<int64_t> stop_us{0};
   /// Guarded by registryMutex; a deleted clip is hidden from every route until its writer finishes.
   bool deleted = false;
+  /// Serializes acceptance, timestamps, and queue order; recursive because startClip seeds under it.
+  std::recursive_mutex intake_mutex;
   std::mutex mutex;
   /// Guarded by mutex; only finish() moves a clip out of recording.
   ClipState state = ClipState::recording;
   std::chrono::steady_clock::time_point started = std::chrono::steady_clock::now();
-  CMTime first_pts = kCMTimeInvalid;
   CMTime last_pts = kCMTimeInvalid;
   std::mutex done_mutex;
   std::condition_variable done_cv;
@@ -110,14 +112,28 @@ size_t recordingClips() {
   return count;
 }
 
-/// Records one crop of the shared capture into an MP4 through VideoToolbox.
+/// Records one crop of the shared capture into an MP4 through VideoToolbox; the seed arrives at kCMTimeZero.
 void deliver(const std::shared_ptr<Clip>& clip, const uint8_t* pixels, int stride, int width, int height, CMTime pts) {
+  std::lock_guard<std::recursive_mutex> intakeLock(clip->intake_mutex);
   {
     std::lock_guard<std::mutex> lock(clip->mutex);
     if (clip->state != ClipState::recording) {
       ++clip->dropped;
       return;
     }
+  }
+  CMTime frame_pts = kCMTimeInvalid;
+  if (CMTIME_COMPARE_INLINE(pts, ==, kCMTimeZero)) {
+    frame_pts = kCMTimeZero;
+  } else {
+    const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() -
+                                                                                clip->started).count();
+    const int64_t elapsed_us = std::max<int64_t>(0, elapsed);
+    if (elapsed_us > int64_t(clip->duration_ms) * 1000) {
+      ++clip->dropped;
+      return;
+    }
+    frame_pts = CMTimeMake(elapsed_us, 1000000);
   }
   struct PendingFrame {
     std::shared_ptr<Clip> clip;
@@ -180,21 +196,22 @@ void deliver(const std::shared_ptr<Clip>& clip, const uint8_t* pixels, int strid
           std::lock_guard<std::mutex> lock(frame->clip->mutex);
           accepted = frame->clip->state == ClipState::recording || frame->clip->state == ClipState::draining;
         }
-        if (!accepted || !CMTIME_IS_VALID(pts) || !adaptor.assetWriterInput.readyForMoreMediaData) {
+        if (!accepted || !CMTIME_IS_VALID(frame_pts) || !adaptor.assetWriterInput.readyForMoreMediaData) {
           ++frame->clip->dropped;
           return;
         }
         Clip* current = frame->clip.get();
-        if (!CMTIME_IS_VALID(current->first_pts)) current->first_pts = pts;
-        const CMTime relative = CMTimeSubtract(pts, current->first_pts);
-        if (!CMTIME_IS_VALID(relative) || CMTimeCompare(relative, kCMTimeZero) < 0 ||
-            (current->frames.load() > 0 && CMTimeCompare(relative, current->last_pts) <= 0)) {
+        CMTime stamp = frame_pts;
+        if (current->frames.load() > 0 && CMTimeCompare(stamp, current->last_pts) <= 0)
+          stamp = CMTimeAdd(current->last_pts, CMTimeMake(1, 1000000));
+        const CMTime limit = CMTimeMake(int64_t(current->duration_ms) * 1000, 1000000);
+        if (CMTimeCompare(stamp, limit) >= 0) {
           ++current->dropped;
           return;
         }
-        if ([adaptor appendPixelBuffer:frame->buffer withPresentationTime:relative]) {
+        if ([adaptor appendPixelBuffer:frame->buffer withPresentationTime:stamp]) {
           ++current->frames;
-          current->last_pts = relative;
+          current->last_pts = stamp;
         } else {
           ++current->dropped;
         }
@@ -208,6 +225,9 @@ void finish(const std::shared_ptr<Clip>& clip) {
     std::lock_guard<std::mutex> lock(clip->mutex);
     if (clip->state != ClipState::recording) return;
     clip->state = ClipState::draining;
+    const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() -
+                                                                                clip->started).count();
+    clip->stop_us.store(std::clamp<int64_t>(elapsed, 0, int64_t(clip->duration_ms) * 1000));
     if (clip->timer) {
       dispatch_source_cancel(clip->timer);
       clip->timer = nil;
@@ -220,15 +240,9 @@ void finish(const std::shared_ptr<Clip>& clip) {
   AVAssetWriterInput* input = held->relay.input;
   dispatch_async(held->relay.queue, ^{
     @autoreleasepool {
-      if (held->frames.load() > 0 && CMTIME_IS_VALID(held->first_pts) && CMTIME_IS_VALID(held->last_pts)) {
-        CMTime end = kCMTimeInvalid;
-        const CMTime elapsed = CMTimeSubtract(CMClockGetTime(CMClockGetHostTimeClock()), held->first_pts);
-        const CMTime requested = CMTimeMake(held->duration_ms, 1000);
-        if (CMTIME_IS_VALID(elapsed)) {
-          const CMTime target = CMTimeCompare(elapsed, requested) < 0 ? elapsed : requested;
-          if (CMTimeCompare(target, held->last_pts) > 0) end = target;
-        }
-        if (CMTIME_IS_VALID(end)) [writer endSessionAtSourceTime:end];
+      if (held->frames.load() > 0 && CMTIME_IS_VALID(held->last_pts)) {
+        const CMTime end = CMTimeMaximum(held->last_pts, CMTimeMake(held->stop_us.load(), 1000000));
+        [writer endSessionAtSourceTime:end];
       }
       [input markAsFinished];
       [writer finishWritingWithCompletionHandler:^{
@@ -371,13 +385,18 @@ std::string startClip(const ClipRequest& request, std::string& error) {
     clip->duration_ms = request.duration_ms;
     clip->bitrate_bps = request.bitrate_bps;
     clip->relay = relay;
+    clip->started = std::chrono::steady_clock::now();
     std::weak_ptr<Clip> weak = clip;
-    const int tap_id = addFrameTap({request.rect.x, request.rect.y, request.rect.width, request.rect.height},
-                                   [weak](const uint8_t* pixels, int stride, int width, int height, CMTime pts) {
-                                     if (auto current = weak.lock()) deliver(current, pixels, stride, width, height, pts);
-                                   });
+    int tap_id = 0;
+    {
+      std::lock_guard<std::recursive_mutex> intakeLock(clip->intake_mutex);
+      tap_id = addFrameTap({request.rect.x, request.rect.y, request.rect.width, request.rect.height},
+                           [weak](const uint8_t* pixels, int stride, int width, int height, CMTime pts) {
+                             if (auto current = weak.lock()) deliver(current, pixels, stride, width, height, pts);
+                           });
+    }
     if (!tap_id) {
-      [writer cancelWriting];
+      dispatch_sync(relay.queue, ^{ [writer cancelWriting]; });
       error = "screen capture is not available for clips";
       return {};
     }
