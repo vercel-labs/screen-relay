@@ -3,15 +3,41 @@ import { registerAppTool } from "@modelcontextprotocol/ext-apps/server";
 import { z } from "zod";
 import { createClient } from "../../dist/sdk/index.js";
 import { originOf, ownerToken, VIEWER_SCOPE } from "./config.ts";
-import { mintGrant, revokeGrant } from "./grants.ts";
 import { runInSandbox } from "./sandbox.ts";
 import { RESOURCE_URI } from "./viewer.ts";
+
+interface ActiveGrant {
+  id: string;
+  token: string;
+  scope: "watch" | "control";
+  expiresAt: number;
+  refreshAt: number;
+  revokeUntil: number;
+}
+
+const GRANT_TTL_SECONDS = 3600;
+const REFRESH_LEAD_MS = 120_000;
+
+async function mintGrant(origin: URL, owner: string, scope: "watch" | "control"): Promise<ActiveGrant> {
+  const startedAt = Date.now();
+  const issued = await createClient({ url: origin.href, token: owner, timeout: 10_000 }).grants.create(scope, { ttl: GRANT_TTL_SECONDS });
+  if (!issued.token || !/^[0-9a-f]{64}$/.test(issued.token)) throw new Error("screen-relay grant token was missing or malformed.");
+  const ttlMs = issued.expires_in * 1000;
+  return {
+    id: issued.id,
+    token: issued.token,
+    scope: issued.scope === "control" ? "control" : "watch",
+    expiresAt: startedAt + ttlMs,
+    refreshAt: startedAt + Math.max(1000, ttlMs - REFRESH_LEAD_MS),
+    revokeUntil: Date.now() + ttlMs + 5000,
+  };
+}
 
 /** Registers the desktop, screenshot, and automation tools on a server. */
 export function registerTools(server: McpServer): () => Promise<void> {
   let sessionUrl: string | undefined;
-  let grant: Awaited<ReturnType<typeof mintGrant>> | undefined;
-  let pendingGrant: ReturnType<typeof mintGrant> | undefined;
+  let grant: ActiveGrant | undefined;
+  let pendingGrant: Promise<ActiveGrant> | undefined;
   let closing: Promise<void> | undefined;
   let closed = false;
   const owned = new Map<string, { origin: URL; owner: string; revokeUntil: number }>();
@@ -96,7 +122,13 @@ export function registerTools(server: McpServer): () => Promise<void> {
     closed = true;
     closing = (async () => {
       await pendingGrant?.catch(() => {});
-      await Promise.all([...owned].map(([id, item]) => revokeGrant(item.origin, item.owner, id)));
+      await Promise.all([...owned].map(async ([id, item]) => {
+        try {
+          await createClient({ url: item.origin.href, token: item.owner, timeout: 5000 }).grants.revoke(id);
+        } catch (error) {
+          console.error(`Failed to revoke MCP viewer grant ${id}:`, error instanceof Error ? error.message : String(error));
+        }
+      }));
       owned.clear();
       grant = undefined;
     })();

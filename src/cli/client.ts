@@ -10,7 +10,7 @@ import { count, duration, emit, Failure, formatRemoteStatus, nextFor, nextStep, 
 
 type Args = Record<string, any> & { command: string; json: boolean; name: string };
 
-interface Target { url: string; token?: string; certificate?: string; connect?: string; timeout: number; signal?: AbortSignal; explicit: boolean }
+interface Target { url: string; publicUrl?: string; token?: string; certificate?: string; connect?: string; timeout: number; signal?: AbortSignal; explicit: boolean }
 
 const PNG = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
 
@@ -54,11 +54,12 @@ export function resolveTarget(args: Args): Target {
   if (!url && process.env.SCREEN_RELAY_URL) url = process.env.SCREEN_RELAY_URL;
   const explicit = Boolean(url);
   let tokenFile = typeof args['token-file'] === 'string' ? args['token-file'] : process.env.SCREEN_RELAY_TOKEN_FILE;
-  let certificate: string | undefined, connect: string | undefined;
+  let certificate: string | undefined, connect: string | undefined, publicUrl: string | undefined;
   if (!url) {
     const session = readSession(String(args.name));
     if (session?.state === 'ready' && alive(session.supervisor)) {
       url = String(session.localUrl);
+      publicUrl = typeof session.url === 'string' ? session.url.replace(/\/$/, '') : undefined;
       certificate = session.tlsCert ?? undefined;
       connect = connectHost(session.bind) ?? undefined;
       tokenFile = tokenFile || session.tokenFile;
@@ -74,7 +75,8 @@ export function resolveTarget(args: Args): Target {
     try { token = readFileSync(tokenFile, 'utf8').trim(); }
     catch (error) { throw new Failure('invalid_input', `Cannot read token file: ${detail(error)}`, 'Check --token-file.'); }
   }
-  return { url: checkUrl(url, token), token, certificate, connect, timeout: Number(args.timeout ?? 10), signal: args.signal, explicit };
+  const normalized = checkUrl(url, token);
+  return { url: normalized, publicUrl: publicUrl ?? normalized, token, certificate, connect, timeout: Number(args.timeout ?? 10), signal: args.signal, explicit };
 }
 
 const RECOVERY: Partial<Record<string, string>> = {
@@ -265,6 +267,83 @@ export async function cmdAudio(args: Args): Promise<number> {
   const result = await withClient(args, (client) => client.injectAudio(data, { format, signal: args.signal }), target);
   emit(args, { audio: { durationMs: result.durationMs, format: format ?? 'wav' }, outcome: 'injected' },
     [receipt('Injected', duration(result.durationMs / 1000), args), row('Target', target.url)].join('\n'), {});
+  return 0;
+}
+
+export function parseTtl(value: unknown, maxSeconds: number): number | undefined {
+  const match = typeof value === 'string' ? /^(\d+)(s|m|h)?$/.exec(value) : null;
+  if (!match) return undefined;
+  const seconds = Number(match[1]) * (match[2] === 'h' ? 3600 : match[2] === 'm' ? 60 : 1);
+  if (!Number.isSafeInteger(seconds) || seconds < 1 || seconds > maxSeconds) return undefined;
+  return seconds;
+}
+
+function requireTokenTarget(target: Target): void {
+  if (target.token) return;
+  throw new Failure('invalid_option', 'This session has no token; viewer links require a token-protected session',
+    `Open ${target.publicUrl ?? target.url} directly, or start the session with --public or --bind.`);
+}
+
+async function issueViewerLink(args: Args, scope: 'owner' | 'watch' | 'control', maxTtl: number): Promise<number> {
+  const target = resolveTarget(args);
+  requireTokenTarget(target);
+  const ttl = args.ttl !== undefined ? parseTtl(args.ttl, maxTtl) : undefined;
+  if (args.ttl !== undefined && ttl === undefined) {
+    throw new Failure('invalid_input', `TTL must be between 1s and ${maxTtl}s`, 'Examples: 10m, 1h, 600s.');
+  }
+  const label = typeof args.label === 'string' && args.label ? args.label : undefined;
+  const issued = await withClient(args, (client) => client.grants.create(scope, { ttl, label }), target);
+  const viewer = `${target.publicUrl ?? target.url}/#join=${issued.ticket}`;
+  const lines = [
+    receipt('Created', `${issued.scope} link #${issued.id}`, args),
+    row('Viewer', viewer, args),
+    row('Scope', issued.scope, args),
+    ...(issued.label ? [row('Label', issued.label, args)] : []),
+    row('Open within', duration(issued.ticket_expires_in), args),
+    row('Session TTL', duration(issued.expires_in), args),
+    nextStep('Revoke it', sessionCommand(`revoke ${issued.id}`, args.name), args),
+  ];
+  emit(args, { grant: { id: issued.id, scope: issued.scope, ...(issued.label ? { label: issued.label } : {}), viewer, ticket_expires_in: issued.ticket_expires_in, expires_in: issued.expires_in }, outcome: 'created' },
+    lines.join('\n'), { identifier: viewer });
+  return 0;
+}
+
+export async function cmdLink(args: Args): Promise<number> {
+  return issueViewerLink(args, 'owner', 43200);
+}
+
+export async function cmdShare(args: Args): Promise<number> {
+  return issueViewerLink(args, args.control ? 'control' : 'watch', 3600);
+}
+
+export async function cmdGrants(args: Args): Promise<number> {
+  const target = resolveTarget(args);
+  requireTokenTarget(target);
+  const grants = await withClient(args, (client) => client.grants.list(), target);
+  const lines = grants.length
+    ? grants.map((item) => [
+      `#${item.id}`, item.scope, item.label ? `(${item.label})` : '',
+      item.ticket_pending ? 'pending' : 'redeemed',
+      `expires in ${duration(item.expires_in)}`,
+    ].filter(Boolean).join('  '))
+    : ['No active grants.'];
+  emit(args, { grants }, lines.join('\n'));
+  return 0;
+}
+
+export async function cmdRevoke(args: Args): Promise<number> {
+  const target = resolveTarget(args);
+  requireTokenTarget(target);
+  if (args.all) {
+    const revoked = await withClient(args, (client) => client.grants.revokeAll(), target);
+    emit(args, { revoked, outcome: 'revoked' },
+      [receipt('Revoked', count(revoked, 'grant'), args), row('Target', target.publicUrl ?? target.url, args)].join('\n'), {});
+    return 0;
+  }
+  const id = String(args.id ?? '');
+  await withClient(args, (client) => client.grants.revoke(id), target);
+  emit(args, { grant: { id }, outcome: 'revoked' },
+    [receipt('Revoked', `grant #${id}`, args), row('Target', target.publicUrl ?? target.url, args)].join('\n'), { identifier: id });
   return 0;
 }
 

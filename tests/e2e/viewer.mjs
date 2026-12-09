@@ -93,20 +93,26 @@ try {
   execInRoot(['sh', '-c', 'apt-get update -qq && env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends xdotool'],
     { stdio: ['ignore', 'ignore', 'inherit'] });
 
-  const relay = await poll(
+  const session = await poll(
     () => JSON.parse(text(execIn(['screen-relay', 'status', '--show-token', '--json']))).session,
     (value) => value?.running === true && /^[0-9a-f]{64}$/.test(value?.token ?? ''),
     120000,
     'the session did not become ready with a token',
   );
-  assert.equal(relay.resolution, '1920x1080', `the session resolution is ${relay.resolution}, expected 1920x1080`);
-  assert.ok(relay.display && relay.xauthority, `status has no display or X authority: ${JSON.stringify(relay)}`);
+  assert.equal(session.resolution, '1920x1080', `the session resolution is ${session.resolution}, expected 1920x1080`);
+  assert.ok(session.display && session.xauthority, `status has no display or X authority: ${JSON.stringify(session)}`);
+  const granted = JSON.parse(text(execIn(['screen-relay', 'link', '--json']))).grant;
+  const viewer = new URL(granted.viewer);
+  viewer.protocol = 'http:';
+  viewer.host = `127.0.0.1:${port}`;
+  const relay = { ...session, viewer: viewer.href };
+  assert.match(relay.viewer, /#join=[0-9a-f]{64}$/);
   console.log(`session ready on ${relay.display}, ${relay.resolution}`);
   const xdotool = (args) => text(run('docker', ['exec', '-e', `DISPLAY=${relay.display}`, '-e', `XAUTHORITY=${relay.xauthority}`,
     container, 'xdotool', ...args]));
 
   browser(['set', 'viewport', '1280', '720']);
-  browser(['open', `http://127.0.0.1:${port}/#token=${relay.token}`]);
+  browser(['open', relay.viewer]);
   browserOpened = true;
   const cdpUrl = browser(['get', 'cdp-url']).trim();
   cdpPort = Number(new URL(cdpUrl).port);
