@@ -42,6 +42,18 @@ export function writePrivateFile(path: string, contents: string): void {
   }
 }
 
+/** Atomically replaces a private file with owner-only permissions. */
+export function swapPrivateFile(path: string, contents: string): void {
+  const temporary = `${path}.tmp`;
+  writePrivateFile(temporary, contents);
+  try {
+    renameSync(temporary, path);
+  } catch (error) {
+    rmSync(temporary, { force: true });
+    throw error;
+  }
+}
+
 function removeOwnedDir(dir: string, pattern: RegExp, identity: { dev: string; ino: string; uid: string } | undefined): void {
   if (!pattern.test(dir) || !identity || typeof process.getuid !== 'function') return;
   try {

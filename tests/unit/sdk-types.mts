@@ -40,12 +40,32 @@ const checkTypes = async () => {
   const injected: Promise<{ durationMs: number }> = createClient().injectAudio(new Uint8Array(), { format: 'pcm-s16le' });
   // @ts-expect-error Compressed audio is rejected; raw input uses pcm-s16le.
   createClient().injectAudio(new Uint8Array(), { format: 'mp3' });
+  const grantsClient = createClient();
+  const grant = await grantsClient.grants.create('watch', { ttl: 600, label: 'alice' });
+  const grantId: string = grant.id;
+  const grantScope: 'watch' | 'control' | 'owner' = grant.scope;
+  const grantTicket: string = grant.ticket;
+  const grantTicketExpires: number = grant.ticket_expires_in;
+  const grantExpires: number = grant.expires_in;
+  const grantToken: string | undefined = grant.token;
+  const listedGrants = await grantsClient.grants.list();
+  const firstGrantId: string = listedGrants[0].id;
+  const firstGrantPending: boolean = listedGrants[0].ticket_pending;
+  await grantsClient.grants.revoke(grantId);
+  const revokedGrants: number = await grantsClient.grants.revokeAll();
+  // @ts-expect-error Only watch, control, and owner scopes are accepted.
+  await grantsClient.grants.create('admin');
+  // @ts-expect-error Grant ttl is a number.
+  await grantsClient.grants.create('watch', { ttl: '600' });
+  // @ts-expect-error Grant ids are strings.
+  await grantsClient.grants.revoke(1);
   const error: Error = new RelayError('NETWORK_ERROR', 'Unavailable');
   desktop.close();
   audioSession.close();
   return {
     pixels, width, encoder, hardwareEncoder, encoderState, rtc, iceServers, transferTier, numericEncoder, error,
     legacySurface, output, written, unsubscribe, microphoneDemanded, microphoneInfo, audioSurface, recorded, injected,
+    grantId, grantScope, grantTicket, grantTicketExpires, grantExpires, grantToken, firstGrantId, firstGrantPending, revokedGrants,
   };
 };
 void checkTypes;

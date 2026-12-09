@@ -152,6 +152,7 @@ export function responseError(status: number, detail: unknown): RelayError {
     too_large: 'The text is larger than the engine accepts.',
     clipboard_busy: 'The desktop clipboard request queue is full.',
     clipboard_too_large: 'The desktop clipboard exceeds the 256 KiB read limit.',
+    too_many_grants: 'The engine already has the maximum number of active grants.',
   };
   const message = (typeof body.error === 'string' && Object.hasOwn(details, body.error) ? details[body.error] : undefined)
     ?? messages[reason] ?? 'The engine could not complete the request.';

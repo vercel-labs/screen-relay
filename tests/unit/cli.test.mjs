@@ -14,7 +14,7 @@ const directory = mkdtempSync(join(root, '.cli-test-'));
 after(() => rmSync(directory, { recursive: true, force: true }));
 const bundle = buildSync({
   stdin: {
-    contents: "export { commands } from './src/cli/commands.ts'; export { parseCommand } from './src/cli/parser.ts'; export { parseDuration } from './src/cli/client.ts'; export { Session, resolveBackend, startPulse, pulseEnvironment, pulseScript } from './src/cli/host/supervisor.ts'; export { cmdRun, detachedSupervisorSpawn } from './src/cli/host/session_commands.ts'; export { writePrivateFile } from './src/cli/host/state.ts'; export { formatReady, nextStep } from './src/cli/output.ts'; export { planSetup } from './src/cli/host/setup.ts';",
+    contents: "export { commands } from './src/cli/commands.ts'; export { parseCommand } from './src/cli/parser.ts'; export { parseDuration } from './src/cli/client.ts'; export { Session, resolveBackend, startPulse, pulseEnvironment, pulseScript } from './src/cli/host/supervisor.ts'; export { cmdRun, cmdRotate, detachedSupervisorSpawn } from './src/cli/host/session_commands.ts'; export { writePrivateFile, identity } from './src/cli/host/state.ts'; export { formatReady, nextStep } from './src/cli/output.ts'; export { planSetup } from './src/cli/host/setup.ts';",
     resolveDir: root,
   },
   bundle: true,
@@ -26,7 +26,7 @@ const bundle = buildSync({
 });
 const bundlePath = join(directory, 'parser.mjs');
 writeFileSync(bundlePath, bundle.outputFiles[0].contents);
-const { commands, parseCommand, parseDuration, Session, resolveBackend, startPulse, pulseEnvironment, pulseScript, cmdRun, detachedSupervisorSpawn, writePrivateFile, formatReady, nextStep, planSetup } = await import(pathToFileURL(bundlePath).href);
+const { commands, parseCommand, parseDuration, Session, resolveBackend, startPulse, pulseEnvironment, pulseScript, cmdRun, cmdRotate, detachedSupervisorSpawn, writePrivateFile, identity, formatReady, nextStep, planSetup } = await import(pathToFileURL(bundlePath).href);
 
 test('every metadata example parses through the command parser', () => {
   for (const [name, command] of Object.entries(commands)) {
@@ -106,6 +106,29 @@ test('--audio-output, --mic, --audio-background and --no-echo-cancellation take 
   assert.equal(parseCommand(['up'], { SCREEN_RELAY_AUDIO_MIC: 'off' }).mic, 'off');
 });
 
+test('link, share, grants, revoke, and rotate parse their options and reject invalid values', () => {
+  const link = parseCommand(['link', '--ttl', '12h', '--label', 'owner.1'], {});
+  assert.equal(link.command, 'link');
+  assert.equal(link.ttl, '12h');
+  assert.equal(link.label, 'owner.1');
+  for (const ttl of ['0s', '13h', 'bad']) assert.throws(() => parseCommand(['link', '--ttl', ttl], {}), /Invalid ttl/, ttl);
+  for (const label of ['bad/name', 'a'.repeat(33)]) assert.throws(() => parseCommand(['link', '--label', label], {}), /Invalid label/, label);
+
+  const share = parseCommand(['share', '--label', 'alice'], {});
+  assert.equal(share.command, 'share');
+  assert.equal(share.control, false);
+  assert.equal(parseCommand(['share', '--control', '--ttl', '15m'], {}).control, true);
+  for (const ttl of ['0s', '2h']) assert.throws(() => parseCommand(['share', '--ttl', ttl], {}), /Invalid ttl/, ttl);
+
+  assert.equal(parseCommand(['grants'], {}).command, 'grants');
+  assert.equal(parseCommand(['revoke', '2'], {}).id, '2');
+  assert.equal(parseCommand(['revoke', '--all'], {}).all, true);
+  for (const argv of [['revoke'], ['revoke', '2', '--all'], ['revoke', '0'], ['revoke', 'x']]) {
+    assert.throws(() => parseCommand(argv, {}), /grant id|positive integer/i, argv.join(' '));
+  }
+  assert.equal(parseCommand(['rotate', '--revoke-all'], {}).command, 'rotate');
+});
+
 test('macOS attaches with its backend and starts apps without display variables', { skip: process.platform !== 'darwin' }, async () => {
   const platform = Object.getOwnPropertyDescriptor(process, 'platform');
   const keys = ['DISPLAY', 'WAYLAND_DISPLAY', 'XAUTHORITY', 'XDG_STATE_HOME', 'XDG_CONFIG_HOME', 'SCREEN_RELAY_TEST_BACKENDS'];
@@ -130,7 +153,11 @@ if (process.argv.includes('--help')) {
   writeFileSync(process.env.SCREEN_RELAY_SESSION + '/engine-invocation.json', JSON.stringify({ args: process.argv.slice(2), env: process.env }));
   const image = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64');
   const port = Number(process.argv[process.argv.indexOf('--port') + 1]);
-  createServer((req, res) => { res.writeHead(200, { 'Content-Type': 'image/png' }); res.end(image); }).listen(port, '127.0.0.1', () => console.log(JSON.stringify({ ready: true, pid: process.pid })));
+  createServer((req, res) => {
+    if (req.method === 'POST' && req.url === '/grants/owner') { res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ id: '1', scope: 'owner', ticket: 'a'.repeat(64), ticket_expires_in: 600, expires_in: 43200 })); return; }
+    if (req.url === '/capabilities') { res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ version: 1 })); return; }
+    res.writeHead(200, { 'Content-Type': 'image/png' }); res.end(image);
+  }).listen(port, '127.0.0.1', () => console.log(JSON.stringify({ ready: true, pid: process.pid })));
 }
 `, { mode: 0o755 });
 
@@ -149,6 +176,8 @@ if (process.argv.includes('--help')) {
     await new Promise((resolve, reject) => probe.close((error) => error ? reject(error) : resolve()));
     session = new Session({ command: 'up', json: true, name: 'desk', port, desktop: 'xfce', output: '77', resolution: '1280x720', fps: 60, bitrateMin: 1000000, bitrateStart: 8000000, bitrateMax: 40000000, timeout: 5 }, sessionDir);
     const info = await session.start();
+    assert.equal(info.viewer, `http://127.0.0.1:${port}/#join=${'a'.repeat(64)}`);
+    assert.equal('token' in info, false);
     assert.equal(info.resolution, '1x1');
     assert.equal(session.data.backend, 'macos');
     assert.equal(session.data.desktop, 'none');
@@ -197,7 +226,11 @@ if (process.argv.includes('--help')) {
   writeFileSync(process.env.SCREEN_RELAY_SESSION + '/engine-invocation.json', JSON.stringify({ args: process.argv.slice(2) }));
   const image = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64');
   const port = Number(process.argv[process.argv.indexOf('--port') + 1]);
-  createServer((req, res) => { res.writeHead(200, { 'Content-Type': 'image/png' }); res.end(image); }).listen(port, '127.0.0.1', () => console.log(JSON.stringify({ ready: true, pid: process.pid })));
+  createServer((req, res) => {
+    if (req.method === 'POST' && req.url === '/grants/owner') { res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ id: '1', scope: 'owner', ticket: 'a'.repeat(64), ticket_expires_in: 600, expires_in: 43200 })); return; }
+    if (req.url === '/capabilities') { res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ version: 1 })); return; }
+    res.writeHead(200, { 'Content-Type': 'image/png' }); res.end(image);
+  }).listen(port, '127.0.0.1', () => console.log(JSON.stringify({ ready: true, pid: process.pid })));
 }
 `, { mode: 0o755 });
   let session;
@@ -211,7 +244,9 @@ if (process.argv.includes('--help')) {
     await new Promise((resolve, reject) => probe.close((error) => error ? reject(error) : resolve()));
     const servers = ['stun:stun.example.com', 'turns:user:pass@turn.example.com:5349?transport=tcp'];
     session = new Session({ command: 'up', json: true, name: 'encode', port, resolution: '1280x720', fps: 60, bitrateMin: 1000000, bitrateStart: 8000000, bitrateMax: 40000000, timeout: 5, encoder: 'x264', 'ice-server': servers }, sessionDir);
-    await session.start();
+    const info = await session.start();
+    assert.equal(info.viewer, `http://127.0.0.1:${port}/#join=${'a'.repeat(64)}`);
+    assert.equal('token' in info, false);
     const { args } = JSON.parse(readFileSync(join(sessionDir, 'engine-invocation.json'), 'utf8'));
     const encoder = args.indexOf('--encoder');
     assert.deepEqual(args.slice(encoder, encoder + 2), ['--encoder', 'x264']);
@@ -236,6 +271,64 @@ if (process.argv.includes('--help')) {
     await session.cleanup();
     session = undefined;
     assert.equal(existsSync(iceFilePath), false);
+  } finally {
+    if (session) await session.cleanup();
+    rmSync(engine, { force: true });
+    if (platform) Object.defineProperty(process, 'platform', platform);
+    for (const key of keys) {
+      if (previous[key] === undefined) delete process.env[key];
+      else process.env[key] = previous[key];
+    }
+  }
+});
+
+test('up mints a one-time owner link unless --no-link is passed', async () => {
+  const platform = Object.getOwnPropertyDescriptor(process, 'platform');
+  const keys = ['DISPLAY', 'WAYLAND_DISPLAY', 'XAUTHORITY', 'XDG_STATE_HOME', 'XDG_CONFIG_HOME', 'SCREEN_RELAY_TEST_BACKENDS'];
+  const previous = Object.fromEntries(keys.map((key) => [key, process.env[key]]));
+  const engine = join(directory, 'relay-engine');
+  const stateHome = join(directory, 'link-state');
+  mkdirSync(stateHome, { recursive: true });
+  let session;
+  writeFileSync(engine, `#!/usr/bin/env node
+import { createServer } from 'node:http';
+import { appendFileSync } from 'node:fs';
+if (process.argv.includes('--help')) {
+  console.log('Compiled backends: macos');
+} else {
+  const image = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64');
+  const port = Number(process.argv[process.argv.indexOf('--port') + 1]);
+  createServer((req, res) => {
+    appendFileSync(process.env.SCREEN_RELAY_SESSION + '/requests.log', req.method + ' ' + req.url + '\\n');
+    if (req.method === 'POST' && req.url === '/grants/owner') { res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ id: '1', scope: 'owner', ticket: 'a'.repeat(64), ticket_expires_in: 600, expires_in: 43200 })); return; }
+    if (req.url === '/capabilities') { res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ version: 1 })); return; }
+    res.writeHead(200, { 'Content-Type': 'image/png' }); res.end(image);
+  }).listen(port, '127.0.0.1', () => console.log(JSON.stringify({ ready: true, pid: process.pid })));
+}
+`, { mode: 0o755 });
+  try {
+    Object.defineProperty(process, 'platform', { value: 'darwin' });
+    Object.assign(process.env, { XDG_STATE_HOME: stateHome, XDG_CONFIG_HOME: join(directory, 'link-config'), SCREEN_RELAY_TEST_BACKENDS: 'macos' });
+    for (const key of ['DISPLAY', 'WAYLAND_DISPLAY', 'XAUTHORITY']) delete process.env[key];
+    const linkedDir = join(stateHome, 'screen-relay', 'linked');
+    mkdirSync(linkedDir, { recursive: true });
+    session = new Session({ command: 'up', json: true, name: 'linked', port: await freePort(), public: 'https://desk.example.com',
+      resolution: '1280x720', fps: 60, bitrateMin: 1000000, bitrateStart: 8000000, bitrateMax: 40000000, timeout: 5 }, linkedDir);
+    const linked = await session.start();
+    assert.equal(linked.viewer, `https://desk.example.com/#join=${'a'.repeat(64)}`);
+    assert.equal('token' in linked, false);
+    assert.equal(readFileSync(join(linkedDir, 'requests.log'), 'utf8').split('\n').filter((line) => line === 'POST /grants/owner').length, 1);
+    await session.cleanup();
+    session = undefined;
+
+    const bareDir = join(stateHome, 'screen-relay', 'bare');
+    mkdirSync(bareDir, { recursive: true });
+    session = new Session({ command: 'up', json: true, name: 'bare', port: await freePort(), public: 'https://desk.example.com', 'no-link': true,
+      resolution: '1280x720', fps: 60, bitrateMin: 1000000, bitrateStart: 8000000, bitrateMax: 40000000, timeout: 5 }, bareDir);
+    const bare = await session.start();
+    assert.equal(bare.viewer, 'https://desk.example.com');
+    assert.equal('token' in bare, false);
+    assert.ok(!readFileSync(join(bareDir, 'requests.log'), 'utf8').split('\n').includes('POST /grants/owner'));
   } finally {
     if (session) await session.cleanup();
     rmSync(engine, { force: true });
@@ -641,7 +734,11 @@ if (process.argv.includes('--help')) {
   writeFileSync(process.env.SCREEN_RELAY_SESSION + '/engine-invocation.json', JSON.stringify({ args: process.argv.slice(2) }));
   const image = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64');
   const port = Number(process.argv[process.argv.indexOf('--port') + 1]);
-  createServer((req, res) => { res.writeHead(200, { 'Content-Type': 'image/png' }); res.end(image); }).listen(port, '127.0.0.1', () => console.log(JSON.stringify({ ready: true, pid: process.pid })));
+  createServer((req, res) => {
+    if (req.method === 'POST' && req.url === '/grants/owner') { res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ id: '1', scope: 'owner', ticket: 'a'.repeat(64), ticket_expires_in: 600, expires_in: 43200 })); return; }
+    if (req.url === '/capabilities') { res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ version: 1 })); return; }
+    res.writeHead(200, { 'Content-Type': 'image/png' }); res.end(image);
+  }).listen(port, '127.0.0.1', () => console.log(JSON.stringify({ ready: true, pid: process.pid })));
 }
 `, { mode: 0o755 });
 }
@@ -903,4 +1000,139 @@ test('clipboard help describes the fields each subcommand prints', async () => {
       assert.deepEqual(Object.keys(schemas[action].clipboard).sort(), Object.keys(printed.clipboard).sort());
     }
   } finally { server.close(); }
+});
+
+test('link, share, grants, and revoke call the documented grant endpoints', async () => {
+  const { createServer: createHttpServer } = await import('node:http');
+  const requests = [];
+  const tickets = { watch: 'c'.repeat(64), control: 'd'.repeat(64), owner: 'e'.repeat(64) };
+  const server = createHttpServer(async (request, response) => {
+    for await (const chunk of request);
+    requests.push({ method: request.method, url: request.url, authorization: request.headers.authorization });
+    response.setHeader('content-type', 'application/json');
+    const parsed = new URL(request.url, 'http://relay.test');
+    if (request.method === 'POST' && parsed.pathname.startsWith('/grants/')) {
+      const scope = parsed.pathname.split('/').pop();
+      const label = parsed.searchParams.get('label');
+      return response.end(JSON.stringify({ id: scope === 'watch' ? '7' : scope === 'control' ? '8' : '9', scope, ticket: tickets[scope],
+        ticket_expires_in: 600, expires_in: scope === 'owner' ? 43200 : 3600, ...(label ? { label } : {}) }));
+    }
+    if (request.method === 'GET' && parsed.pathname === '/grants') {
+      return response.end(JSON.stringify({ grants: [{ id: '7', scope: 'watch', expires_in: 600, ticket_pending: true, label: 'alice' }] }));
+    }
+    if (request.method === 'DELETE' && parsed.pathname === '/grants') return response.end(JSON.stringify({ revoked: 3 }));
+    if (request.method === 'DELETE' && parsed.pathname.startsWith('/grants/')) return response.end(JSON.stringify({ revoked: 1 }));
+    response.statusCode = 404;
+    response.end('{}');
+  });
+  server.listen(0, '127.0.0.1');
+  await new Promise((resolve) => server.once('listening', resolve));
+  const token = 'f'.repeat(64);
+  const tokenFile = join(directory, 'client-token');
+  writeFileSync(tokenFile, `${token}\n`);
+  const url = `http://127.0.0.1:${server.address().port}`;
+  const { execFile } = await import('node:child_process');
+  const run = (argv, env = process.env) => new Promise((resolve, reject) => {
+    execFile(process.execPath, [cli, ...argv, '--url', url, '--token-file', tokenFile, '--json'], {
+      encoding: 'utf8', timeout: 15000, env,
+    }, (error, stdout, stderr) => {
+      if (error && typeof error.code !== 'number') reject(error);
+      else resolve({ status: error ? error.code : 0, stdout, stderr });
+    });
+  });
+  try {
+    const link = await run(['link', '--ttl', '1h', '--label', 'owner-link']);
+    assert.equal(link.status, 0, link.stderr);
+    assert.deepEqual(JSON.parse(link.stdout), {
+      grant: { id: '9', scope: 'owner', label: 'owner-link', viewer: `${url}/#join=${tickets.owner}`, ticket_expires_in: 600, expires_in: 43200 },
+      outcome: 'created',
+    });
+    assert.deepEqual(requests.at(-1), { method: 'POST', url: '/grants/owner?ttl=3600&label=owner-link', authorization: `Bearer ${token}` });
+
+    const watch = await run(['share', '--label', 'alice']);
+    assert.equal(watch.status, 0, watch.stderr);
+    assert.equal(JSON.parse(watch.stdout).grant.scope, 'watch');
+    assert.equal(JSON.parse(watch.stdout).grant.viewer, `${url}/#join=${tickets.watch}`);
+    assert.deepEqual(requests.at(-1), { method: 'POST', url: '/grants/watch?label=alice', authorization: `Bearer ${token}` });
+
+    const control = await run(['share', '--control', '--ttl', '15m', '--label', 'bob']);
+    assert.equal(control.status, 0, control.stderr);
+    assert.equal(JSON.parse(control.stdout).grant.scope, 'control');
+    assert.deepEqual(requests.at(-1), { method: 'POST', url: '/grants/control?ttl=900&label=bob', authorization: `Bearer ${token}` });
+
+    const listed = await run(['grants']);
+    assert.equal(listed.status, 0, listed.stderr);
+    assert.deepEqual(JSON.parse(listed.stdout), { grants: [{ id: '7', scope: 'watch', expires_in: 600, ticket_pending: true, label: 'alice' }] });
+    assert.deepEqual(requests.at(-1), { method: 'GET', url: '/grants', authorization: `Bearer ${token}` });
+
+    const one = await run(['revoke', '2']);
+    assert.equal(one.status, 0, one.stderr);
+    assert.deepEqual(JSON.parse(one.stdout), { grant: { id: '2' }, outcome: 'revoked' });
+    assert.deepEqual(requests.at(-1), { method: 'DELETE', url: '/grants/2', authorization: `Bearer ${token}` });
+
+    const all = await run(['revoke', '--all']);
+    assert.equal(all.status, 0, all.stderr);
+    assert.deepEqual(JSON.parse(all.stdout), { revoked: 3, outcome: 'revoked' });
+    assert.deepEqual(requests.at(-1), { method: 'DELETE', url: '/grants', authorization: `Bearer ${token}` });
+
+    const unlinked = await new Promise((resolve, reject) => {
+      execFile(process.execPath, [cli, 'link', '--url', url, '--json'], {
+        encoding: 'utf8', timeout: 15000, env: { ...process.env, SCREEN_RELAY_TOKEN_FILE: '' },
+      }, (error, stdout, stderr) => {
+        if (error && typeof error.code !== 'number') reject(error);
+        else resolve({ status: error ? error.code : 0, stdout, stderr });
+      });
+    });
+    assert.equal(unlinked.status, 2, unlinked.stderr);
+    assert.equal(JSON.parse(unlinked.stderr).reason, 'invalid_option');
+  } finally {
+    server.closeAllConnections();
+    server.close();
+  }
+});
+
+test('rotate swaps the token file atomically and restores it when the admin endpoint fails', async () => {
+  const { createServer: createHttpServer } = await import('node:http');
+  const previousState = process.env.XDG_STATE_HOME;
+  const stateHome = mkdtempSync(join(directory, 'rotate-state-'));
+  process.env.XDG_STATE_HOME = stateHome;
+  const sessionDir = join(stateHome, 'screen-relay', 'rotate');
+  mkdirSync(sessionDir, { recursive: true });
+  const tokenFile = join(sessionDir, 'token');
+  const oldToken = 'a'.repeat(64);
+  writeFileSync(tokenFile, `${oldToken}\n`);
+  const requests = [];
+  let status = 200;
+  const server = createHttpServer(async (request, response) => {
+    for await (const chunk of request);
+    requests.push({ method: request.method, url: request.url, authorization: request.headers.authorization });
+    response.writeHead(status, { 'content-type': 'application/json' });
+    response.end(JSON.stringify(status === 200 ? { rotated: true, revoked_grants: 2 } : { error: 'boom' }));
+  });
+  server.listen(0, '127.0.0.1');
+  try {
+    await new Promise((resolve) => server.once('listening', resolve));
+    writeFileSync(join(sessionDir, 'session.json'), JSON.stringify({ state: 'ready', supervisor: identity(process.pid), tokenFile, adminPort: server.address().port }));
+    assert.equal(await cmdRotate({ command: 'rotate', json: true, name: 'rotate' }), 0);
+    const rotated = readFileSync(tokenFile, 'utf8').trim();
+    assert.match(rotated, /^[0-9a-f]{64}$/);
+    assert.notEqual(rotated, oldToken);
+    assert.deepEqual(requests.at(-1), { method: 'POST', url: '/token', authorization: `Bearer ${oldToken}` });
+    assert.equal(statSync(tokenFile).mode & 0o777, 0o600);
+    assert.equal(existsSync(`${tokenFile}.tmp`), false);
+
+    writeFileSync(tokenFile, `${oldToken}\n`);
+    assert.equal(await cmdRotate({ command: 'rotate', json: true, name: 'rotate', 'revoke-all': true }), 0);
+    assert.equal(requests.at(-1).url, '/token?revoke_all=1');
+
+    writeFileSync(tokenFile, `${oldToken}\n`);
+    status = 500;
+    await assert.rejects(cmdRotate({ command: 'rotate', json: true, name: 'rotate' }), { reason: 'component_failed' });
+    assert.equal(readFileSync(tokenFile, 'utf8'), `${oldToken}\n`);
+  } finally {
+    server.closeAllConnections();
+    server.close();
+    if (previousState === undefined) delete process.env.XDG_STATE_HOME;
+    else process.env.XDG_STATE_HOME = previousState;
+  }
 });
