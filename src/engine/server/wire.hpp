@@ -44,6 +44,7 @@ struct ConnectionPlan {
   bool open = false, closeStream = false, closeControl = false;
 };
 constexpr size_t max_viewers = 4;
+constexpr uint16_t close_full = 1013;
 constexpr uint16_t close_taken = 4001;
 constexpr uint16_t close_busy = 4003;
 constexpr uint8_t message_audio = 8;
