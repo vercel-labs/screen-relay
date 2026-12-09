@@ -145,23 +145,8 @@ std::string header(lws* wsi, lws_token_indexes token) {
   const int count = lws_hdr_copy(wsi, value, sizeof(value), token);
   return count > 0 ? std::string(value, size_t(count)) : "";
 }
-std::string websocketBearer(lws* wsi) {
-  std::istringstream protocols(header(wsi, WSI_TOKEN_PROTOCOL));
-  std::string protocol, bearer;
-  while (std::getline(protocols, protocol, ',')) {
-    const auto first = protocol.find_first_not_of(" \t");
-    const auto last = protocol.find_last_not_of(" \t");
-    if (first == std::string::npos) continue;
-    protocol = protocol.substr(first, last-first+1);
-    if (protocol.rfind("bearer.", 0) != 0) continue;
-    if (!bearer.empty() || protocol.size() != 71) return {};
-    bearer = protocol.substr(7);
-  }
-  return bearer;
-}
-bool authenticated(const Config& config, lws* wsi, bool websocket) {
+bool authenticated(const Config& config, lws* wsi) {
   if (config.token.empty()) return true;
-  if (websocket) return secretEqual(websocketBearer(wsi), config.token);
   return secretEqual(header(wsi, WSI_TOKEN_HTTP_AUTHORIZATION), "Bearer " + config.token);
 }
 bool secureRandom(unsigned char* out, size_t size) {

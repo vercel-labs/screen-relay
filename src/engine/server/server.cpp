@@ -254,6 +254,46 @@ int Server::startStream(lws* wsi, const Target& target, const ConnectionPlan& pl
   return 0;
 }
 
+namespace {
+std::string peerAddress(lws* wsi) {
+  char ip[64] = {};
+  if (lws_get_peer_simple(wsi, ip, sizeof(ip))) return ip;
+  return "unknown";
+}
+bool clearPreauth(Server* s, lws* wsi, HttpResponse* response) {
+  const bool queued = s->preauth.release(wsi);
+  if (response) {
+    response->awaiting_auth = false;
+    std::memset(response->auth_buf, 0, sizeof(response->auth_buf));
+    response->auth_len = 0;
+  }
+  return queued;
+}
+}  // namespace
+
+int Server::admitConnection(lws* wsi, const HttpResponse* response) {
+  if (!response || nextGeneration == UINT32_MAX) return -1;
+  if (response->grant_id && !grants.active(response->grant_id, Grants::Clock::now())) {
+    evict(wsi, LWS_CLOSE_STATUS_POLICY_VIOLATION, "grant ended");
+    return 0;
+  }
+  const Target& target = response->target;
+  const auto plan = planConnection(target.socket, response->guest);
+  if (!plan.open) {
+    const auto outcome = openOutcome(target, false, holdsInput());
+    if (outcome == OpenOutcome::busy) { evict(wsi, close_busy, "busy"); return 0; }
+    return -1;
+  }
+  if (target.socket == Socket::control) {
+    control = wsi; control_generation = ++nextGeneration; control_received.clear();
+    input->resetLocks();
+    control_ready = true; lws_callback_on_writable(wsi);
+    syncInputOwner();
+    return 0;
+  }
+  return startStream(wsi, target, plan);
+}
+
 void Server::release() { if (input) input->releaseAll(); }
 void Server::endStream(lws* wsi, bool handoff) {
   auto* slot = slotFor(wsi);
@@ -1508,51 +1548,88 @@ int serve(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t le
       if (parsed.socket == Socket::none || !localHost(s->config, wsi) || s->nextGeneration == UINT32_MAX) return 1;
       auto* response = static_cast<HttpResponse*>(user);
       response->grant_id = 0;
+      response->auth_epoch = 0;
       response->guest = false;
-      if (authenticated(s->config, wsi, true)) {
-        if (!allowedOrigin(s->config, wsi)) return 1;
-      } else {
-        const auto* grant = s->grants.find(websocketBearer(wsi), Grants::Clock::now());
-        if (!grant) return 1;
-        if (grant->scope == GrantScope::owner) {
-          if (!allowedOrigin(s->config, wsi)) return 1;
-        } else {
-          if (parsed.clipboard || (grant->scope == GrantScope::watch && parsed.socket != Socket::watch)) return 1;
-          response->guest = true;
-        }
-        response->grant_id = grant->id;
-      }
-      if (openOutcome(parsed, s->planConnection(parsed.socket, response->guest).open, s->holdsInput()) == OpenOutcome::reject) return 1;
+      response->auth_len = 0;
       response->target = parsed;
+      if (!s->config.token.empty()) {
+        const std::string peer = peerAddress(wsi);
+        if (!s->preauth.canAdmit(peer, s->config.proxy)) return 1;
+        std::memset(response->peer_ip, 0, sizeof(response->peer_ip));
+        std::memcpy(response->peer_ip, peer.data(), std::min(peer.size(), sizeof(response->peer_ip) - 1));
+        response->origin_allowed = allowedOrigin(s->config, wsi);
+        response->awaiting_auth = true;
+        return 0;
+      }
+      if (!allowedOrigin(s->config, wsi)) return 1;
+      response->origin_allowed = true;
+      response->awaiting_auth = false;
+      if (openOutcome(parsed, s->planConnection(parsed.socket, false).open, s->holdsInput()) == OpenOutcome::reject) return 1;
       return 0;
     }
     case LWS_CALLBACK_ESTABLISHED: {
-      if (s->nextGeneration == UINT32_MAX) return -1;
-      const auto* response = static_cast<HttpResponse*>(user);
-      if (response->grant_id && !s->grants.active(response->grant_id, Grants::Clock::now())) {
-        s->evict(wsi, LWS_CLOSE_STATUS_POLICY_VIOLATION, "grant ended");
+      auto* response = static_cast<HttpResponse*>(user);
+      if (!response || s->nextGeneration == UINT32_MAX) return -1;
+      if (response->awaiting_auth) {
+        if (!s->preauth.admit(wsi, response->peer_ip, s->config.proxy)) return -1;
+        lws_set_timer_usecs(wsi, 2000000);
         return 0;
       }
-      const Target& target = response->target;
-      const auto plan = s->planConnection(target.socket, response->guest);
-      if (!plan.open) {
-        const auto outcome = openOutcome(target, false, s->holdsInput());
-        if (outcome == OpenOutcome::busy) { s->evict(wsi, close_busy, "busy"); return 0; }
-        return -1;
-      }
-      if (target.socket == Socket::control) {
-        s->control = wsi; s->control_generation = ++s->nextGeneration; s->control_received.clear();
-        s->input->resetLocks();
-        s->control_ready = true; lws_callback_on_writable(wsi);
-        s->syncInputOwner();
-        return 0;
-      }
-      return s->startStream(wsi, target, plan);
+      return s->admitConnection(wsi, response);
     }
     case LWS_CALLBACK_RECEIVE: {
       if (s->closing.count(wsi)) return 0;
-      if (const auto* response = static_cast<HttpResponse*>(user); response && response->grant_id &&
-          !s->grants.active(response->grant_id, Grants::Clock::now())) { s->expireGrants(); return 0; }
+      auto* response = static_cast<HttpResponse*>(user);
+      if (response && response->awaiting_auth) {
+        if (!lws_frame_is_binary(wsi) || len > auth_frame_size - response->auth_len) {
+          clearPreauth(s, wsi, response);
+          return -1;
+        }
+        std::memcpy(response->auth_buf + response->auth_len, in, len);
+        response->auth_len += len;
+        if (!lws_is_final_fragment(wsi) || lws_remaining_packet_payload(wsi)) return 0;
+        std::string token;
+        const bool valid = parseAuthToken(response->auth_buf, response->auth_len, token);
+        clearPreauth(s, wsi, response);
+        lws_set_timer_usecs(wsi, LWS_SET_TIMER_USEC_CANCEL);
+        if (!valid) {
+          s->evict(wsi, LWS_CLOSE_STATUS_POLICY_VIOLATION, "unauthorized");
+          return 0;
+        }
+        if (secretEqual(token, s->config.token)) {
+          if (!response->origin_allowed) {
+            s->evict(wsi, LWS_CLOSE_STATUS_POLICY_VIOLATION, "forbidden");
+            return 0;
+          }
+          response->grant_id = 0;
+          response->guest = false;
+        } else {
+          const auto* grant = s->grants.find(token, Grants::Clock::now());
+          if (!grant) {
+            s->evict(wsi, LWS_CLOSE_STATUS_POLICY_VIOLATION, "unauthorized");
+            return 0;
+          }
+          if (grant->scope == GrantScope::owner) {
+            if (!response->origin_allowed) {
+              s->evict(wsi, LWS_CLOSE_STATUS_POLICY_VIOLATION, "forbidden");
+              return 0;
+            }
+            response->guest = false;
+          } else {
+            if (response->target.clipboard || (grant->scope == GrantScope::watch && response->target.socket != Socket::watch)) {
+              s->evict(wsi, LWS_CLOSE_STATUS_POLICY_VIOLATION, "forbidden");
+              return 0;
+            }
+            response->guest = true;
+          }
+          response->grant_id = grant->id;
+        }
+        return s->admitConnection(wsi, response);
+      }
+      if (response && response->grant_id && !s->grants.active(response->grant_id, Grants::Clock::now())) {
+        s->expireGrants();
+        return 0;
+      }
       auto* slot = s->slotFor(wsi);
       if (!slot && s->control != wsi) return -1;
       auto& received = slot ? slot->sub->received : s->control_received;
@@ -1567,8 +1644,12 @@ int serve(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t le
     }
     case LWS_CALLBACK_SERVER_WRITEABLE: {
       if (s->closing.count(wsi)) return 0;
-      if (const auto* response = static_cast<HttpResponse*>(user); response && response->grant_id &&
-          !s->grants.active(response->grant_id, Grants::Clock::now())) { s->expireGrants(); return 0; }
+      const auto* response = static_cast<HttpResponse*>(user);
+      if (response && response->awaiting_auth) return 0;
+      if (response && response->grant_id && !s->grants.active(response->grant_id, Grants::Clock::now())) {
+        s->expireGrants();
+        return 0;
+      }
       if (auto* slot = s->slotFor(wsi)) {
         const int result = s->writeSlot(*slot);
         if (slot->width) { s->width = slot->width; s->height = slot->height; }
@@ -1798,6 +1879,7 @@ int serve(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t le
     }
     case LWS_CALLBACK_TIMER:
       if (s->closing.erase(wsi)) return -1;
+      if (clearPreauth(s, wsi, static_cast<HttpResponse*>(user))) return -1;
       if (s->screenshot_client == wsi) { closeScreenshot(s, wsi, static_cast<HttpResponse*>(user)); return -1; }
 #ifdef RELAY_RTC
       if (auto* response = static_cast<HttpResponse*>(user); response && response->rtc_offer) {
@@ -1826,6 +1908,7 @@ int serve(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t le
       return -1;
     case LWS_CALLBACK_CLOSED:
       s->closing.erase(wsi);
+      clearPreauth(s, wsi, static_cast<HttpResponse*>(user));
       s->endStream(wsi);
       if (s->control == wsi) s->endControl();
 #ifdef RELAY_RTC

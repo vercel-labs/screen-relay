@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
+import { encodeAuth } from '../../dist/protocol/index.js';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '../..');
 const browserBin = join(root, 'node_modules/.bin/agent-browser');
@@ -139,7 +140,8 @@ try {
   assert.equal(view.status, 'Live · you have control', `the viewer status is "${view.status}"`);
   assert.equal(view.control, 'true', 'the first viewer did not claim idle input');
 
-  const watcher = new WebSocket(`ws://127.0.0.1:${port}/stream?view=1`, ['nsl1', `bearer.${relay.token}`]);
+  const watcher = new WebSocket(`ws://127.0.0.1:${port}/stream?view=1`, ['nsl1']);
+  watcher.addEventListener('open', () => watcher.send(encodeAuth(relay.token)), { once: true });
   try {
     await new Promise((resolve, reject) => {
       const timer = setTimeout(() => reject(new Error('the second viewer received no video')), 10000);

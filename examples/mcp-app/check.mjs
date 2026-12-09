@@ -14,6 +14,18 @@ const scope = process.env.SCREEN_RELAY_VIEWER_SCOPE ?? "watch";
 const embedOrigin = process.env.SCREEN_RELAY_EMBED_ORIGIN ?? "https://relay-test.claudemcpcontent.com";
 const token = process.env.SCREEN_RELAY_TOKEN ?? (await readFile(process.env.SCREEN_RELAY_TOKEN_FILE, "utf8")).trim();
 assert(/^[0-9a-f]{64}$/.test(token), "Set a valid token without putting it in tool arguments.");
+/** Builds the 52-byte NSL1 type 12 authentication message, wrapped in a masked WebSocket binary frame. */
+function socketAuthFrame(credential) {
+  const mask = randomBytes(4);
+  const message = Buffer.alloc(52);
+  message.write("NSL1", 0, "ascii");
+  message[4] = 1;
+  message[5] = 12;
+  message.writeUInt32BE(32, 16);
+  Buffer.from(credential, "hex").copy(message, 20);
+  for (let index = 0; index < message.length; index++) message[index] ^= mask[index % 4];
+  return Buffer.concat([Buffer.from([0x82, 0x80 | message.length]), mask, message]);
+}
 const client = new Client({ name: "relay-app-check", version: "0.1.0" });
 await client.connect(new StdioClientTransport({
   command: process.execPath,
@@ -142,7 +154,7 @@ try {
         Upgrade: "websocket",
         "Sec-WebSocket-Version": "13",
         "Sec-WebSocket-Key": randomBytes(16).toString("base64"),
-        "Sec-WebSocket-Protocol": `nsl1, bearer.${grant.token}`,
+        "Sec-WebSocket-Protocol": "nsl1",
         Origin: embedOrigin,
       },
     });
@@ -156,9 +168,41 @@ try {
     upgrade.on("upgrade", (response, socket) => {
       clearTimeout(timer);
       assert.equal(response.statusCode, 101);
-      socket.destroy();
-      console.log("Stream: scoped credential accepted on the expected viewer route.");
-      resolve();
+      socket.write(socketAuthFrame(grant.token));
+      const frameTimer = setTimeout(() => finish(new Error("Stream sent no NSL1 frame")), 10000);
+      let buffer = Buffer.alloc(0), settled = false;
+      const finish = (error) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(frameTimer);
+        socket.destroy();
+        if (error) reject(error);
+        else {
+          console.log("Stream: scoped credential accepted on the expected viewer route.");
+          resolve();
+        }
+      };
+      socket.on("data", (chunk) => {
+        buffer = Buffer.concat([buffer, chunk]);
+        while (buffer.length >= 2) {
+          let length = buffer[1] & 127, offset = 2;
+          if (length === 126) { if (buffer.length < 4) return; length = buffer.readUInt16BE(2); offset = 4; }
+          else if (length === 127) { if (buffer.length < 10) return; length = Number(buffer.readBigUInt64BE(2)); offset = 10; }
+          if (buffer.length < offset + length) return;
+          const opcode = buffer[0] & 15, payload = buffer.subarray(offset, offset + length);
+          buffer = buffer.subarray(offset + length);
+          if (opcode === 8) {
+            finish(new Error(`Stream closed with code ${payload.length >= 2 ? payload.readUInt16BE(0) : 0}`));
+            return;
+          }
+          if (opcode === 2 && payload.length >= 20 && payload.toString("ascii", 0, 4) === "NSL1") {
+            finish();
+            return;
+          }
+        }
+      });
+      socket.on("error", (error) => finish(error));
+      socket.on("close", () => finish(new Error("Stream closed before sending an NSL1 frame")));
     });
     upgrade.end();
   });

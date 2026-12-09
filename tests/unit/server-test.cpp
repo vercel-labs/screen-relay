@@ -282,6 +282,33 @@ int main() {
     assert(validGrantLabel("") && validGrantLabel("Alice-01_test.ok") && !validGrantLabel(std::string(33, 'a')));
   }
   {
+    uint8_t auth[auth_frame_size] = {'N', 'S', 'L', '1', 1, message_auth, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 32};
+    for (size_t i = 0; i < 32; ++i) auth[20 + i] = uint8_t(i);
+    std::string hex;
+    assert(parseAuthToken(auth, sizeof(auth), hex));
+    assert(hex == "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f");
+    assert(!parseAuthToken(auth, sizeof(auth) - 1, hex));
+    auth[8] = 1;
+    assert(!parseAuthToken(auth, sizeof(auth), hex));
+    auth[8] = 0;
+    auth[5] = 3;
+    assert(!parseAuthToken(auth, sizeof(auth), hex));
+  }
+  {
+    PreauthQueue queue;
+    int keys[80] = {};
+    for (int i = 0; i < 4; ++i) assert(queue.admit(&keys[i], "203.0.113.10", false));
+    assert(!queue.admit(&keys[4], "203.0.113.10", false));
+    assert(queue.admit(&keys[5], "203.0.113.11", false));
+    assert(queue.admit(&keys[6], "127.0.0.1", false));
+    assert(queue.release(&keys[0]));
+    assert(queue.admit(&keys[4], "203.0.113.10", false));
+    PreauthQueue proxied;
+    for (int i = 0; i < 64; ++i) assert(proxied.admit(&keys[i], "10.0.0.1", true));
+    assert(!proxied.admit(&keys[64], "10.0.0.1", true));
+    assert(proxied.admit(&keys[65], "127.0.0.1", true));
+  }
+  {
     unsigned char first[300] = {}, second[300] = {};
     assert(secureRandom(first, sizeof(first)) && secureRandom(second, sizeof(second)));
     assert(std::memcmp(first, second, sizeof(first)) != 0);
@@ -363,7 +390,7 @@ int main() {
     assert(openOutcome(Target{Socket::stream, false, AudioFormat::opus, true}, false, true) == OpenOutcome::busy);
     assert(openOutcome(Target{Socket::stream, false, AudioFormat::pcm, false}, false, true) == OpenOutcome::busy);
     assert(openOutcome(Target{Socket::stream, true, AudioFormat::opus, true}, false, true) == OpenOutcome::busy);
-    assert(openOutcome(Target{Socket::stream, false, AudioFormat::none, true}, false, true) == OpenOutcome::reject);
+    assert(openOutcome(Target{Socket::stream, false, AudioFormat::none, true}, false, true) == OpenOutcome::busy);
     assert(openOutcome(Target{Socket::stream, false, AudioFormat::none, true}, false, false) == OpenOutcome::reject);
     assert(openOutcome(Target{Socket::take, false, AudioFormat::none, true}, false, true) == OpenOutcome::reject);
     assert(openOutcome(Target{Socket::watch, false, AudioFormat::none, true}, false, true) == OpenOutcome::reject);
