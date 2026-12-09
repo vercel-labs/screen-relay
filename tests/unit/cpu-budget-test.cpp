@@ -4,6 +4,8 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <random>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -66,9 +68,10 @@ int main() {
   assert(unifiedQuotaCpus("") == 0);
   assert(unifiedQuotaCpus("18446744073709551615 100000\n") == 0);
 
-  const std::filesystem::path root = std::filesystem::temp_directory_path() / "relay-cpu-budget-test";
-  std::filesystem::remove_all(root);
-  std::filesystem::create_directories(root);
+  std::random_device random;
+  const auto root = std::filesystem::temp_directory_path() /
+      ("relay-cpu-budget-test-" + std::to_string(random()) + "-" + std::to_string(random()));
+  if (!std::filesystem::create_directory(root)) throw std::runtime_error("temporary test directory already exists");
   const std::string proc = root.generic_string();
   std::string mount = proc + "/sys/fs/cgroup";
   for (size_t i = 0; i < mount.size(); ++i) {

@@ -3,7 +3,9 @@ core	pkg-config	pkg-config	pkgconf-pkg-config	pkgconf	pkgconf
 core	setpriv	util-linux	util-linux	util-linux	setpriv
 core	x264-dev	libx264-dev	x264-devel	x264	x264-dev
 core	libwebsockets-dev	libwebsockets-dev	libwebsockets-devel	libwebsockets	libwebsockets-dev openssl-dev
+core	opus-dev	libopus-dev	opus-devel	opus	opus-dev
 core	zlib-dev	zlib1g-dev	zlib-ng-compat-devel	zlib	zlib-dev
+core	pulse-dev	libpulse-dev	pulseaudio-libs-devel	libpulse	pulseaudio-dev
 core	linux-headers	-	-	-	linux-headers
 x11	libx11-dev	libx11-dev	libX11-devel	libx11	libx11-dev
 x11	libxext-dev	libxext-dev	libXext-devel	libxext	libxext-dev
@@ -36,3 +38,8 @@ wayland	xkbcommon-dev	libxkbcommon-dev	libxkbcommon-devel	libxkbcommon	libxkbcom
 wayland	sway	sway	sway	sway	sway
 wayland	Xwayland	xwayland	xorg-x11-server-Xwayland	xorg-xwayland	xwayland
 wayland	foot	foot	foot	foot	foot
+audio	pulseaudio	pulseaudio	pulseaudio	pulseaudio	pulseaudio
+audio	alsa-pulse	libasound2-plugins	alsa-plugins-pulseaudio	pulseaudio-alsa	alsa-plugins-pulse
+pipewire	pipewire-pulse	pipewire-pulse	pipewire-pulseaudio	pipewire-pulse	pipewire-pulse
+pipewire	pipewire-alsa	pipewire-alsa	pipewire-alsa	pipewire-alsa	pipewire-alsa
+pipewire	pipewire-audio	pipewire-audio	-	-	-

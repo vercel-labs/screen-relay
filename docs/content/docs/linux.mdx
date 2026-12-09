@@ -1,19 +1,19 @@
 ---
 title: Linux
-description: Install, start, and attach to X11 or Wayland desktops on Linux.
+description: Install, start, and attach to X11, Wayland, or headless Android displays on Linux.
 ---
 
-Linux has two backends: `x11`, the default, and `wayland`. Choose one with `--backend`. X11 with XFCE is set up on every distribution that screen-relay installs packages on.
+Linux has three backends: `x11` (the default), `wayland`, and `android`. Choose one with `--backend`. X11 with XFCE is set up on every distribution that screen-relay installs packages on.
 
 <Video src="/demos/linux.mp4" light="/demos/linux.jpg" previewAriaLabel="Play the Linux demo" playing muted loop playsInline />
 
-| | X11 | Wayland |
-| --- | --- | --- |
-| Default | Yes. `up` uses X11 when the engine includes it, otherwise Wayland. | No. Use `--backend wayland`. |
-| Virtual display | A virtual X display | A headless sway desktop |
-| Default desktop | XFCE | The foot terminal, on headless sway with XWayland |
-| Attaches to | An existing X display, with `--display` | A running wlroots-based compositor, with `--display "$WAYLAND_DISPLAY"` |
-| `--output` | No. `--output` is available only with Wayland. | Yes, to choose an output by name |
+| | X11 | Wayland | Android |
+| --- | --- | --- | --- |
+| Default | Yes. `up` uses X11 when the engine includes it, otherwise Wayland or Android. | No. Use `--backend wayland`. | No. Use `--backend android`. |
+| Virtual display | A virtual X display | A headless sway desktop | Headless Android container (`hwcomposer.sock` `memfd` frames) |
+| Default desktop | XFCE | The foot terminal, on headless sway with XWayland | Managed by the Android container |
+| Attaches to | An existing X display, with `--display` | A running wlroots-based compositor, with `--display "$WAYLAND_DISPLAY"` | `RELAY_ANDROID_SOCK` (default `/tmp/ipc/hwcomposer.sock`) |
+| `--output` | No. `--output` is available only with Wayland. | Yes, to choose an output by name | No |
 
 ## Install
 
@@ -24,13 +24,15 @@ npm install -g screen-relay
 screen-relay install
 screen-relay install --backend x11
 screen-relay install --backend wayland
+screen-relay install --backend android
 screen-relay install --backend all
 ```
 
 - `screen-relay install` with no `--backend` sets up X11. `--backend x11` does the same.
 - X11 installs the X11 packages and XFCE, then builds the engine.
 - Wayland installs sway, XWayland, and foot, then builds the engine.
-- `--backend all` sets up both backends.
+- Android installs the core build tools and libraries without X11 or Wayland packages, then builds the engine with the `android` backend.
+- `--backend all` sets up X11 and Wayland.
 
 Adding a backend keeps the ones the engine already has.
 
@@ -73,9 +75,21 @@ screen-relay needs the compositor's `XDG_RUNTIME_DIR`. If it is unset and the co
 
 If the output is outside the [size limits](#limits), create a headless output with `swaymsg create_output` or `hyprctl output create headless screen-relay`, configure it to a supported size, and select it with `--output`. Move a window or workspace onto that output to see it in the viewer.
 
+## Audio
+
+A managed session runs its own private, unprivileged PulseAudio daemon, with a virtual speaker and a virtual microphone as the session defaults. The desktop can play sound and record from the microphone without a kernel driver, and nothing reaches the host's own audio devices. Apps started with `screen-relay run` use the session's audio settings. `screen-relay down` stops the daemon.
+
+An attached session (`--display`) uses the existing PulseAudio or `pipewire-pulse` server for desktop audio output, so the captured sound is the host's own mix. screen-relay adds a relay-named virtual microphone only when that server allows it, and leaves the server's default devices unchanged. Otherwise the microphone is unavailable.
+
+`screen-relay install` installs PulseAudio and the ALSA PulseAudio plugin as an optional step. On a host that already runs PipeWire's PulseAudio support (`pipewire-pulse`), it skips that step and leaves the PipeWire packages in place.
+
+If PulseAudio is missing or fails, audio is unavailable and video, input, and clipboard keep working. `/capabilities`, `screen-relay status`, and `screen-relay doctor` report it.
+
+Microphone input works on Linux only. When a desktop app starts recording from the session microphone, the viewer that holds control opens the host microphone automatically once the browser allows it, and releases the hardware when the app stops. A live-microphone indicator stays visible while it is open. [Remote access](/docs/remote-access#audio) covers microphone use for remote viewers.
+
 ## Check the machine
 
-Both backends check the engine, the required libraries, and the default port.
+Each backend checks the engine, the required libraries, and the default port.
 
 ### X11
 
@@ -117,3 +131,44 @@ Wayland works with these compositors:
 - The output's size is fixed for the session. Restart screen-relay after changing it.
 - The cursor image is not streamed. The viewer shows its own arrow.
 - The clipboard needs the `wlr-data-control` protocol, which sway and labwc provide. Without it, the session works and `capabilities.clipboard` is `false`.
+
+## Android
+
+The `android` backend streams headless Android containers on Linux (`x86_64` and `arm64`) without X11, Wayland, or `/dev/uinput`.
+
+<Video src="/demos/android.mp4" light="/demos/android.jpg" previewAriaLabel="Play the Android demo" playing muted loop playsInline />
+
+### Start an Android session
+
+```sh
+screen-relay install --backend android
+RELAY_ANDROID_SIZE=720x1520 screen-relay up -d --backend android
+```
+
+To build and run the engine directly from a source checkout, build the viewer assets first and pass `--viewer-dir`:
+
+```sh
+npm run build
+make BACKENDS=android relay-engine
+RELAY_ANDROID_SIZE=720x1520 ./relay-engine --backend android --viewer-dir dist/viewer
+```
+
+To verify host dependencies for Android, run `SCREEN_RELAY_BACKEND=android screen-relay doctor`.
+
+### Environment variables
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `RELAY_ANDROID_SOCK` | `/tmp/ipc/hwcomposer.sock` | UNIX socket receiving `memfd` RGBA frames from `hwcomposer` |
+| `RELAY_ANDROID_SIZE` | `720x1520` | Even `WIDTHxHEIGHT` matching the Android display surface |
+| `RELAY_ANDROID_INPUT_FIFO` | `/tmp/ipc/input.fifo` | Mode `0600` FIFO inside an engine-owned, non-world-writable directory for `D/M/U/K/T/W` input events |
+
+### Android limits
+
+- Before the first frame arrives, or while `RELAY_ANDROID_SOCK` is absent or rejected, the stream sends a black frame and stays running until a valid producer connects.
+- RGBA-to-BGRA conversion uses SIMD on `x86_64` (AVX2 when the CPU supports it) and `arm64` (NEON), with a scalar fallback, and applies adaptive scanline settle detection to avoid tearing during software rendering.
+- Both `RELAY_ANDROID_SOCK` and `RELAY_ANDROID_INPUT_FIFO` fail closed if the parent directory is world-writable or owned by another UID, if the socket or FIFO path is a symlink or has the wrong file type, or if the frame socket peer runs under another UID.
+- Text input accepts printable ASCII, newline, and tab. Non-ASCII Unicode characters return `unsupported_input`.
+- `display.resolution`, `--display`, and `--output` are not used with `android`. Set `RELAY_ANDROID_SIZE` and `RELAY_ANDROID_SOCK` instead.
+- Clipboard sync is not supported (`capabilities.clipboard` is `false`).
+

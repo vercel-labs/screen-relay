@@ -3,10 +3,10 @@ import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { createContext, runInContext } from 'node:vm';
 
-function viewer({ devicePixelRatio = 1, storage, decode = true, deferDecode = false, fetch = async () => ({ ok: false, status: 401 }), navigator, hash = '' } = {}) {
-  const listeners = {}, windowListeners = {}, elements = {}, sockets = [], trace = [], animationFrames = new Map(), timers = [];
+function viewer({ devicePixelRatio = 1, storage, decode = true, deferDecode = false, fetch = async () => ({ ok: false, status: 401 }), navigator, hash = '', rtc, audio } = {}) {
+  const listeners = {}, windowListeners = {}, elements = {}, sockets = [], trace = [], animationFrames = new Map(), timers = [], intervals = new Map();
   const decodeQueue = [];
-  let now = 0, nextAnimationFrame = 1;
+  let now = 0, nextAnimationFrame = 1, nextInterval = 1;
   const element = () => {
     const children = {};
     return {
@@ -14,7 +14,7 @@ function viewer({ devicePixelRatio = 1, storage, decode = true, deferDecode = fa
       value: '', attributes: {}, handlers: {}, text: '', textWrites: 0,
       get textContent() { return this.text; },
       set textContent(value) { this.text = value; this.textWrites++; },
-      getContext: () => ({ drawImage(frame) { trace.push(['draw', frame.timestamp]); } }),
+      getContext: () => ({ drawImage(frame) { trace.push(['draw', frame.timestamp]); }, putImageData() {} }),
       addEventListener(name, callback) {
         const previous = this.handlers[name];
         this.handlers[name] = previous ? (event) => { previous(event); callback(event); } : callback;
@@ -35,7 +35,7 @@ function viewer({ devicePixelRatio = 1, storage, decode = true, deferDecode = fa
   class Socket {
     static OPEN = 1;
     static CLOSING = 2;
-    constructor(url, protocols) { this.url = String(url); this.protocols = [...protocols]; this.readyState = Socket.OPEN; this.events = []; this.inputs = []; this.waits = []; sockets.push(this); }
+    constructor(url, protocols) { this.url = String(url); this.protocols = [...protocols]; this.readyState = Socket.OPEN; this.events = []; this.inputs = []; this.waits = []; this.masks = []; this.mic = []; sockets.push(this); }
     send(data) {
       const offset = data instanceof ArrayBuffer ? 0 : data.byteOffset;
       const length = data instanceof ArrayBuffer ? data.byteLength : data.byteLength;
@@ -43,6 +43,8 @@ function viewer({ devicePixelRatio = 1, storage, decode = true, deferDecode = fa
       if (type === 2 && this.failAck === view.getUint32(12)) throw new Error('send failed');
       this.events.push([type, view.getUint32(12)]);
       if (type === 2) { trace.push(['ack', view.getUint32(12)]); this.waits.push(length > 20 ? view.getUint32(20) : 0); }
+      if (type === 11) this.masks.push(view.getUint8(20));
+      if (type === 9) this.mic.push(length - 20);
       if (type === 3) {
         const event = view.getUint8(20);
         this.inputs.push(event === 6 ? { event, axis: view.getUint16(22), delta: view.getInt32(24) } : { event, code: view.getUint16(22), modifiers: view.getUint16(34) });
@@ -70,17 +72,20 @@ function viewer({ devicePixelRatio = 1, storage, decode = true, deferDecode = fa
   document.activeElement = document.body;
   const context = createContext({
     document, window: { devicePixelRatio, VideoDecoder: Decoder, EncodedVideoChunk: true, addEventListener: (name, callback) => { windowListeners[name] = callback; } },
-    location: { protocol: 'http:', hostname: 'localhost', host: 'localhost', hash, pathname: '/', search: '' },
+    location: { protocol: 'http:', hostname: 'localhost', host: 'localhost', href: 'http://localhost/', hash, pathname: '/', search: '' },
     history: { replaceState() {} },
-    URL, URLSearchParams, AbortSignal, WebSocket: Socket, VideoDecoder: Decoder,
+    URL, URLSearchParams, AbortSignal, AbortController, WebSocket: Socket, VideoDecoder: Decoder,
     EncodedVideoChunk: class { constructor(options) { Object.assign(this, options); } },
+    ImageData: class { constructor(pixels, width, height) { this.pixels = pixels; this.width = width; this.height = height; } },
     MutationObserver: class { observe() {} }, ResizeObserver: class { observe() {} },
-    performance: { now: () => now }, setInterval: () => 1, clearInterval() {},
+    performance: { now: () => now },
+    setInterval: (callback) => { const id = nextInterval++; intervals.set(id, callback); return id; },
+    clearInterval: (id) => { intervals.delete(id); },
     setTimeout: (callback) => timers.push(callback) - 1,
     clearTimeout(id) { delete timers[id]; }, navigator,
     requestAnimationFrame(callback) { const id = nextAnimationFrame++; animationFrames.set(id, callback); return id; },
     cancelAnimationFrame(id) { animationFrames.delete(id); },
-    fetch, localStorage: storage,
+    fetch, localStorage: storage, ...rtc?.globals, ...audio?.globals,
   });
   runInContext(readFileSync('dist/viewer/viewer.js', 'utf8'), context);
   const frame = (seq, width = 1280, height = 720, payloadLength = 8, stamp = seq, generation = 1) => runInContext(`(() => {
@@ -111,7 +116,7 @@ function viewer({ devicePixelRatio = 1, storage, decode = true, deferDecode = fa
     callback?.();
   };
   const timersAfter = (mark) => { const end = timers.length; for (let index = mark; index < end; index++) runTimer(index); };
-  return { context, document, listeners, windowListeners, sockets, trace, frame, tick, refresh, timerCount: () => timers.length, timersAfter, runTimer, setTime: (time) => { now = time; }, decodeAll: () => { while (decodeQueue.length) decodeQueue.shift()(); } };
+  return { context, document, listeners, windowListeners, sockets, trace, frame, tick, refresh, hudTick: async () => { for (const callback of [...intervals.values()]) await callback(); }, intervalCount: () => intervals.size, timerCount: () => timers.length, timersAfter, runTimer, setTime: (time) => { now = time; }, decodeAll: () => { while (decodeQueue.length) decodeQueue.shift()(); } };
 }
 
 const traced = (app, type) => app.trace.filter((event) => event[0] === type).map((event) => event[1]);
@@ -580,7 +585,7 @@ test('an ACK reports how long the frame sat in the viewer, in microseconds', () 
   assert.deepEqual(app.sockets[0].waits, [40000]);
 });
 
-function playout({ seconds, stall = () => 0, idleAt = -1, idleJump = 0, rate = 60 }) {
+function playout({ seconds, stall = () => 0, idleAt = -1, idleJump = 0, rate = 60, displayRate = 60 }) {
   const app = viewer(), interval = 1000 / rate, base = 50, drawnAt = [], arrivals = [];
   let sequence = 0, lastDrawn = 0;
   for (let capture = 0; capture < seconds * 1000; capture += interval) {
@@ -595,7 +600,7 @@ function playout({ seconds, stall = () => 0, idleAt = -1, idleJump = 0, rate = 6
       lastArrival = time;
       next++;
     }
-    if (time >= refreshAt) { app.refresh(time); refreshAt += 1000 / 60; }
+    if (time >= refreshAt) { app.refresh(time); refreshAt += 1000 / displayRate; }
     const drawn = traced(app, 'draw').length;
     if (drawn !== lastDrawn) { drawnAt.push(time); lastDrawn = drawn; }
   }
@@ -644,6 +649,22 @@ test('every frame is acknowledged once and in order under stalls', () => {
   assert.ok(acked.length >= frames - 8);
   const closed = traced(app, 'close').slice(0, acked.length);
   assert.deepEqual(closed, [...closed].sort((a, b) => a - b));
+});
+
+test('an oversampled 240 fps stream draws the latest due frame smoothly on both 60 Hz and 120 Hz displays', () => {
+  for (const [displayRate, minUs, maxUs] of [[60, 12_000, 22_000], [120, 4_000, 13_000]]) {
+    const { app, frames } = playout({ seconds: 3, rate: 240, displayRate });
+    const drawn = traced(app, 'draw');
+    const acked = traced(app, 'ack');
+    assert.deepEqual(acked, Array.from({ length: acked.length }, (_, index) => index + 1));
+    assert.ok(acked.length >= frames - 4);
+    const steady = drawn.slice(10, -2);
+    const gapsUs = steady.slice(1).map((stamp, i) => stamp - steady[i]);
+    const maxGapUs = Math.max(...gapsUs);
+    const minGapUs = Math.min(...gapsUs);
+    assert.ok(maxGapUs <= maxUs, `${displayRate} Hz: maxGapUs=${maxGapUs} (min=${minGapUs})`);
+    assert.ok(minGapUs >= minUs, `${displayRate} Hz: minGapUs=${minGapUs} (max=${maxGapUs})`);
+  }
 });
 
 const FRAME_MS = 16.667;
@@ -1254,4 +1275,801 @@ test('an ended grant stays disconnected until a new credential is supplied', () 
   app.document.querySelector('#connection-panel').handlers.submit({ preventDefault() {} });
   assert.equal(app.sockets.at(-1).url, 'ws://localhost/stream?clipboard=1');
   assert.equal(action('control').hidden, false);
+});
+
+test('a WebRTC link falls back to the WebSocket stream when the engine does not offer WebRTC', async () => {
+  const app = viewer({ hash: '#transport=rtc' });
+  await settle();
+  assert.equal(app.sockets.length, 1);
+  assert.equal(app.sockets[0].url, 'ws://localhost/stream?clipboard=1');
+  const stats = await app.context.window.__relayRtcStats();
+  assert.equal(stats.transportMode, 'rtc');
+  assert.equal(stats.transportState, 'rtc-fallback-ws');
+  assert.equal(stats.transport.reason, 'the engine does not offer WebRTC');
+});
+
+test('a WebRTC-only link reports the failure and opens no WebSocket', async () => {
+  const app = viewer({ hash: '#transport=rtc-only' });
+  await settle();
+  assert.equal(app.sockets.length, 0);
+  assert.equal(app.document.querySelector('#status').textContent, 'WebRTC failed: the engine does not offer WebRTC');
+  const stats = await app.context.window.__relayRtcStats();
+  assert.equal(stats.transportMode, 'rtc-only');
+  assert.equal(stats.transportState, 'rtc-failed');
+  assert.equal(stats.transport.reason, 'the engine does not offer WebRTC');
+});
+
+function fakeRtc({ sdp = 'offer-sdp' } = {}) {
+  const peers = [];
+  class Channel {
+    constructor(label) { this.label = label; this.readyState = 'open'; this.binaryType = ''; this.sent = []; this.onmessage = null; }
+    send(data) { this.sent.push(data); }
+    close() { this.readyState = 'closed'; }
+  }
+  class Peer {
+    constructor() { this.connectionState = 'new'; this.iceGatheringState = 'complete'; this.channels = []; this.transceivers = []; peers.push(this); }
+    addTransceiver(kind, init = {}) {
+      const transceiver = { kind, direction: init.direction, receiver: {}, sender: { tracks: [], async replaceTrack(track) { this.tracks.push(track); } }, setCodecPreferences() {} };
+      this.transceivers.push(transceiver);
+      return transceiver;
+    }
+    createDataChannel(label) { const channel = new Channel(label); this.channels.push(channel); return channel; }
+    async createOffer() { return { type: 'offer', sdp }; }
+    async setLocalDescription(description) { this.localDescription = description; }
+    async setRemoteDescription(description) { this.remoteDescription = description; }
+    addEventListener() {}
+    async getStats() { return this.statsSource ? this.statsSource() : new Map(); }
+    close() { this.closed = true; }
+    connect() { this.connectionState = 'connected'; this.onconnectionstatechange?.(); }
+  }
+  return {
+    peers,
+    globals: {
+      RTCPeerConnection: Peer,
+      RTCRtpReceiver: { getCapabilities: () => null },
+      MediaStream: class { constructor(tracks) { this.tracks = tracks; } },
+    },
+  };
+}
+
+function rtcMessage(app, { type, generation, sequence = 0, cursor = false }) {
+  return runInContext(`(() => {
+    const data = new ArrayBuffer(${cursor ? 44 : 20}), view = new DataView(data);
+    view.setUint32(0, 0x4e534c31); view.setUint8(4, 1); view.setUint8(5, ${type});
+    view.setUint32(8, ${generation}); view.setUint32(12, ${sequence}); view.setUint32(16, ${cursor ? 24 : 0});
+    ${cursor ? 'view.setUint16(20, 2); view.setUint16(22, 2); new Uint8Array(data, 28).fill(255);' : ''}
+    return data;
+  })()`, app.context);
+}
+
+const ackTypes = (channel) => channel.sent.filter((bytes) => bytes[5] === 2);
+
+test('the default transport opens the WebSocket at once and stays live when the engine has no WebRTC', async () => {
+  const requests = [];
+  const app = viewer({
+    fetch: async (path) => {
+      requests.push(path);
+      return path === '/capabilities' ? { ok: true, json: async () => ({ fps: 60, clipboard: true, rtc: false, encoder: 'h264' }) } : { ok: false, status: 404 };
+    },
+  });
+  assert.equal(app.sockets.length, 1);
+  assert.equal(app.sockets[0].url, 'ws://localhost/stream?clipboard=1');
+  await settle();
+  app.sockets[0].onopen();
+  app.frame(1);
+  app.tick(0);
+  const stats = await app.context.window.__relayRtcStats();
+  assert.equal(stats.transportMode, 'auto');
+  assert.equal(stats.transportState, 'ws-live');
+  assert.equal(stats.transport.rtcProbe, 'idle');
+  assert.equal(stats.probe, null);
+  assert.deepEqual(requests, ['/capabilities']);
+  assert.equal(app.context.window.nativeStats.decodeerrors, 0);
+  assert.equal(app.document.querySelector('#status').textContent, 'Live · you have control');
+  assert.equal(app.sockets[0].readyState, 1);
+});
+
+test('an explicit WebSocket transport never probes WebRTC, even when the engine offers it', async () => {
+  const requests = [];
+  const app = viewer({
+    hash: '#transport=ws',
+    rtc: fakeRtc(),
+    fetch: async (path) => {
+      requests.push(path);
+      return path === '/capabilities' ? { ok: true, json: async () => ({ fps: 60, rtc: true }) } : { ok: false, status: 404 };
+    },
+  });
+  app.sockets[0].onopen();
+  await settle();
+  const stats = await app.context.window.__relayRtcStats();
+  assert.equal(stats.transportMode, 'ws');
+  assert.equal(stats.transportState, 'ws-live');
+  assert.equal(stats.transport.rtcProbe, 'unavailable');
+  assert.deepEqual(requests, ['/capabilities']);
+});
+
+test('the background probe keeps the WebSocket stream live and hands over only once its video plays', async () => {
+  const rtc = fakeRtc();
+  const requests = [];
+  const app = viewer({
+    rtc,
+    fetch: async (path, options = {}) => {
+      requests.push([path, options.method ?? 'GET']);
+      if (path === '/capabilities') return { ok: true, json: async () => ({ fps: 60, rtc: true, encoder: 'h264', transfer_tier: 2 }) };
+      if (path === '/rtc/config') return { ok: true, json: async () => ({ enabled: true }) };
+      if (path === '/rtc') return { ok: true, headers: { get: () => '/rtc/sessions/7' }, text: async () => 'answer-sdp' };
+      return { ok: false, status: 404 };
+    },
+  });
+  const video = app.document.querySelector('#video');
+  video.hidden = true;
+  app.sockets[0].onopen();
+  app.frame(1);
+  await settle();
+  await settle();
+  assert.equal(rtc.peers.length, 1);
+  const peer = rtc.peers[0], events = peer.channels[1];
+  assert.deepEqual(requests, [['/capabilities', 'GET'], ['/rtc/config', 'GET'], ['/rtc', 'POST']]);
+  let stats = await app.context.window.__relayRtcStats();
+  assert.equal(stats.transportState, 'ws-live');
+  assert.equal(stats.transport.rtcProbe, 'probing');
+  assert.equal(app.sockets[0].readyState, 1);
+  const probeMark = app.timerCount();
+  events.onmessage({ data: rtcMessage(app, { type: 1, generation: 5, sequence: 1 }) });
+  events.onmessage({ data: rtcMessage(app, { type: 6, generation: 5, cursor: true }) });
+  app.timersAfter(probeMark);
+  assert.equal(ackTypes(events).length, 1);
+  assert.equal(app.document.querySelector('#cursor').hidden, true);
+  peer.connect();
+  stats = await app.context.window.__relayRtcStats();
+  assert.equal(stats.transportState, 'ws-live');
+  assert.equal(app.sockets[0].readyState, 1);
+  assert.equal(app.document.querySelector('#screen').hidden, false);
+  video.videoWidth = 1280;
+  video.videoHeight = 720;
+  video.handlers.playing();
+  assert.equal(app.sockets[0].readyState, 2);
+  assert.equal(app.sockets[0].events.at(-1), 'close');
+  assert.equal(app.document.querySelector('#screen').hidden, true);
+  assert.equal(video.hidden, false);
+  stats = await app.context.window.__relayRtcStats();
+  assert.equal(stats.transportMode, 'auto');
+  assert.equal(stats.transportState, 'rtc-live');
+  assert.equal(stats.transport.fallback, true);
+  assert.equal(app.document.querySelector('#cursor').hidden, true);
+  assert.equal(video.style.cursor, 'none');
+  assert.equal(app.document.querySelector('#screen').style.cursor, 'default');
+  app.document.querySelector('#video').handlers.pointermove({ clientX: 100, clientY: 100, pointerType: 'mouse' });
+  assert.equal(app.document.querySelector('#cursor').hidden, false);
+  const mark = app.timerCount();
+  events.onmessage({ data: rtcMessage(app, { type: 1, generation: 5, sequence: 2 }) });
+  app.timersAfter(mark);
+  const acks = ackTypes(events);
+  assert.equal(acks.length, 2);
+  const ack = new DataView(acks.at(-1).buffer, acks.at(-1).byteOffset, acks.at(-1).byteLength);
+  assert.equal(ack.getUint32(8), 5);
+  assert.equal(ack.getUint32(12), 2);
+  assert.equal(ack.byteLength, 24);
+});
+
+test('WebRTC clipboard notices pass the active generation and sync remote copies', async () => {
+  const rtc = fakeRtc();
+  const written = [];
+  const app = viewer({
+    hash: '#transport=rtc',
+    rtc,
+    navigator: { clipboard: { writeText: async (text) => { written.push(text); } } },
+    fetch: async (path) => {
+      if (path === '/capabilities') return { ok: true, json: async () => ({ fps: 60, rtc: true, clipboard: true }) };
+      if (path === '/rtc/config') return { ok: true, json: async () => ({ enabled: true }) };
+      if (path === '/rtc') return { ok: true, headers: { get: () => '/rtc/sessions/9' }, text: async () => 'answer-sdp' };
+      if (path === '/clipboard') return { ok: true, json: async () => ({ text: 'copied-over-rtc' }) };
+      return { ok: false, status: 404 };
+    },
+  });
+  await settle();
+  const peer = rtc.peers[0];
+  const events = peer.channels.find((channel) => channel.label === 'events');
+  const video = app.document.querySelector('#video');
+  peer.connect();
+  video.handlers.playing();
+  events.onmessage({ data: rtcMessage(app, { type: 1, generation: 9, sequence: 1 }) });
+  events.onmessage({ data: rtcMessage(app, { type: 7, generation: 9 }) });
+  await settle();
+  assert.deepEqual(written, ['copied-over-rtc']);
+});
+
+const rtcReport = (bytes, frames, width = 1920, height = 1080) => new Map([
+  ['inbound-1', { type: 'inbound-rtp', kind: 'video', bytesReceived: bytes, framesDecoded: frames, frameWidth: width, frameHeight: height }],
+]);
+
+async function rtcViewer() {
+  const rtc = fakeRtc();
+  const app = viewer({
+    hash: '#transport=rtc',
+    rtc,
+    fetch: async (path) => {
+      if (path === '/capabilities') return { ok: true, json: async () => ({ fps: 60, rtc: true, encoder: 'h264', transfer_tier: 2 }) };
+      if (path === '/rtc/config') return { ok: true, json: async () => ({ enabled: true }) };
+      if (path === '/rtc') return { ok: true, headers: { get: () => '/rtc/sessions/7' }, text: async () => 'answer-sdp' };
+      return { ok: false, status: 404 };
+    },
+  });
+  await settle();
+  await settle();
+  const peer = rtc.peers[0];
+  const video = app.document.querySelector('#video');
+  video.videoWidth = 1920;
+  video.videoHeight = 1080;
+  peer.connect();
+  return { rtc, app, peer, video, hud: () => app.document.querySelector('#hud').textContent };
+}
+
+test('the HUD reports drawn FPS and stream Mbps over WebRTC', async () => {
+  const { app, peer, video, hud } = await rtcViewer();
+  peer.statsSource = () => rtcReport(100_000_000, 60);
+  video.handlers.playing();
+  await settle();
+  assert.equal(app.context.window.nativeStats.bytes, 0);
+  assert.equal(app.context.window.nativeStats.drawn, 0);
+  peer.statsSource = () => rtcReport(102_000_000, 120);
+  app.setTime(1000);
+  await app.hudTick();
+  assert.match(hud(), /Stream 1920x1080 @ 60 fps · h264 · tier 2 · WebRTC/);
+  assert.match(hud(), /Drawn FPS: 60\.0/);
+  assert.match(hud(), /Stream Mbps: 16\.00/);
+  assert.equal(app.context.window.nativeStats.bytes, 2_000_000);
+  assert.equal(app.context.window.nativeStats.drawn, 60);
+});
+
+test('presented video frames drive the WebRTC FPS when requestVideoFrameCallback exists', async () => {
+  const { app, peer, video, hud } = await rtcViewer();
+  const callbacks = [];
+  video.requestVideoFrameCallback = (callback) => { callbacks.push(callback); return callbacks.length; };
+  video.cancelVideoFrameCallback = () => {};
+  peer.statsSource = () => rtcReport(1_000_000, 300);
+  video.handlers.playing();
+  await settle();
+  assert.equal(callbacks.length, 1);
+  app.setTime(1000);
+  const tick = app.hudTick();
+  callbacks.shift()();
+  callbacks.shift()();
+  callbacks.shift()();
+  await tick;
+  assert.equal(app.context.window.nativeStats.drawn, 3);
+  assert.match(hud(), /Drawn FPS: 3\.0/);
+});
+
+test('WebRTC stats samples never overlap and a counter reset does not report a rate', async () => {
+  const { app, peer, video, hud } = await rtcViewer();
+  const pending = [];
+  peer.statsSource = () => new Promise((resolve) => pending.push(resolve));
+  video.handlers.playing();
+  assert.equal(pending.length, 1);
+  app.setTime(1000);
+  const first = app.hudTick();
+  assert.equal(pending.length, 1);
+  pending[0](rtcReport(100_000_000, 60));
+  await settle();
+  await first;
+  assert.equal(app.context.window.nativeStats.bytes, 0);
+  peer.statsSource = () => new Promise((resolve) => pending.push(resolve));
+  app.setTime(2000);
+  const second = app.hudTick();
+  assert.equal(pending.length, 2);
+  pending[1](rtcReport(10, 61));
+  await second;
+  peer.statsSource = () => rtcReport(10, 61);
+  app.setTime(3000);
+  await app.hudTick();
+  assert.match(hud(), /Stream Mbps: 0\.00/);
+  assert.equal(app.context.window.nativeStats.bytes, 0);
+});
+
+test('falling back from WebRTC waits for the session delete before opening the WebSocket', async () => {
+  const rtc = fakeRtc();
+  const requests = [];
+  let settleDelete;
+  const app = viewer({
+    hash: '#transport=rtc',
+    rtc,
+    fetch: async (path, options = {}) => {
+      requests.push([path, options.method ?? 'GET']);
+      if (path === '/capabilities') return { ok: true, json: async () => ({ fps: 60, rtc: true }) };
+      if (path === '/rtc/config') return { ok: true, json: async () => ({ enabled: true }) };
+      if (path === '/rtc') return { ok: true, headers: { get: () => '/rtc/sessions/7' }, text: async () => 'answer-sdp' };
+      if (options.method === 'DELETE') return new Promise((resolve) => { settleDelete = () => resolve({ ok: true }); });
+      return { ok: false, status: 404 };
+    },
+  });
+  await settle();
+  await settle();
+  const peer = rtc.peers[0], video = app.document.querySelector('#video');
+  video.videoWidth = 1280;
+  video.videoHeight = 720;
+  peer.statsSource = () => rtcReport(2_000_000, 0, 1280, 720);
+  peer.connect();
+  video.handlers.playing();
+  await settle();
+  peer.connectionState = 'failed';
+  peer.onconnectionstatechange();
+  assert.equal(app.sockets.length, 0);
+  const deletes = requests.filter(([, method]) => method === 'DELETE');
+  assert.equal(deletes.length, 1);
+  assert.match(deletes[0][0], /\/rtc\/sessions\/7$/);
+  assert.equal(typeof settleDelete, 'function');
+  settleDelete();
+  await settle();
+  await settle();
+  assert.equal(app.sockets.length, 1);
+  app.sockets[0].onopen();
+  app.setTime(1000);
+  await app.hudTick();
+  app.frame(1, 1280, 720, 100_000);
+  app.setTime(2000);
+  await app.hudTick();
+  assert.match(app.document.querySelector('#hud').textContent, /· WS ·/);
+  assert.match(app.document.querySelector('#hud').textContent, /Drawn FPS: 1\.0/);
+  assert.match(app.document.querySelector('#hud').textContent, /Stream Mbps: 0\.80/);
+});
+
+function fakeAudio({ opus = true, decodeThrows = false } = {}) {
+  const nodes = [], contexts = [], decoders = [], encoders = [];
+  class Param {
+    constructor() { this.value = 0; }
+    cancelScheduledValues() {}
+    setValueAtTime(value) { this.value = value; }
+    linearRampToValueAtTime(value) { this.value = value; }
+  }
+  class Context {
+    constructor(options) {
+      this.options = options; this.state = 'running'; this.currentTime = 0; this.sampleRate = 48000; this.destination = {};
+      this.audioWorklet = { addModule: async (url) => { this.module = url; } };
+      contexts.push(this);
+    }
+    createGain() { return { gain: new Param(), connect() {} }; }
+    resume() { this.state = 'running'; return Promise.resolve(); }
+  }
+  class WorkletNode {
+    constructor(context, name) { this.name = name; this.port = { messages: [], postMessage(message) { this.messages.push(message); }, onmessage: null }; nodes.push(this); }
+    connect() {}
+    disconnect() {}
+  }
+  class Decoder {
+    static async isConfigSupported() { return { supported: opus }; }
+    constructor(init) { this.init = init; this.state = 'unconfigured'; decoders.push(this); }
+    configure() { this.state = 'configured'; }
+    decode() { if (decodeThrows) throw new Error('decode exploded'); }
+    close() { this.state = 'closed'; }
+  }
+  class Encoder {
+    static async isConfigSupported() { return { supported: opus }; }
+    constructor(init) { this.init = init; this.state = 'unconfigured'; this.encodeQueueSize = 0; this.encoded = 0; this.chunkBytes = 60; encoders.push(this); }
+    configure() { this.state = 'configured'; }
+    encode() { this.encoded++; this.init.output({ byteLength: this.chunkBytes, copyTo(target) { target.fill(1); } }); }
+    close() { this.state = 'closed'; }
+  }
+  class Stream {
+    constructor(tracks = []) { this.tracks = tracks; }
+    getAudioTracks() { return this.tracks; }
+    getTracks() { return this.tracks; }
+  }
+  const track = { kind: 'audio', readyState: 'live', stop() { this.readyState = 'ended'; }, addEventListener() {} };
+  return {
+    nodes, contexts, decoders, encoders, track,
+    navigator: { mediaDevices: { getUserMedia: async () => new Stream([track]) } },
+    globals: {
+      AudioContext: Context, AudioWorkletNode: WorkletNode, AudioDecoder: Decoder, AudioEncoder: Encoder, Blob, MediaStream: Stream,
+      AudioData: class { constructor(init) { Object.assign(this, init); } close() {} },
+      EncodedAudioChunk: class { constructor(init) { Object.assign(this, init); } },
+      MediaStreamAudioSourceNode: class { connect() {} disconnect() {} },
+    },
+  };
+}
+
+function audioPacket(app, { generation = 3, sequence = 1, pcm = false, bytes = 8 } = {}) {
+  return runInContext(`(() => {
+    const data = new ArrayBuffer(${28 + bytes}), view = new DataView(data);
+    view.setUint32(0, 0x4e534c31); view.setUint8(4, 1); view.setUint8(5, 8); view.setUint16(6, ${pcm ? 1 : 0});
+    view.setUint32(8, ${generation}); view.setUint32(12, ${sequence}); view.setUint32(16, ${8 + bytes}); view.setBigUint64(20, 1000n);
+    return data;
+  })()`, app.context);
+}
+
+function audioState(app, bits, generation = 3, revision = 1) {
+  return runInContext(`(() => {
+    const data = new ArrayBuffer(23), view = new DataView(data);
+    view.setUint32(0, 0x4e534c31); view.setUint8(4, 1); view.setUint8(5, 10);
+    view.setUint32(8, ${generation}); view.setUint32(16, 3); view.setUint8(20, ${bits}); view.setUint16(21, ${revision});
+    return data;
+  })()`, app.context);
+}
+
+const audioSnapshot = (app) => JSON.parse(JSON.stringify(app.context.window.__relayAudio()));
+const AUDIO = { output: 1, mic: 2, demand: 4, loopback: 8, background: 16 };
+const MASK = { video: 1, audio: 2, release: 4 };
+
+async function audioViewer(options = {}) {
+  const media = fakeAudio(options.media);
+  const app = viewer({ ...options, audio: media, navigator: media.navigator });
+  await settle();
+  await settle();
+  return { app, media };
+}
+
+async function liveMicViewer(media) {
+  const { app, media: fake } = await audioViewer({ media });
+  const ws = app.sockets[0];
+  ws.onopen();
+  ws.onmessage({ data: audioState(app, AUDIO.output | AUDIO.mic | AUDIO.demand | AUDIO.background) });
+  await settle();
+  app.document.querySelector('#mic-pill').handlers.click();
+  await settle();
+  await settle();
+  assert.equal(audioSnapshot(app).model.mic.state, 'live');
+  const capture = fake.nodes.find((node) => node.name === 'relay-capture');
+  const frame = () => capture.port.onmessage({ data: { type: 'mic', samples: runInContext('new Float32Array(960)', app.context) } });
+  return { media: fake, ws, frame };
+}
+
+test('a tab playing desktop audio suspends video with a type 11 mask on hide and resumes it on return', async () => {
+  const { app } = await audioViewer();
+  assert.equal(app.sockets.length, 1);
+  const ws = app.sockets[0];
+  assert.equal(ws.url, 'ws://localhost/stream?clipboard=1&audio=1');
+  ws.onopen();
+  ws.onmessage({ data: audioState(app, AUDIO.output | AUDIO.mic | AUDIO.background) });
+  await settle();
+  const snapshot = audioSnapshot(app);
+  assert.deepEqual(snapshot.model.out, { state: 'buffering' });
+  assert.equal(snapshot.worklet, 'ready');
+  app.document.hidden = true;
+  app.listeners.visibilitychange();
+  assert.deepEqual(ws.masks, [MASK.audio | MASK.release]);
+  assert.equal(ws.events.includes('close'), false);
+  assert.equal(app.sockets.length, 1);
+  assert.equal(app.document.querySelector('#status').textContent, 'Video paused while hidden · audio continues');
+  app.document.hidden = false;
+  app.listeners.visibilitychange();
+  assert.deepEqual(ws.masks, [MASK.audio | MASK.release, MASK.video | MASK.audio]);
+  assert.equal(app.sockets.length, 1);
+  assert.equal(app.document.querySelector('#status').textContent, 'Resuming video…');
+  app.frame(1);
+  assert.deepEqual(audioSnapshot(app).model.video, { state: 'active' });
+  assert.equal(app.document.querySelector('#status').textContent, 'Live · you have control');
+});
+
+test('a hidden tab with desktop audio off on the host still closes the stream', async () => {
+  const { app } = await audioViewer();
+  const ws = app.sockets[0];
+  ws.onopen();
+  ws.onmessage({ data: audioState(app, 0) });
+  assert.equal(app.document.querySelector('#audio-reason').textContent, 'Desktop audio is off on this host');
+  assert.equal(app.document.querySelector('#audio-mute').disabled, true);
+  assert.equal(app.document.querySelector('#mic-reason').textContent, 'The microphone is off on this host');
+  app.document.hidden = true;
+  app.listeners.visibilitychange();
+  assert.deepEqual(ws.masks, []);
+  assert.equal(ws.events.at(-1), 'close');
+  assert.equal(app.document.querySelector('#status').textContent, 'Paused while hidden');
+});
+
+test('a loopback page starts muted when the host mixes its own audio and unmutes from the pill', async () => {
+  const { app } = await audioViewer();
+  const ws = app.sockets[0];
+  ws.onopen();
+  ws.onmessage({ data: audioState(app, AUDIO.output | AUDIO.loopback | AUDIO.background) });
+  const pill = app.document.querySelector('#audio-pill');
+  assert.equal(pill.hidden, false);
+  assert.equal(pill.textContent, 'Unmute desktop audio');
+  pill.handlers.click();
+  assert.equal(pill.hidden, true);
+});
+
+test('a watch link asks for PCM audio with view=1 when WebCodecs cannot decode Opus', async () => {
+  const { app } = await audioViewer({ hash: '#scope=watch', media: { opus: false } });
+  assert.equal(app.sockets[0].url, 'ws://localhost/stream?view=1&audio=pcm');
+});
+
+test('reconnects while probing audio open one socket with the latest control request', async () => {
+  const media = fakeAudio();
+  const app = viewer({ audio: media, navigator: media.navigator });
+  runInContext('relayViewer.connect(); relayViewer.setViewOnly(true); relayViewer.setViewOnly(false)', app.context);
+  assert.equal(app.sockets.length, 0);
+  await settle();
+  assert.deepEqual(app.sockets.map(({ url }) => url), ['ws://localhost/stream?take=1&clipboard=1&audio=1']);
+});
+
+test('hiding while probing audio cancels pending reconnects until the tab returns', async () => {
+  const media = fakeAudio();
+  const app = viewer({ audio: media, navigator: media.navigator });
+  runInContext('relayViewer.connect()', app.context);
+  app.document.hidden = true;
+  app.listeners.visibilitychange();
+  await settle();
+  assert.equal(app.sockets.length, 0);
+  assert.equal(app.document.querySelector('#status').textContent, 'Paused while hidden');
+  app.document.hidden = false;
+  app.listeners.visibilitychange();
+  assert.deepEqual(app.sockets.map(({ url }) => url), ['ws://localhost/stream?clipboard=1&audio=1']);
+});
+
+test('the WebRTC offer pre-negotiates one Opus transceiver with stereo and without in-band FEC', async () => {
+  const sdp = ['v=0', 'm=audio 9 UDP/TLS/RTP/SAVPF 111 0', 'a=rtpmap:111 opus/48000/2', 'a=fmtp:111 minptime=10;useinbandfec=1', 'a=rtpmap:0 PCMU/8000', ''].join('\r\n');
+  const rtc = fakeRtc({ sdp });
+  const bodies = [];
+  const { app } = await audioViewer({
+    hash: '#transport=rtc',
+    rtc,
+    fetch: async (path, options = {}) => {
+      if (path === '/rtc/config') return { ok: true, json: async () => ({ enabled: true }) };
+      if (path === '/rtc') { bodies.push(options.body); return { ok: true, headers: { get: () => '/rtc/sessions/7' }, text: async () => 'answer-sdp' }; }
+      return { ok: false, status: 404 };
+    },
+  });
+  await settle();
+  await settle();
+  const peer = rtc.peers[0];
+  assert.deepEqual(peer.transceivers.map(({ kind, direction }) => [kind, direction]), [['video', 'recvonly'], ['audio', 'sendrecv']]);
+  assert.equal(bodies.length, 1);
+  assert.match(bodies[0], /a=fmtp:111 minptime=10;stereo=1\r\n/);
+  assert.doesNotMatch(bodies[0], /useinbandfec/);
+});
+
+test('WebRTC audio stays muted during the background probe and plays after cutover', async () => {
+  const rtc = fakeRtc();
+  const { app } = await audioViewer({
+    rtc,
+    fetch: async (path) => {
+      if (path === '/capabilities') return { ok: true, json: async () => ({ fps: 60, rtc: true }) };
+      if (path === '/rtc/config') return { ok: true, json: async () => ({ enabled: true }) };
+      if (path === '/rtc') return { ok: true, headers: { get: () => '/rtc/sessions/7' }, text: async () => 'answer-sdp' };
+      return { ok: false, status: 404 };
+    },
+  });
+  const ws = app.sockets[0], element = app.document.querySelector('#audio'), video = app.document.querySelector('#video');
+  ws.onopen();
+  ws.onmessage({ data: audioState(app, AUDIO.output | AUDIO.background) });
+  app.frame(1);
+  await settle();
+  await settle();
+  const peer = rtc.peers[0], events = peer.channels[1];
+  assert.deepEqual(peer.transceivers.map(({ kind, direction }) => [kind, direction]), [['video', 'recvonly'], ['audio', 'sendrecv']]);
+  peer.ontrack({ track: { kind: 'audio' }, streams: [] });
+  assert.notEqual(element.srcObject, null);
+  assert.equal(element.muted, true);
+  events.onmessage({ data: audioState(app, AUDIO.output | AUDIO.background, 9) });
+  peer.connect();
+  video.handlers.playing();
+  assert.equal((await app.context.window.__relayRtcStats()).transportState, 'rtc-live');
+  assert.equal(element.muted, false);
+  assert.equal(audioSnapshot(app).model.host.generation, 9);
+  app.document.hidden = true;
+  app.listeners.visibilitychange();
+  const mask = events.sent.find((bytes) => bytes[5] === 11);
+  assert.equal(mask[20], MASK.audio | MASK.release);
+  assert.equal(ws.events.filter((event) => event === 'close').length, 1);
+});
+
+test('an audio decode failure fails audio output and leaves video and the socket running', async () => {
+  const { app, media } = await audioViewer({ media: { decodeThrows: true } });
+  const ws = app.sockets[0];
+  ws.onopen();
+  ws.onmessage({ data: audioState(app, AUDIO.output | AUDIO.background) });
+  await settle();
+  app.frame(1);
+  ws.onmessage({ data: audioPacket(app) });
+  assert.equal(app.context.window.nativeStats.decodeerrors, 0);
+  assert.equal(ws.events.includes('close'), false);
+  assert.equal(media.decoders.length, 1);
+  assert.equal(media.decoders[0].state, 'closed');
+  assert.equal(app.document.querySelector('#audio-reason').textContent, 'Audio failed: decode exploded');
+  app.frame(2);
+  app.tick(16);
+  assert.deepEqual(traced(app, 'draw'), [1, 2]);
+});
+
+test('suspending video cancels the first-frame deadline and the resumed keyframe clears the resume deadline', async () => {
+  const { app } = await audioViewer();
+  const ws = app.sockets[0];
+  ws.onopen();
+  ws.onmessage({ data: audioState(app, AUDIO.output | AUDIO.background) });
+  await settle();
+  app.document.hidden = true;
+  app.listeners.visibilitychange();
+  app.timersAfter(0);
+  assert.equal(ws.events.includes('close'), false);
+  assert.equal(app.context.window.nativeStats.decodeerrors, 0);
+  assert.equal(app.document.querySelector('#status').textContent, 'Video paused while hidden · audio continues');
+  app.document.hidden = false;
+  app.listeners.visibilitychange();
+  app.frame(1);
+  app.timersAfter(0);
+  assert.equal(ws.events.includes('close'), false);
+  assert.deepEqual(audioSnapshot(app).model.video, { state: 'active' });
+  assert.equal(app.document.querySelector('#status').textContent, 'Live · you have control');
+});
+
+test('PCM microphone frames drop once the WebSocket holds six of them unsent', async () => {
+  const { ws, frame } = await liveMicViewer({ opus: false });
+  assert.equal(ws.url, 'ws://localhost/stream?clipboard=1&audio=pcm');
+  ws.bufferedAmount = 1940 * 6 + 1;
+  frame();
+  assert.deepEqual(ws.mic, []);
+  ws.bufferedAmount = 1940 * 6;
+  frame();
+  assert.deepEqual(ws.mic, [1920]);
+});
+
+test('microphone frames drop instead of queueing when the Opus encoder falls behind', async () => {
+  const { ws, media, frame } = await liveMicViewer();
+  const [encoder] = media.encoders;
+  encoder.encodeQueueSize = 3;
+  frame();
+  assert.equal(encoder.encoded, 0);
+  assert.deepEqual(ws.mic, []);
+  encoder.encodeQueueSize = 2;
+  frame();
+  assert.equal(encoder.encoded, 1);
+  assert.deepEqual(ws.mic, [60]);
+});
+
+test('a trailing frame after video suspends never arms the decode deadline, and the resume watchdog still runs', async () => {
+  const { app } = await audioViewer({ deferDecode: true });
+  const ws = app.sockets[0];
+  ws.onopen();
+  ws.onmessage({ data: audioState(app, AUDIO.output | AUDIO.background) });
+  await settle();
+  app.document.hidden = true;
+  app.listeners.visibilitychange();
+  app.frame(1);
+  assert.equal(app.context.window.nativeStats.outstanding, 1);
+  app.timersAfter(0);
+  assert.equal(app.context.window.nativeStats.decodeerrors, 0);
+  assert.equal(ws.events.includes('close'), false);
+  assert.equal(app.document.querySelector('#status').textContent, 'Video paused while hidden · audio continues');
+  app.document.hidden = false;
+  app.listeners.visibilitychange();
+  app.frame(2);
+  app.timersAfter(0);
+  assert.equal(app.context.window.nativeStats.decodeerrors, 1);
+  assert.equal(ws.events.at(-1), 'close');
+  assert.equal(app.document.querySelector('#status').textContent, 'Video did not resume; reconnecting');
+});
+
+test('a stale frame decoded after the tab returns cannot cancel the resume watchdog', async () => {
+  const { app } = await audioViewer({ deferDecode: true });
+  const ws = app.sockets[0];
+  ws.onopen();
+  ws.onmessage({ data: audioState(app, AUDIO.output | AUDIO.background) });
+  await settle();
+  app.frame(1);
+  app.document.hidden = true;
+  app.listeners.visibilitychange();
+  app.document.hidden = false;
+  app.listeners.visibilitychange();
+  assert.deepEqual(audioSnapshot(app).model.video, { state: 'resuming' });
+  app.decodeAll();
+  assert.deepEqual(traced(app, 'draw'), [1]);
+  app.timersAfter(0);
+  assert.equal(ws.events.at(-1), 'close');
+  assert.equal(app.document.querySelector('#status').textContent, 'Video did not resume; reconnecting');
+});
+
+test('Opus microphone frames drop once the WebSocket holds six of them unsent, at any packet size', async () => {
+  const { ws, media, frame } = await liveMicViewer();
+  const [encoder] = media.encoders;
+  ws.bufferedAmount = 80 * 6 + 1;
+  frame();
+  assert.equal(encoder.encoded, 1);
+  assert.deepEqual(ws.mic, []);
+  ws.bufferedAmount = 80 * 6;
+  frame();
+  assert.deepEqual(ws.mic, [60]);
+  encoder.chunkBytes = 200;
+  ws.bufferedAmount = 220 * 6 + 1;
+  frame();
+  assert.deepEqual(ws.mic, [60]);
+  ws.bufferedAmount = 220 * 6;
+  frame();
+  assert.deepEqual(ws.mic, [60, 200]);
+});
+
+test('an audio-enabled viewer closed with CLOSE_BUSY switches to view-only immediately', async () => {
+  const app = viewer({ audio: fakeAudio() });
+  await settle();
+  assert.equal(app.sockets.length, 1);
+  assert.equal(app.sockets[0].url, 'ws://localhost/stream?clipboard=1&audio=1');
+  app.sockets[0].onopen();
+  app.sockets[0].onclose({ code: 4003, reason: 'busy' });
+  await settle();
+  assert.equal(app.sockets.length, 2);
+  assert.equal(app.sockets[1].url, 'ws://localhost/stream?view=1&audio=1');
+});
+
+test('a late WebRTC answer on a closed peer still deletes the created server session', async () => {
+  const rtc = fakeRtc();
+  const requests = [];
+  let resolveOffer;
+  const app = viewer({
+    hash: '#transport=rtc',
+    rtc,
+    fetch: async (path, options = {}) => {
+      requests.push([path, options.method ?? 'GET']);
+      if (path === '/capabilities') return { ok: true, json: async () => ({ fps: 60, rtc: true }) };
+      if (path === '/rtc/config') return { ok: true, json: async () => ({ enabled: true }) };
+      if (path === '/rtc') {
+        return await new Promise((resolve) => { resolveOffer = resolve; });
+      }
+      if (options.method === 'DELETE') return { ok: true, status: 204 };
+      return { ok: false, status: 404 };
+    },
+  });
+  await settle();
+  const peer = rtc.peers[0];
+  peer.setRemoteDescription = async () => { throw new Error('InvalidStateError: peer closed'); };
+  app.document.hidden = true;
+  app.listeners.visibilitychange();
+  resolveOffer({ ok: true, headers: { get: () => '/rtc/sessions/42' }, text: async () => 'answer-sdp' });
+  await settle();
+  await settle();
+  const deletes = requests.filter(([, method]) => method === 'DELETE');
+  assert.equal(deletes.length, 1);
+  assert.match(deletes[0][0], /\/rtc\/sessions\/42$/);
+});
+
+test('saved browser microphone permission still waits for an explicit click before capturing in a new session', async () => {
+  const media = fakeAudio();
+  let getUserMediaCalls = 0;
+  const origGetUserMedia = media.navigator.mediaDevices.getUserMedia;
+  media.navigator.mediaDevices.getUserMedia = async (...args) => {
+    getUserMediaCalls++;
+    return origGetUserMedia(...args);
+  };
+  media.navigator.permissions = { query: async () => ({ state: 'granted', onchange: null }) };
+  const app = viewer({ audio: media, navigator: media.navigator });
+  await settle();
+  await settle();
+  const ws = app.sockets[0];
+  ws.onopen();
+  ws.onmessage({ data: audioState(app, AUDIO.output | AUDIO.mic | AUDIO.demand | AUDIO.background) });
+  await settle();
+  await settle();
+  assert.equal(audioSnapshot(app).model.permission, 'granted');
+  assert.equal(audioSnapshot(app).model.mic.state, 'permission-needed');
+  assert.equal(getUserMediaCalls, 0);
+  app.document.querySelector('#mic-pill').handlers.click();
+  await settle();
+  await settle();
+  assert.equal(getUserMediaCalls, 1);
+  assert.equal(audioSnapshot(app).model.mic.state, 'live');
+});
+
+test('an audio-only stream adopts the type 10 generation so type 7 clipboard notices sync without a video frame', async () => {
+  const media = fakeAudio();
+  const written = [];
+  media.navigator.clipboard = { writeText: async (text) => { written.push(text); } };
+  const app = viewer({
+    audio: media,
+    navigator: media.navigator,
+    fetch: async (path) => {
+      if (path === '/capabilities') return { ok: true, status: 200, json: async () => ({ fps: 60, clipboard: true, audio: true }) };
+      if (path === '/clipboard') return { ok: true, status: 200, json: async () => ({ text: 'audio-only-copy' }) };
+      return { ok: false, status: 404 };
+    },
+  });
+  await settle();
+  await settle();
+  const ws = app.sockets[0];
+  ws.onopen();
+  ws.onmessage({ data: audioState(app, AUDIO.output | AUDIO.background, 7, 1) });
+  await settle();
+  clipboardNotice(app, 6);
+  await settle();
+  assert.deepEqual(written, []);
+  clipboardNotice(app, 7);
+  await settle();
+  await settle();
+  assert.deepEqual(written, ['audio-only-copy']);
 });

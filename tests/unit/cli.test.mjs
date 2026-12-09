@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { stripVTControlCharacters } from 'node:util';
 import { after, test } from 'node:test';
 import { buildSync } from 'esbuild';
 
@@ -13,7 +14,7 @@ const directory = mkdtempSync(join(root, '.cli-test-'));
 after(() => rmSync(directory, { recursive: true, force: true }));
 const bundle = buildSync({
   stdin: {
-    contents: "export { commands } from './src/cli/commands.ts'; export { parseCommand } from './src/cli/parser.ts'; export { Session, resolveBackend } from './src/cli/host/supervisor.ts'; export { cmdRun } from './src/cli/host/session_commands.ts'; export { formatReady } from './src/cli/output.ts'; export { planSetup } from './src/cli/host/setup.ts';",
+    contents: "export { commands } from './src/cli/commands.ts'; export { parseCommand } from './src/cli/parser.ts'; export { parseDuration } from './src/cli/client.ts'; export { Session, resolveBackend, startPulse, pulseEnvironment, pulseScript } from './src/cli/host/supervisor.ts'; export { cmdRun, detachedSupervisorSpawn } from './src/cli/host/session_commands.ts'; export { writePrivateFile } from './src/cli/host/state.ts'; export { formatReady, nextStep } from './src/cli/output.ts'; export { planSetup } from './src/cli/host/setup.ts';",
     resolveDir: root,
   },
   bundle: true,
@@ -25,7 +26,7 @@ const bundle = buildSync({
 });
 const bundlePath = join(directory, 'parser.mjs');
 writeFileSync(bundlePath, bundle.outputFiles[0].contents);
-const { commands, parseCommand, Session, resolveBackend, cmdRun, formatReady, planSetup } = await import(pathToFileURL(bundlePath).href);
+const { commands, parseCommand, parseDuration, Session, resolveBackend, startPulse, pulseEnvironment, pulseScript, cmdRun, detachedSupervisorSpawn, writePrivateFile, formatReady, nextStep, planSetup } = await import(pathToFileURL(bundlePath).href);
 
 test('every metadata example parses through the command parser', () => {
   for (const [name, command] of Object.entries(commands)) {
@@ -54,8 +55,55 @@ test('--allow-origin takes exact HTTPS and loopback HTTP origins from the flag o
   }
 });
 
+test('--encoder and repeated --ice-server take validated values from flags and the environment', () => {
+  assert.equal(parseCommand(['up', '--encoder', 'x264'], {}).encoder, 'x264');
+  assert.equal(parseCommand(['up'], { SCREEN_RELAY_ENCODER: 'h264_videotoolbox' }).encoder, 'h264_videotoolbox');
+  assert.equal(parseCommand(['up'], {}).encoder, undefined);
+  for (const value of ['x-264', 'x 264', 'x264!']) {
+    assert.throws(() => parseCommand(['up', '--encoder', value], {}), /Invalid encoder/, value);
+    assert.throws(() => parseCommand(['up'], { SCREEN_RELAY_ENCODER: value }), /Invalid SCREEN_RELAY_ENCODER/, value);
+  }
+
+  const cliServers = ['stun:stun.example.com', 'turn:turn.example.com:3478?transport=tcp'];
+  const servers = ['stun:stun.example.com', 'turn:user:pass@turn.example.com:3478?transport=tcp'];
+  assert.deepEqual(parseCommand(['up', '--ice-server', cliServers[0], '--ice-server', cliServers[1]], {})['ice-server'], cliServers);
+  assert.deepEqual(parseCommand(['up'], { SCREEN_RELAY_ICE_SERVERS: servers.join(' ') })['ice-server'], servers);
+  assert.throws(() => parseCommand(['up', '--ice-server', 'turn:u:s3cr3t-turn-pass@turn.example.com:3478?transport=tcp'], {}), (error) => /ICE server credentials cannot be passed in --ice-server/.test(error.message) && !error.message.includes('s3cr3t-turn-pass'));
+  assert.throws(() => parseCommand(['up', '--ice-server', 'turn:u:s3cr3t-turn-pass@stun.example.com/path'], {}), (error) => /Invalid ice-server/.test(error.message) && !error.message.includes('s3cr3t-turn-pass'));
+  assert.throws(() => parseCommand(['up'], { SCREEN_RELAY_ICE_SERVERS: 'stun:ok.example.com turn:u:s3cr3t-turn-pass@bad.example.com/path' }), (error) => /Invalid SCREEN_RELAY_ICE_SERVERS/.test(error.message) && !error.message.includes('s3cr3t-turn-pass'));
+  const nine = Array.from({ length: 9 }, (_, index) => `stun:h${index}.example.com`);
+  assert.throws(() => parseCommand(['up', ...nine.flatMap((server) => ['--ice-server', server])], {}), /At most 8 ICE server entries/);
+  assert.equal(parseCommand(['up', ...nine.slice(0, 8).flatMap((server) => ['--ice-server', server])], {})['ice-server'].length, 8);
+  assert.equal(parseCommand(['up'], { SCREEN_RELAY_ICE_SERVERS: '' })['ice-server'], undefined);
+  assert.equal(parseCommand(['up'], { SCREEN_RELAY_ICE_SERVERS: '   ' })['ice-server'], undefined);
+  const oversized = Array.from({ length: 8 }, (_, index) => `turn:u:${'a'.repeat(2100)}@h${index}.example.com`);
+  assert.throws(() => parseCommand(['up'], { SCREEN_RELAY_ICE_SERVERS: oversized.join(' ') }), /16 KiB limit/);
+
+  const detached = detachedSupervisorSpawn(
+    ['up', '-d', '--ice-server', servers[0], `--ice-server=${servers[1]}`, '--port', '8081'],
+    { PATH: '/usr/bin', SCREEN_RELAY_ICE_SERVERS: servers.join(' ') },
+    join(directory, 'desk', 'ice-servers'),
+  );
+  assert.deepEqual(detached.args, ['up', '-d', '--port', '8081']);
+  assert.equal(detached.env.SCREEN_RELAY_ICE_SERVERS, undefined);
+  assert.equal(detached.env.SCREEN_RELAY_ICE_SERVERS_FILE, join(directory, 'desk', 'ice-servers'));
+  assert.equal(detached.env.SCREEN_RELAY_READY_FD, '3');
+  assert.ok(!JSON.stringify(detached).includes('user:pass'));
+  assert.equal(detachedSupervisorSpawn(['up', '-d'], {}, undefined).env.SCREEN_RELAY_ICE_SERVERS_FILE, undefined);
+});
+
 test('an empty SCREEN_RELAY_CONFIG is treated as unset', () => {
   assert.equal(parseCommand(['up'], { SCREEN_RELAY_CONFIG: '' }).config, undefined);
+});
+
+test('--audio-output, --mic, --audio-background and --no-echo-cancellation take validated values', () => {
+  const args = parseCommand(['up', '--audio-output', 'off', '--mic', 'off', '--audio-background', 'pause', '--no-echo-cancellation'], {});
+  assert.equal(args['audio-output'], 'off');
+  assert.equal(args.mic, 'off');
+  assert.equal(args['audio-background'], 'pause');
+  assert.equal(args['echo-cancellation'], false);
+  assert.throws(() => parseCommand(['up', '--audio-output', 'loud'], {}), /Invalid audio-output.*auto, off/);
+  assert.equal(parseCommand(['up'], { SCREEN_RELAY_AUDIO_MIC: 'off' }).mic, 'off');
 });
 
 test('macOS attaches with its backend and starts apps without display variables', { skip: process.platform !== 'darwin' }, async () => {
@@ -133,6 +181,99 @@ if (process.argv.includes('--help')) {
   }
 });
 
+test('up forwards the encoder and every ICE server to the engine', async () => {
+  const platform = Object.getOwnPropertyDescriptor(process, 'platform');
+  const keys = ['DISPLAY', 'WAYLAND_DISPLAY', 'XAUTHORITY', 'XDG_STATE_HOME', 'XDG_CONFIG_HOME', 'SCREEN_RELAY_ENCODER', 'SCREEN_RELAY_ICE_SERVERS'];
+  const previous = Object.fromEntries(keys.map((key) => [key, process.env[key]]));
+  const engine = join(directory, 'relay-engine');
+  const sessionDir = join(directory, 'encode-session');
+  mkdirSync(sessionDir, { recursive: true });
+  writeFileSync(engine, `#!/usr/bin/env node
+import { createServer } from 'node:http';
+import { writeFileSync } from 'node:fs';
+if (process.argv.includes('--help')) {
+  console.log('Compiled backends: macos');
+} else {
+  writeFileSync(process.env.SCREEN_RELAY_SESSION + '/engine-invocation.json', JSON.stringify({ args: process.argv.slice(2) }));
+  const image = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64');
+  const port = Number(process.argv[process.argv.indexOf('--port') + 1]);
+  createServer((req, res) => { res.writeHead(200, { 'Content-Type': 'image/png' }); res.end(image); }).listen(port, '127.0.0.1', () => console.log(JSON.stringify({ ready: true, pid: process.pid })));
+}
+`, { mode: 0o755 });
+  let session;
+  try {
+    Object.defineProperty(process, 'platform', { value: 'darwin' });
+    Object.assign(process.env, { XDG_STATE_HOME: join(directory, 'encode-state'), XDG_CONFIG_HOME: join(directory, 'encode-config') });
+    for (const key of ['DISPLAY', 'WAYLAND_DISPLAY', 'XAUTHORITY', 'SCREEN_RELAY_ENCODER', 'SCREEN_RELAY_ICE_SERVERS']) delete process.env[key];
+    const probe = createServer();
+    await new Promise((resolve) => probe.listen(0, '127.0.0.1', resolve));
+    const port = probe.address().port;
+    await new Promise((resolve, reject) => probe.close((error) => error ? reject(error) : resolve()));
+    const servers = ['stun:stun.example.com', 'turns:user:pass@turn.example.com:5349?transport=tcp'];
+    session = new Session({ command: 'up', json: true, name: 'encode', port, resolution: '1280x720', fps: 60, bitrateMin: 1000000, bitrateStart: 8000000, bitrateMax: 40000000, timeout: 5, encoder: 'x264', 'ice-server': servers }, sessionDir);
+    await session.start();
+    const { args } = JSON.parse(readFileSync(join(sessionDir, 'engine-invocation.json'), 'utf8'));
+    const encoder = args.indexOf('--encoder');
+    assert.deepEqual(args.slice(encoder, encoder + 2), ['--encoder', 'x264']);
+    assert.ok(!args.includes('--ice-server'));
+    assert.ok(!args.some((value) => value.includes('user:pass')));
+    const iceFileFlag = args.indexOf('--ice-servers-file');
+    assert.ok(iceFileFlag >= 0);
+    const iceFilePath = args[iceFileFlag + 1];
+    assert.equal(readFileSync(iceFilePath, 'utf8'), `${servers.join('\n')}\n`);
+    if (process.platform !== 'win32') assert.equal(statSync(iceFilePath).mode & 0o777, 0o600);
+    await session.cleanup();
+    session = undefined;
+    assert.equal(existsSync(iceFilePath), false);
+
+    writePrivateFile(iceFilePath, `${servers.join('\n')}\n`);
+    session = new Session({ command: 'up', json: true, name: 'encode', port, resolution: '1280x720', fps: 60, bitrateMin: 1000000, bitrateStart: 8000000, bitrateMax: 40000000, timeout: 5, 'ice-servers-file': iceFilePath }, sessionDir);
+    await session.start();
+    const prepared = JSON.parse(readFileSync(join(sessionDir, 'engine-invocation.json'), 'utf8')).args;
+    assert.equal(prepared[prepared.indexOf('--ice-servers-file') + 1], iceFilePath);
+    assert.ok(!prepared.some((value) => value.includes('user:pass')));
+    assert.equal(readFileSync(iceFilePath, 'utf8'), `${servers.join('\n')}\n`);
+    await session.cleanup();
+    session = undefined;
+    assert.equal(existsSync(iceFilePath), false);
+  } finally {
+    if (session) await session.cleanup();
+    rmSync(engine, { force: true });
+    if (platform) Object.defineProperty(process, 'platform', platform);
+    for (const key of keys) {
+      if (previous[key] === undefined) delete process.env[key];
+      else process.env[key] = previous[key];
+    }
+  }
+});
+
+test('a private session file replaces a symlink at its path instead of writing through it', { skip: process.platform === 'win32' }, () => {
+  const target = join(directory, 'symlink-target.txt');
+  writeFileSync(target, 'keep');
+  const path = join(directory, 'symlink-ice-servers');
+  symlinkSync(target, path);
+  writePrivateFile(path, 'turn:user:pass@turn.example.com:3478\n');
+  assert.equal(readFileSync(target, 'utf8'), 'keep');
+  assert.equal(readFileSync(path, 'utf8'), 'turn:user:pass@turn.example.com:3478\n');
+  assert.equal(statSync(path).mode & 0o777, 0o600);
+  rmSync(path, { force: true });
+  rmSync(target, { force: true });
+});
+
+test('down removes a private ICE server file left in the session directory', () => {
+  const state = join(directory, 'down-state');
+  const sessionDir = join(state, 'screen-relay', 'desk');
+  mkdirSync(sessionDir, { recursive: true, mode: 0o700 });
+  const file = join(sessionDir, 'ice-servers');
+  writeFileSync(file, 'turn:user:pass@turn.example.com:3478\n', { mode: 0o600 });
+  const result = spawnSync(process.execPath, [cli, 'down', '--name', 'desk', '--json'], {
+    encoding: 'utf8', timeout: 15000, env: { ...process.env, XDG_STATE_HOME: state },
+  });
+  assert.ifError(result.error);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(existsSync(file), false);
+});
+
 test('--public keeps the engine on loopback unless a bind address is supplied', { skip: process.platform !== 'linux' }, async () => {
   const engine = join(directory, 'relay-engine');
   writeFileSync(engine, `#!/usr/bin/env node
@@ -192,6 +333,31 @@ test('startup output points a public direct TLS session at --bind when it stays 
   assert.ok(!proxy.includes('pass --bind'));
   assert.ok(!formatReady({ ...base, public: false, url: 'http://127.0.0.1:8080', bind: '127.0.0.1' }, {}).includes('Listening'));
   assert.ok(formatReady({ ...base, public: false, url: 'http://0.0.0.0:8080', bind: '0.0.0.0' }, {}).includes('use a loopback port publish or SSH tunnel'));
+});
+
+test('styled hints preserve printable arguments and never suggest a different path', () => {
+  const tty = Object.getOwnPropertyDescriptor(process.stderr, 'isTTY');
+  const previous = Object.fromEntries(['TERM', 'FORCE_COLOR', 'NO_COLOR'].map(key => [key, process.env[key]]));
+  try {
+    Object.defineProperty(process.stderr, 'isTTY', { value: true, configurable: true });
+    process.env.TERM = 'xterm';
+    process.env.FORCE_COLOR = '1';
+    delete process.env.NO_COLOR;
+    const command = "screen-relay screenshot --token-file 'my token'";
+    const styled = nextStep('Check\nthe screen', command);
+    const plain = stripVTControlCharacters(styled);
+    assert.notEqual(styled, plain);
+    assert.equal(plain, `\n  Check the screen:\n    ${command}`);
+    const omitted = nextStep('Check the screen', command.replace('my token', 'my\ttoken'));
+    assert.match(omitted, /Command omitted/);
+    assert.ok(!omitted.includes('screen-relay screenshot'));
+  } finally {
+    if (tty) Object.defineProperty(process.stderr, 'isTTY', tty);
+    else delete process.stderr.isTTY;
+    for (const [key, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[key]; else process.env[key] = value;
+    }
+  }
 });
 
 test('--json failures write one JSON line to stderr and nothing to stdout', () => {
@@ -269,6 +435,7 @@ test('setup installs the XFCE packages only when the requested X11 session uses 
   cpSync(join(root, 'packages.tsv'), join(directory, 'packages.tsv'));
   try {
     assert.deepEqual(planSetup({ backends: ['wayland'] }).groups, ['core', 'x11', 'wayland']);
+    assert.deepEqual(planSetup({ backends: ['android'] }).groups, ['core', 'x11', 'android']);
     assert.deepEqual(planSetup({ backends: ['x11', 'wayland'], desktop: 'none' }).groups, ['core', 'x11', 'wayland']);
     assert.deepEqual(planSetup({ backends: ['x11', 'wayland'] }).groups, ['core', 'x11', 'wayland', 'xfce']);
   } finally {
@@ -418,6 +585,208 @@ test('piped help and errors contain no ANSI escape codes', () => {
   }
 });
 
+function writeFakePulseAudio(bin) {
+  writeFileSync(join(bin, 'pulseaudio'), `#!/usr/bin/env node
+import { createServer } from 'node:net';
+import { readFileSync } from 'node:fs';
+const file = process.argv[process.argv.indexOf('-F') + 1];
+const line = readFileSync(file, 'utf8').split('\\n').find((entry) => entry.includes('module-native-protocol-unix'));
+const socket = /socket=(\\S+)/.exec(line)[1];
+createServer(() => {}).listen(socket);
+`, { mode: 0o755 });
+}
+
+test('startPulse waits for the native socket and fails when pulseaudio exits', { skip: process.platform !== 'linux' }, async () => {
+  const environment = pulseEnvironment('/tmp/relay-audio');
+  assert.equal(environment.PULSE_SERVER, 'unix:/tmp/relay-audio/native');
+  assert.equal(environment.PULSE_SINK, 'relay_speaker');
+  assert.equal(environment.PULSE_SOURCE, 'relay_mic');
+  assert.equal(environment.PULSE_COOKIE, '/tmp/relay-audio/cookie');
+  assert.equal(environment.ALSA_CONFIG_PATH, existsSync('/usr/share/alsa/alsa.conf')
+    ? '/usr/share/alsa/alsa.conf:/tmp/relay-audio/asound.conf'
+    : '/tmp/relay-audio/asound.conf');
+
+  const bin = mkdtempSync(join(directory, 'pulse-bin-'));
+  const pulseaudio = join(bin, 'pulseaudio');
+  const previousPath = process.env.PATH;
+  process.env.PATH = `${bin}:${previousPath}`;
+  const start = (command, options) => spawn(command[0], command.slice(1), options);
+  const first = join(directory, 'pulse-first');
+  mkdirSync(first, { mode: 0o700 });
+  try {
+    writeFakePulseAudio(bin);
+    const child = await startPulse(start, first);
+    assert.equal(child.exitCode, null);
+    assert.equal(statSync(join(first, 'native')).isSocket(), true);
+    assert.equal(readFileSync(join(first, 'pulse.pa'), 'utf8'), pulseScript(first));
+    child.kill('SIGTERM');
+    await new Promise((resolve) => child.once('exit', resolve));
+
+    writeFileSync(pulseaudio, '#!/usr/bin/env node\nprocess.exit(1);\n', { mode: 0o755 });
+    mkdirSync(join(directory, 'pulse-second'), { mode: 0o700 });
+    await assert.rejects(startPulse(start, join(directory, 'pulse-second')), (error) => error.reason === 'component_failed' && error.data.component === 'audio');
+  } finally {
+    process.env.PATH = previousPath;
+    rmSync(bin, { recursive: true, force: true });
+  }
+});
+
+function writeFakeX11Engine() {
+  writeFileSync(join(directory, 'relay-engine'), `#!/usr/bin/env node
+import { createServer } from 'node:http';
+import { writeFileSync } from 'node:fs';
+if (process.argv.includes('--help')) {
+  console.log('Compiled backends: x11');
+} else {
+  writeFileSync(process.env.SCREEN_RELAY_SESSION + '/engine-invocation.json', JSON.stringify({ args: process.argv.slice(2) }));
+  const image = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64');
+  const port = Number(process.argv[process.argv.indexOf('--port') + 1]);
+  createServer((req, res) => { res.writeHead(200, { 'Content-Type': 'image/png' }); res.end(image); }).listen(port, '127.0.0.1', () => console.log(JSON.stringify({ ready: true, pid: process.pid })));
+}
+`, { mode: 0o755 });
+}
+
+function writeFakeXvfb(bin) {
+  writeFileSync(join(bin, 'Xvfb'), `#!/usr/bin/env node
+import { existsSync, writeFileSync } from 'node:fs';
+const server = process.env.PULSE_SERVER ?? '';
+writeFileSync(process.env.SCREEN_RELAY_SESSION + '/xvfb-socket.json', JSON.stringify({ server, exists: server.startsWith('unix:') && existsSync(server.slice(5)) }));
+writeFileSync(process.env.SCREEN_RELAY_SESSION + '/xvfb-env.json', JSON.stringify(process.env));
+writeFileSync(3, '77\\n');
+setInterval(() => {}, 1000);
+`, { mode: 0o755 });
+  writeFileSync(join(bin, 'xauth'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+}
+
+async function freePort() {
+  const probe = createServer();
+  await new Promise((resolve) => probe.listen(0, '127.0.0.1', resolve));
+  const port = probe.address().port;
+  await new Promise((resolve, reject) => probe.close((error) => error ? reject(error) : resolve()));
+  return port;
+}
+
+test('a managed silent session keeps host audio out of the desktop and saves an isolated environment', { skip: process.platform !== 'linux' }, async () => {
+  const keys = ['PULSE_SERVER', 'PULSE_COOKIE', 'ALSA_CONFIG_PATH'];
+  const previous = Object.fromEntries(keys.map((key) => [key, process.env[key]]));
+  const previousPath = process.env.PATH;
+  const bin = mkdtempSync(join(directory, 'silent-bin-'));
+  const sessionDir = mkdtempSync(join(directory, 'silent-audio-'));
+  const created = [];
+  let session;
+  try {
+    writeFakeX11Engine();
+    writeFakeXvfb(bin);
+    process.env.PATH = `${bin}:${previousPath}`;
+    Object.assign(process.env, { PULSE_SERVER: 'unix:/host/pulse/native', PULSE_COOKIE: '/host/cookie', ALSA_CONFIG_PATH: '/host/asound.conf' });
+    session = new Session({ command: 'up', json: true, name: 'silent', port: await freePort(), backend: 'x11', desktop: 'none',
+      'audio-output': 'off', mic: 'off', resolution: '1280x720', fps: 60, bitrateMin: 1000000, bitrateStart: 8000000, bitrateMax: 40000000, timeout: 5 }, sessionDir);
+    await session.start();
+    const environment = JSON.parse(readFileSync(join(sessionDir, 'xvfb-env.json'), 'utf8'));
+    const match = /^unix:\/tmp\/sr-pa-([A-Za-z0-9]{6})\/native$/.exec(environment.PULSE_SERVER);
+    assert.ok(match, environment.PULSE_SERVER);
+    const audioDir = `/tmp/sr-pa-${match[1]}`;
+    created.push(audioDir);
+    assert.notEqual(environment.PULSE_SERVER, 'unix:/host/pulse/native');
+    assert.equal(environment.PULSE_COOKIE, `${audioDir}/cookie`);
+    assert.ok(environment.ALSA_CONFIG_PATH.endsWith(`${audioDir}/asound.conf`), environment.ALSA_CONFIG_PATH);
+    assert.match(readFileSync(join(audioDir, 'asound.conf'), 'utf8'), /type null/);
+    assert.equal(JSON.parse(readFileSync(join(sessionDir, 'xvfb-socket.json'), 'utf8')).exists, false);
+    assert.equal(session.children.has('audio'), false);
+    const saved = JSON.parse(readFileSync(join(sessionDir, 'session.json'), 'utf8'));
+    for (const key of ['PULSE_SERVER', 'PULSE_SINK', 'PULSE_SOURCE', 'PULSE_COOKIE', 'ALSA_CONFIG_PATH']) assert.ok(saved.environment[key], key);
+    assert.equal(saved.environment.PULSE_SERVER, environment.PULSE_SERVER);
+    assert.equal(saved.audioDir, audioDir);
+    assert.deepEqual(Object.keys(saved.audioIdentity).sort(), ['dev', 'ino', 'uid']);
+    await session.cleanup();
+    session = undefined;
+    assert.equal(existsSync(audioDir), false);
+  } finally {
+    if (session) await session.cleanup();
+    process.env.PATH = previousPath;
+    for (const key of keys) {
+      if (previous[key] === undefined) delete process.env[key];
+      else process.env[key] = previous[key];
+    }
+    rmSync(join(directory, 'relay-engine'), { force: true });
+    rmSync(bin, { recursive: true, force: true });
+    for (const audioDir of created) rmSync(audioDir, { recursive: true, force: true });
+  }
+});
+
+test('a managed audio session starts the private daemon before the display and loads the pulse config', { skip: process.platform !== 'linux' }, async () => {
+  const previousPath = process.env.PATH;
+  const bin = mkdtempSync(join(directory, 'managed-bin-'));
+  const sessionDir = mkdtempSync(join(directory, 'managed-audio-'));
+  const created = [];
+  let session;
+  try {
+    writeFakeX11Engine();
+    writeFakeXvfb(bin);
+    writeFakePulseAudio(bin);
+    process.env.PATH = `${bin}:${previousPath}`;
+    session = new Session({ command: 'up', json: true, name: 'managed', port: await freePort(), backend: 'x11', desktop: 'none',
+      resolution: '1280x720', fps: 60, bitrateMin: 1000000, bitrateStart: 8000000, bitrateMax: 40000000, timeout: 5 }, sessionDir);
+    await session.start();
+    const environment = JSON.parse(readFileSync(join(sessionDir, 'xvfb-env.json'), 'utf8'));
+    const match = /^unix:\/tmp\/sr-pa-([A-Za-z0-9]{6})\/native$/.exec(environment.PULSE_SERVER);
+    assert.ok(match, environment.PULSE_SERVER);
+    const audioDir = `/tmp/sr-pa-${match[1]}`;
+    created.push(audioDir);
+    assert.equal(session.children.has('audio'), true);
+    assert.equal(session.children.get('audio').exitCode, null);
+    assert.match(readFileSync(join(audioDir, 'asound.conf'), 'utf8'), /type pulse/);
+    assert.equal(JSON.parse(readFileSync(join(sessionDir, 'xvfb-socket.json'), 'utf8')).exists, true);
+    await session.cleanup();
+    session = undefined;
+    assert.equal(existsSync(audioDir), false);
+  } finally {
+    if (session) await session.cleanup();
+    process.env.PATH = previousPath;
+    rmSync(join(directory, 'relay-engine'), { force: true });
+    rmSync(bin, { recursive: true, force: true });
+    for (const audioDir of created) rmSync(audioDir, { recursive: true, force: true });
+  }
+});
+
+test('an attached session forwards audio flags but never starts the private daemon', { skip: process.platform !== 'linux' }, async () => {
+  const engine = join(directory, 'relay-engine');
+  const sessionDir = mkdtempSync(join(directory, 'audio-session-'));
+  const previousPath = process.env.PATH;
+  const bin = mkdtempSync(join(directory, 'attached-bin-'));
+  let session;
+  try {
+    writeFakeX11Engine();
+    writeFakePulseAudio(bin);
+    process.env.PATH = `${bin}:${previousPath}`;
+    session = new Session({ command: 'up', json: true, name: 'audio', port: await freePort(), backend: 'x11', display: ':77', desktop: 'none',
+      'audio-output': 'auto', mic: 'off', 'echo-cancellation': false, 'noise-suppression': 'on',
+      resolution: '1280x720', fps: 60, bitrateMin: 1000000, bitrateStart: 8000000, bitrateMax: 40000000, timeout: 5 }, sessionDir);
+    await session.start();
+    const { args } = JSON.parse(readFileSync(join(sessionDir, 'engine-invocation.json'), 'utf8'));
+    assert.ok(args.includes('--audio-attached'));
+    for (const [flag, value] of [['--audio-output', 'auto'], ['--mic', 'off'], ['--echo-cancellation', 'off'], ['--noise-suppression', 'on']]) {
+      assert.equal(args[args.indexOf(flag) + 1], value, flag);
+    }
+    assert.equal(session.children.has('audio'), false);
+  } finally {
+    if (session) await session.cleanup();
+    process.env.PATH = previousPath;
+    rmSync(engine, { force: true });
+    rmSync(bin, { recursive: true, force: true });
+  }
+});
+
+test('checkChildren ignores an exited audio child but not the engine', { skip: process.platform !== 'linux' }, async () => {
+  const session = new Session({ command: 'up', json: true, name: 'children', port: 1, resolution: '1280x720', fps: 60, bitrateMin: 1, bitrateStart: 1, bitrateMax: 1 }, mkdtempSync(join(directory, 'children-')));
+  const finished = spawn('true', [], { stdio: 'ignore' });
+  await new Promise((resolve) => finished.once('exit', resolve));
+  session.children.set('audio', finished);
+  assert.doesNotThrow(() => session.checkChildren());
+  session.children.set('engine', finished);
+  assert.throws(() => session.checkChildren(), { reason: 'component_failed' });
+});
+
 test('--stdin reads a pipe that is still being written', async () => {
   const received = [];
   const { createServer: createHttpServer } = await import('node:http');
@@ -442,6 +811,66 @@ test('--stdin reads a pipe that is still being written', async () => {
     assert.equal(status, 0, stderr);
     assert.deepEqual(JSON.parse(stdout), { clipboard: { bytes: 12 }, outcome: 'set' });
     assert.deepEqual(received, ['first second']);
+  } finally { server.close(); }
+});
+
+test('audio recording durations convert to milliseconds and enforce their bounds', () => {
+  for (const [input, ms] of [['500ms', 500], ['3s', 3000], ['2m', 120000], ['1.5', 1500], ['1ms', 1], ['10m', 600000]]) {
+    assert.equal(parseDuration(input), ms, input);
+  }
+  for (const input of ['0.5ms', '600001ms']) assert.equal(parseDuration(input), undefined, input);
+});
+
+test('audio record and inject validate their duration, format, and stdout flags', () => {
+  assert.throws(() => parseCommand(['audio', 'record', 'out.wav'], {}), /needs --duration/);
+  assert.throws(() => parseCommand(['audio', 'record', '-', '--duration', '1s', '--json'], {}), /WAV stdout cannot be combined with --json/);
+  const parsed = parseCommand(['audio', 'record', 'x.wav', '--duration', '2m'], {});
+  assert.equal(parsed.command, 'audio');
+  assert.equal(parsed.action, 'record');
+  assert.equal(parsed.file, 'x.wav');
+  assert.equal(parsed.duration, '2m');
+  for (const duration of ['0', '11m', 'fast']) {
+    assert.throws(() => parseCommand(['audio', 'record', 'x.wav', '--duration', duration], {}), /Invalid duration/, duration);
+  }
+  assert.throws(() => parseCommand(['audio', 'inject', 'x.wav', '--duration', '1s'], {}), /--duration only applies/);
+  assert.throws(() => parseCommand(['audio', 'record', 'x.wav', '--duration', '1s', '--format', 'wav'], {}), /--format only applies/);
+});
+
+test('audio inject reports invalid audio as a JSON usage error before connecting', () => {
+  const mp3 = join(directory, 'voice.mp3');
+  writeFileSync(mp3, Buffer.concat([Buffer.from('ID3'), Buffer.alloc(64)]));
+  const url = 'http://127.0.0.1:1';
+  const result = spawnSync(process.execPath, [cli, 'audio', 'inject', mp3, '--url', url, '--json'], {
+    encoding: 'utf8', timeout: 15000, env: { ...process.env, SCREEN_RELAY_URL: '', SCREEN_RELAY_TOKEN_FILE: '' },
+  });
+  assert.ifError(result.error);
+  assert.equal(result.status, 2, result.stderr);
+  assert.equal(result.stdout, '');
+  const failure = JSON.parse(result.stderr);
+  assert.equal(failure.reason, 'invalid_input', result.stderr);
+  assert.match(failure.message, /MP3 audio is not supported/);
+});
+
+test('status prints audio output and microphone availability from capabilities', async () => {
+  const { createServer: createHttpServer } = await import('node:http');
+  const server = createHttpServer((request, response) => {
+    response.setHeader('content-type', 'application/json');
+    response.end(JSON.stringify(request.url === '/capabilities'
+      ? { version: 1, backend: 'x11', width: 1280, height: 720, audio: true, audio_info: { output: true, microphone: false, mic_demand: true, loopback_mix: false, codecs: ['opus', 'pcm-s16le'], sample_rate: 48000 } }
+      : { frames_encoded: 12 }));
+  });
+  server.listen(0, '127.0.0.1');
+  await new Promise((resolve) => server.once('listening', resolve));
+  try {
+    const child = spawn(process.execPath, [cli, 'status', '--url', `http://127.0.0.1:${server.address().port}`], {
+      timeout: 15000, env: { ...process.env, SCREEN_RELAY_URL: '', SCREEN_RELAY_TOKEN_FILE: '' },
+    });
+    let stdout = '', stderr = '';
+    child.stdout.on('data', (chunk) => { stdout += chunk; });
+    child.stderr.on('data', (chunk) => { stderr += chunk; });
+    assert.equal(await new Promise((resolve) => child.on('close', resolve)), 0, stderr);
+    assert.match(stdout, /Audio output\s+available/);
+    assert.match(stdout, /Microphone\s+unavailable/);
   } finally { server.close(); }
 });
 

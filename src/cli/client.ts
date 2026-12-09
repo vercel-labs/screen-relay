@@ -1,11 +1,12 @@
 import { readFileSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { createClient, RelayError, type Client } from '../sdk/index.js';
+import { MAX_RECORD_MS, SAMPLE_RATE } from '../sdk/audio.js';
 import { MAX_INPUT_BATCH, isLoopback, validToken } from '../protocol/index.js';
 import { DEFAULT_PORT } from './host/common.js';
 import { connectHost } from './host/supervisor.js';
 import { alive, readSession } from './host/state.js';
-import { count, emit, Failure, nextFor, nextStep, quote, receipt, row, sessionCommand, size, writeText } from './output.js';
+import { count, duration, emit, Failure, formatRemoteStatus, nextFor, nextStep, quote, receipt, row, sessionCommand, size, writeText } from './output.js';
 
 type Args = Record<string, any> & { command: string; json: boolean; name: string };
 
@@ -83,6 +84,7 @@ const RECOVERY: Partial<Record<string, string>> = {
   unsupported_input: 'Use screen-relay type for layout-neutral text.',
   disconnected: 'Retry the command.',
   clipboard_unavailable: 'Run screen-relay status --json and check capabilities.clipboard.',
+  audio_unavailable: 'Run screen-relay status and check Audio output and Microphone.',
 };
 
 /** Turns an SDK error into the CLI failure shape the documented commands and exit codes use. */
@@ -117,13 +119,17 @@ async function withClient<Result>(args: Args, action: (client: Client) => Promis
   catch (error) { throw clientFailure(error, target); }
 }
 
-/** The text argument, or all of stdin read as a stream, since a synchronous read of a pipe can fail before the writer finishes. */
+/** Reads all of stdin as a stream so piped input can finish writing. */
+async function readStdin(): Promise<Buffer> {
+  const chunks: Buffer[] = [];
+  for await (const chunk of process.stdin) chunks.push(chunk as Buffer);
+  return Buffer.concat(chunks);
+}
+
 async function textArgument(args: Args, value: unknown): Promise<string> {
   if (Boolean(args.stdin) === (value !== undefined)) throw new Failure('invalid_input', 'Give the argument or --stdin, not both or neither');
   if (!args.stdin) return String(value);
-  const chunks: Buffer[] = [];
-  for await (const chunk of process.stdin) chunks.push(chunk as Buffer);
-  return Buffer.concat(chunks).toString('utf8');
+  return (await readStdin()).toString('utf8');
 }
 
 function number(value: string): string {
@@ -222,15 +228,54 @@ export async function cmdClipboard(args: Args): Promise<number> {
   return 0;
 }
 
+export function parseDuration(value: unknown): number | undefined {
+  const match = typeof value === 'string' ? /^(\d+(?:\.\d+)?)(ms|s|m)?$/.exec(value) : null;
+  if (!match) return undefined;
+  const ms = Number(match[1]) * (match[2] === 'ms' ? 1 : match[2] === 'm' ? 60000 : 1000);
+  if (!Number.isFinite(ms) || ms < 1 || ms > MAX_RECORD_MS) return undefined;
+  return Math.round(ms);
+}
+
+export async function cmdAudio(args: Args): Promise<number> {
+  const target = resolveTarget(args);
+  if (target.certificate || target.connect) {
+    throw new Failure('invalid_option', 'Audio commands cannot reach a session started with --tls-cert or a non-loopback --bind',
+      'Pass --url with a loopback HTTP origin, or an HTTPS origin whose certificate this machine trusts.');
+  }
+  const file = String(args.file);
+  if (args.action === 'record') {
+    const durationMs = parseDuration(args.duration)!;
+    const wav = await withClient(args, (client) => client.recordAudio({ durationMs, signal: args.signal }), target);
+    if (file === '-') {
+      process.stdout.write(wav);
+      return 0;
+    }
+    try { writeFileSync(file, wav); }
+    catch (error) { throw new Failure('invalid_input', `Cannot write ${file}: ${detail(error)}`, 'Check the path.'); }
+    const path = resolve(file);
+    emit(args, { audio: { path, bytes: wav.length, durationMs, sampleRate: SAMPLE_RATE, channels: 2 }, outcome: 'recorded' },
+      [receipt('Recorded', path, args), row('Duration', duration(durationMs / 1000), args), row('Size', size(wav.length))].join('\n'), { identifier: path });
+    return 0;
+  }
+  let data: Uint8Array;
+  try {
+    data = file === '-' ? await readStdin() : readFileSync(file);
+  } catch (error) { throw new Failure('invalid_input', `Cannot read ${file}: ${detail(error)}`, 'Check the path.'); }
+  const format = args.format === 'wav' || args.format === 'pcm-s16le' ? args.format : file.toLowerCase().endsWith('.wav') ? 'wav' : undefined;
+  const result = await withClient(args, (client) => client.injectAudio(data, { format, signal: args.signal }), target);
+  emit(args, { audio: { durationMs: result.durationMs, format: format ?? 'wav' }, outcome: 'injected' },
+    [receipt('Injected', duration(result.durationMs / 1000), args), row('Target', target.url)].join('\n'), {});
+  return 0;
+}
+
 export async function cmdRemoteStatus(args: Args): Promise<number> {
   const target = resolveTarget(args);
   const client = open(target);
   let capabilities: Awaited<ReturnType<Client['capabilities']>>, metrics: Awaited<ReturnType<Client['status']>>;
   try {
-    capabilities = await client.capabilities();
-    metrics = await client.status();
+    [capabilities, metrics] = await Promise.all([client.capabilities(), client.status()]);
   } catch (error) { throw clientFailure(error, target); }
   emit(args, { session: { url: target.url, state: 'ready', capabilities, metrics } },
-    [row('URL', target.url), row('State', 'ready'), row('Backend', capabilities.backend), row('Resolution', `${capabilities.width}x${capabilities.height}`), row('Frames encoded', metrics.frames_encoded)].join('\n'));
+    args.json ? '' : formatRemoteStatus(target.url, capabilities, metrics, args));
   return 0;
 }

@@ -68,7 +68,7 @@ test('TLS trust modes', { skip }, async (t) => {
       assert.equal(servers.get('other.example').requests, before);
     });
 
-    for (const [ending, code] of [['timeout', 'TIMEOUT'], ['abort', 'CANCELED'], ['close', 'NETWORK_ERROR']]) await t.test(`pinned TLS handshakes settle and close on ${ending}`, async () => {
+    for (const [ending, code] of [['timeout', 'TIMEOUT'], ['abort', 'CANCELED'], ['close', 'NETWORK_ERROR']]) await t.test(`pinned TLS handshakes settle and close on ${ending}`, async (t) => {
       const sockets = new Set();
       const closed = [];
       let connected;
@@ -84,22 +84,24 @@ test('TLS trust modes', { skip }, async (t) => {
       server.listen(0, '127.0.0.1');
       await once(server, 'listening');
       const controller = new AbortController();
-      const client = createClient({ url: `https://127.0.0.1:${server.address().port}`, certificate: file('self.pem'), timeout: ending === 'timeout' ? 50 : 10_000, signal: controller.signal });
+      const timeout = ending === 'timeout' ? 50 : 10_000;
+      const client = createClient({ url: `https://127.0.0.1:${server.address().port}`, certificate: file('self.pem'), timeout, signal: controller.signal });
       let watchdog;
       const deadline = new Promise((_, reject) => {
         watchdog = setTimeout(() => reject(new Error('Pinned TLS handshake exceeded the request deadline')), 500);
       });
       try {
+        if (ending === 'timeout') t.mock.timers.enable({ apis: ['setTimeout'] });
         const result = Promise.all([client.status(), client.capabilities()].map((operation) => assert.rejects(operation, { code })));
-        if (ending === 'abort') {
-          await Promise.race([accepted, deadline]);
-          controller.abort();
-        }
+        if (ending !== 'close') await Promise.race([accepted, result, deadline]);
+        if (ending === 'timeout') t.mock.timers.tick(timeout);
+        if (ending === 'abort') controller.abort();
         await Promise.race([result, deadline]);
         assert.equal(closed.length, 2);
         await Promise.race([Promise.all(closed), deadline]);
         assert.equal(sockets.size, 0);
       } finally {
+        if (ending === 'timeout') t.mock.timers.reset();
         clearTimeout(watchdog);
         for (const socket of sockets) socket.destroy();
         await new Promise((resolve) => server.close(resolve));

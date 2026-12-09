@@ -2,22 +2,21 @@
 #include "backend.hpp"
 #include "core/capture-errors.hpp"
 #include "core/capture-source.hpp"
+#include "core/clip-request.hpp"
 #include "core/screenshot-query.hpp"
 #ifdef RELAY_BACKEND_macos
-#include "backends/macos/clip-recorder.hpp"
 #include "backends/macos/health.hpp"
-#include "backends/macos/windows.hpp"
 #endif
-#include <fstream>
-#include <iterator>
-#include "metrics.hpp"
 #include <algorithm>
-#include <chrono>
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
+#include <exception>
+#include <filesystem>
 #include <iostream>
 #include <limits>
+#include <system_error>
+#include "metrics.hpp"
 #ifdef __linux__
 #include <sys/socket.h>
 #include <netinet/in.h>
@@ -26,10 +25,11 @@
 
 namespace relay {
 namespace {
-using Clock = std::chrono::steady_clock;
-uint64_t nowUs() {
-  return std::chrono::duration_cast<std::chrono::microseconds>(Clock::now().time_since_epoch()).count();
+bool writeBinary(lws* wsi, std::vector<uint8_t>& wire) {
+  const size_t size = wire.size() - LWS_PRE;
+  return lws_write(wsi, wire.data() + LWS_PRE, size, LWS_WRITE_BINARY) == int(size);
 }
+
 /// Wakes the service thread once one deferred reply can be written.
 class ReplyFence final : public InputFence {
  public:
@@ -72,131 +72,234 @@ std::optional<FlowControl::TransportSample> streamTransportSample(lws* wsi, size
 }
 #endif
 }  // namespace
-Server::Stream::Stream(Server& server) : owner(server), capture([this, &server](EncodedFrame&& frame) {
-  std::lock_guard<std::mutex> lock(mutex);
-  if (!generation || frame.generation != generation) return false;
-  if (!flow.enqueue(frame.sequence, frame.annex_b.size(), frame.pts_us, nowUs())) {
-    failed = true; lws_cancel_service(server.context); return false;
-  }
-  pending.push_back(std::move(frame));
-  lws_cancel_service(server.context);
-  return true;
-}, CaptureSettings{server.config.fps, server.config.bitrate_min, server.config.bitrate_start, server.config.bitrate_max},
-backendFor(server.config.backend).capture, [this, &server](uint32_t gen, CursorImage&& cursor) {
-  std::lock_guard<std::mutex> lock(mutex);
-  if (!generation || gen != generation) return;
-  pending_cursor = std::move(cursor);
-  lws_cancel_service(server.context);
-}) {
-  const auto& cfg = server.config;
-  flow.configure(cfg.bitrate_min, cfg.bitrate_start, cfg.bitrate_max, cfg.fps);
+Server::Server(Config settings)
+    : config(std::move(settings)),
+      hub(CaptureSettings{config.fps, config.bitrate_min, config.bitrate_start, config.bitrate_max, config.encoder},
+          backendFor(config.backend).capture,
+          [w = wake] { w->cancel(); }) {
+  hub.setAudioPolicy(config.audio_policy);
 }
-void Server::Stream::begin(lws* wsi, uint32_t gen) {
-  viewer = wsi;
-#ifdef __linux__
-  configureStreamSocket(wsi);
-#endif
-  { std::lock_guard<std::mutex> lock(mutex); generation = gen; }
-  capture.beginSession(gen);
-}
-void Server::Stream::end() {
-  uint32_t old;
-  { std::lock_guard<std::mutex> lock(mutex); old = generation; generation = 0; pending.clear(); pending_cursor.reset(); flow.reset(); failed = false; }
-  last_write_cursor = false;
-  buffered_stream_bytes = 0; stream_notsent_lowat = 0; flow_timer_due_us = 0;
-  if (old) capture.endSession(old);
-  clipboard_notices = clipboard_pending = false;
-  lastSequence = 0; width = height = 0; received.clear(); viewer = nullptr;
-}
-Server::Server(Config settings) : config(std::move(settings)) {
-  streams[0] = std::make_unique<Stream>(*this);
-}
-Server::Stream* Server::streamFor(lws* wsi) {
-  for (auto& stream : streams) if (stream && stream->viewer == wsi) return stream.get();
+
+Server::ViewerSlot* Server::slotFor(lws* wsi) {
+  for (auto& slot : viewers) if (slot.viewer == wsi) return &slot;
   return nullptr;
 }
+
+bool Server::holdsInput() const {
+#ifdef RELAY_RTC
+  return control || input_viewer || std::any_of(rtc.active.begin(), rtc.active.end(),
+      [](const ActiveRtcSession& session) { return session.lease == InputLease::held; });
+#else
+  return control || input_viewer;
+#endif
+}
+
+bool Server::ownsInput(const std::shared_ptr<StreamHub::Subscriber>& sub) const {
+  return sub && sub->id == inputOwnerId();
+}
+
+uint64_t Server::inputOwnerId() const {
+  if (input_viewer) {
+    for (const auto& slot : viewers) if (slot.viewer == input_viewer) return slot.sub ? slot.sub->id : 0;
+    return 0;
+  }
+#ifdef RELAY_RTC
+  if (control) return 0;
+  for (const auto& active : rtc.active) if (active.lease == InputLease::held) return active.subscriber_id;
+#endif
+  return 0;
+}
+
+void Server::syncInputOwner() { hub.setInputOwner(inputOwnerId()); }
+
+void Server::wsViewerCounts(size_t& count, size_t& grantCount, bool& inputViewerHasGrant) const {
+  count = 0;
+  grantCount = 0;
+  inputViewerHasGrant = false;
+  for (const auto& slot : viewers) {
+    if (!slot.viewer) continue;
+    ++count;
+    const auto* response = static_cast<HttpResponse*>(lws_wsi_user(slot.viewer));
+    const bool hasGrant = !response || response->grant_id;
+    if (hasGrant) ++grantCount;
+    if (slot.viewer == input_viewer) inputViewerHasGrant = hasGrant;
+  }
+}
+
 ConnectionPlan Server::planConnection(Socket socket, bool grant) {
   size_t count = 0, grantCount = 0;
   bool inputViewerHasGrant = false;
-  for (const auto& stream : streams) {
-    if (!stream || !stream->viewer) continue;
+  wsViewerCounts(count, grantCount, inputViewerHasGrant);
+#ifdef RELAY_RTC
+  bool rtc_owns_input = false;
+  for (const auto& active : rtc.active) {
     ++count;
-    const auto* response = static_cast<HttpResponse*>(lws_wsi_user(stream->viewer));
-    const bool hasGrant = !response || response->grant_id;
-    if (hasGrant) ++grantCount;
-    if (stream->viewer == input_viewer) inputViewerHasGrant = hasGrant;
+    if (active.grant_id) ++grantCount;
+    if (active.lease == InputLease::held) { rtc_owns_input = true; inputViewerHasGrant = active.grant_id != 0; }
   }
-  return connectionPlan(socket, count, input_viewer != nullptr, control != nullptr, grantCount, grant, inputViewerHasGrant);
+  if (rtc.hasOffer() && rtcOfferSlots(planRtcAdmission(rtc.offer.grant_id))) {
+    ++count;
+    if (rtc.offer.grant_id) ++grantCount;
+  }
+  const bool stream_owns_input = input_viewer != nullptr || rtc_owns_input;
+#else
+  const bool stream_owns_input = input_viewer != nullptr;
+#endif
+  if (control && grant && socket == Socket::take) {
+    const auto* owner = static_cast<HttpResponse*>(lws_wsi_user(control));
+    if (!owner || !owner->grant_id) return {};
+  }
+  return connectionPlan(socket, count, stream_owns_input, control != nullptr, grantCount, grant, inputViewerHasGrant);
 }
-int Server::startStream(lws* wsi, Socket socket, const ConnectionPlan& plan, bool clipboardNotices) {
-  auto slot = std::find_if(streams.begin(), streams.end(), [](const auto& stream) { return !stream || !stream->viewer; });
-  if (slot != streams.end() && !*slot) {
-    auto stream = std::make_unique<Stream>(*this);
-    std::string error;
-    if (!stream->capture.start(error)) {
-      std::cerr << "Viewer capture startup failed: " << error << '\n';
-      return -1;
+
+#ifdef RELAY_RTC
+RtcAdmission Server::planRtcAdmission(uint64_t callerGrantId) const {
+  size_t wsCount = 0, wsGrantCount = 0;
+  bool inputViewerHasGrant = false;
+  wsViewerCounts(wsCount, wsGrantCount, inputViewerHasGrant);
+  size_t rtcGrantCount = 0;
+  bool replaceable = false;
+  for (const auto& active : rtc.active) {
+    if (active.grant_id) ++rtcGrantCount;
+    if (callerGrantId && active.grant_id == callerGrantId) replaceable = true;
+  }
+  return rtcAdmission(wsCount, wsGrantCount, rtc.active.size(), rtcGrantCount, callerGrantId, replaceable);
+}
+
+void Server::abortPendingRtc(bool evictClient, uint16_t code, const char* reason) {
+  if (rtc.offer.session) rtc.offer.session->close();
+  lws* client = rtc.offer.client;
+  rtc.offer = {};
+  if (evictClient && client) evict(client, code, reason);
+}
+
+void Server::closeActiveRtc(size_t index) {
+  auto active = std::move(rtc.active[index]);
+  rtc.active.erase(rtc.active.begin() + index);
+  if (active.subscriber_id) hub.detach(active.subscriber_id);
+  if (active.lease == InputLease::held) {
+    release();
+    if (input) input->cancel();
+  }
+  if (active.grant_id) {
+    if (active.session && active.session->everConnected()) grants.commit(active.grant_id);
+    else grants.release(active.grant_id);
+  }
+  if (active.session) active.session->close();
+  syncInputOwner();
+}
+
+Server::ActiveRtcSession* Server::pickRtcInputOwner() {
+  if (holdsInput()) return nullptr;
+  const auto now = Grants::Clock::now();
+  for (bool grant : {false, true}) {
+    for (auto it = rtc.active.rbegin(); it != rtc.active.rend(); ++it) {
+      if (!it->can_input || it->lease == InputLease::released || it->session->closed() ||
+          (it->grant_id && !grants.active(it->grant_id, now))) continue;
+      if ((it->grant_id != 0) == grant) return &*it;
     }
-    *slot = std::move(stream);
   }
+  return nullptr;
+}
+
+void Server::assignRtcInput() {
+  if (auto* owner = pickRtcInputOwner()) {
+    owner->lease = InputLease::held;
+    if (input) input->resetLocks();
+  }
+  syncInputOwner();
+}
+#endif
+
+int Server::startStream(lws* wsi, const Target& target, const ConnectionPlan& plan) {
   if (plan.closeStream) {
-    auto* previous = input_viewer;
-    evict(previous);
-    if (slot == streams.end()) {
-      slot = std::find_if(streams.begin(), streams.end(), [previous](const auto& stream) { return stream->viewer == previous; });
-      release(); input->cancel(); input_viewer = nullptr;
-      (*slot)->end();
-    } else endStream(previous);
+    if (input_viewer) {
+      auto* previous = input_viewer;
+      evict(previous);
+      endStream(previous, false);
+    }
+#ifdef RELAY_RTC
+    else {
+      for (size_t i = 0; i < rtc.active.size(); ++i) {
+        if (rtc.active[i].lease == InputLease::held) { closeActiveRtc(i); break; }
+      }
+    }
+#endif
   }
-  if (plan.closeControl) { evict(control); endControl(); }
-  if (socket != Socket::watch) { input_viewer = wsi; input->resetLocks(); }
-  auto& stream = **slot;
-  stream.width = width; stream.height = height;
-  stream.clipboard_notices = clipboardNotices;
-  stream.begin(wsi, ++nextGeneration);
-  stream.updateFlow(config.proxy);
+  if (plan.closeControl) { evict(control); endControl(false); }
+  ViewerSlot* slot = nullptr;
+  for (auto& viewer : viewers) if (!viewer.viewer) { slot = &viewer; break; }
+  if (!slot) {
+#ifdef RELAY_RTC
+    assignRtcInput();
+#endif
+    return -1;
+  }
+  const SubscriberRole role = target.socket == Socket::watch ? SubscriberRole::watch : SubscriberRole::controller;
+  auto sub = hub.attach(role, ++nextGeneration, target.clipboard, {}, StreamHub::Tracks{target.video, target.audio});
+  if (!sub) {
+#ifdef RELAY_RTC
+    assignRtcInput();
+#endif
+    return -1;
+  }
+#ifdef __linux__
+  configureStreamSocket(wsi);
+#endif
+  if (target.socket != Socket::watch) { input_viewer = wsi; input->resetLocks(); }
+  *slot = ViewerSlot{};
+  slot->viewer = wsi;
+  slot->sub = std::move(sub);
+  slot->width = width;
+  slot->height = height;
+  updateSlotFlow(*slot);
+  if (target.audio != AudioFormat::none) lws_callback_on_writable(wsi);
+  syncInputOwner();
   return 0;
 }
+
 void Server::release() { if (input) input->releaseAll(); }
-std::string Server::captureError() const {
-  std::string identity, recoverable;
-  for (const auto& stream : streams) {
-    if (!stream) continue;
-    const std::string error = stream->capture.error();
-    if (error.empty()) continue;
-    if (terminalCaptureError(error)) return error;
-    if (displayIdentityError(error)) { if (identity.empty()) identity = error; }
-    else if (recoverable.empty()) recoverable = error;
+void Server::endStream(lws* wsi, bool handoff) {
+  auto* slot = slotFor(wsi);
+  if (!slot) return;
+  if (input_viewer == wsi) { release(); input->cancel(); input_viewer = nullptr; }
+  if (slot->sub) {
+    hub.detach(slot->sub->id);
+    slot->sub.reset();
   }
-  return identity.empty() ? recoverable : identity;
+  *slot = ViewerSlot{};
+#ifdef RELAY_RTC
+  if (handoff) assignRtcInput();
+#else
+  (void)handoff;
+#endif
+  syncInputOwner();
 }
-size_t Server::restartCaptures(std::string& error) {
-  size_t restarted = 0;
-  for (auto& stream : streams) {
-    if (!stream) continue;
-    std::string failure;
-    if (stream->capture.restart(failure)) ++restarted;
-    else if (error.empty()) error = failure;
-  }
-  return restarted;
-}
-void Server::endStream(lws* wsi) {
-  for (auto slot = streams.begin(); slot != streams.end(); ++slot) {
-    if (!*slot || (*slot)->viewer != wsi) continue;
-    if (input_viewer == wsi) { release(); input->cancel(); input_viewer = nullptr; }
-    (*slot)->end();
-    if (slot != streams.begin()) slot->reset();
-    return;
-  }
-}
-void Server::endControl() {
+
+void Server::endControl(bool handoff) {
   if (control) { release(); input->cancel(); }
   control_received.clear(); replies.clear(); control_ready = false; control_generation = 0; control = nullptr;
+#ifdef RELAY_RTC
+  if (handoff) assignRtcInput();
+#else
+  (void)handoff;
+#endif
+  syncInputOwner();
 }
+
+void Server::endRtc() {
+#ifdef RELAY_RTC
+  abortPendingRtc(false);
+  while (!rtc.active.empty()) closeActiveRtc(rtc.active.size() - 1);
+#endif
+}
+
 void Server::end() {
+  endRtc();
   endControl();
-  for (auto& stream : streams) if (stream && stream->viewer) endStream(stream->viewer);
+  for (auto& slot : viewers) if (slot.viewer) endStream(slot.viewer);
 }
+
 void Server::expireGrants() {
   const auto now = Grants::Clock::now();
   auto expired = [&](lws* wsi) {
@@ -204,10 +307,26 @@ void Server::expireGrants() {
     return response && response->grant_id && !grants.active(response->grant_id, now);
   };
   if (control && expired(control)) { evict(control, LWS_CLOSE_STATUS_POLICY_VIOLATION, "grant ended"); endControl(); }
-  for (auto& stream : streams) if (stream && stream->viewer && expired(stream->viewer)) {
-    evict(stream->viewer, LWS_CLOSE_STATUS_POLICY_VIOLATION, "grant ended");
-    endStream(stream->viewer);
+  for (auto& slot : viewers) if (slot.viewer && expired(slot.viewer)) {
+    evict(slot.viewer, LWS_CLOSE_STATUS_POLICY_VIOLATION, "grant ended");
+    endStream(slot.viewer);
   }
+#ifdef RELAY_RTC
+  if (rtc.hasOffer() && rtc.offer.grant_id && !grants.active(rtc.offer.grant_id, now)) {
+    abortPendingRtc(true, LWS_CLOSE_STATUS_POLICY_VIOLATION, "grant ended");
+  }
+  for (size_t i = rtc.active.size(); i > 0; --i) {
+    if (rtc.active[i - 1].grant_id && !grants.active(rtc.active[i - 1].grant_id, now)) closeActiveRtc(i - 1);
+  }
+  const uint64_t now_us = steadyMicros();
+  for (const auto& active : rtc.active) {
+    unsigned window = 1;
+    uint64_t deadline = 0;
+    uint32_t lowat = 0;
+    hub.updateFlow(active.sub, now_us, std::nullopt, window, deadline, lowat);
+  }
+  assignRtcInput();
+#endif
 }
 void Server::evict(lws* wsi, uint16_t code, const char* reason) {
   auto* bytes = reinterpret_cast<unsigned char*>(const_cast<char*>(reason));
@@ -217,121 +336,139 @@ void Server::evict(lws* wsi, uint16_t code, const char* reason) {
 }
 namespace {
 /// The 20-byte NSL1 envelope of a received message, or false when it is malformed.
-bool envelope(const std::vector<uint8_t>& b, uint32_t& gen, uint32_t& seq) {
-  if (b.size() < 20 || std::memcmp(b.data(), "NSL1", 4) || b[4] != 1 || u16(b.data()+6) || u32(b.data()+16) != b.size()-20) return false;
-  gen = u32(b.data()+8); seq = u32(b.data()+12);
+bool envelope(const std::vector<uint8_t>& b, uint32_t& gen, uint32_t& seq, uint16_t& flags) {
+  if (b.size() < 20 || std::memcmp(b.data(), "NSL1", 4) || b[4] != 1 || u32(b.data()+16) != b.size()-20) return false;
+  gen = u32(b.data()+8); seq = u32(b.data()+12); flags = u16(b.data()+6);
   return gen != 0;
 }
 }  // namespace
 bool Server::controlMessage() {
   const auto& b = control_received;
   uint32_t gen = 0, seq = 0;
-  if (!envelope(b, gen, seq) || b[5] != 3 || b.size() != 36 || !seq || gen != control_generation || replies.size() >= 32) return false;
+  uint16_t flags = 0;
+  if (!envelope(b, gen, seq, flags) || flags || b[5] != 3 || b.size() != 36 || !seq || gen != control_generation || replies.size() >= 32) return false;
   auto reply = std::make_shared<ControlReply>();
   reply->seq = seq; reply->status = input->apply(inputEvent(b.data()+20));
   replies.push_back(reply);
   input->fence(std::make_shared<ReplyFence>(wake, [reply](bool, size_t) { reply->ready.store(true, std::memory_order_release); }));
   lws_callback_on_writable(control); return true;
 }
-bool Server::streamMessage(Stream& stream) {
-  const auto& b = stream.received;
+bool Server::streamMessage(ViewerSlot& slot) {
+  if (!slot.sub) return false;
+  const auto& b = slot.sub->received;
   uint32_t gen = 0, seq = 0;
-  if (!envelope(b, gen, seq)) return false;
+  uint16_t flags = 0;
+  if (!envelope(b, gen, seq, flags)) return false;
   if (b[5] == 2) {
-    if (b.size() != 20 && b.size() != 24) return false;
-    const uint64_t wait = FlowControl::ackWaitUs(b.data()+20, b.size()-20);
-    bool accepted = false;
-    { std::lock_guard<std::mutex> lock(stream.mutex);
-      if (gen == stream.generation && seq) accepted = stream.flow.ack(seq, nowUs(), wait);
+    if (flags || (b.size() != 20 && b.size() != 24)) return false;
+    const uint64_t wait = FlowControl::ackWaitUs(b.data() + 20, b.size() - 20);
+    if (hub.acknowledge(slot.sub, gen, seq, steadyMicros(), wait)) updateSlotFlow(slot);
+    return true;
+  }
+  if (b[5] == 3) {
+    if (b.size() != 36 || seq || flags || gen != slot.sub->generation) return false;
+    if (!ownsInput(slot.sub)) return true;
+    return input->apply(inputEvent(b.data() + 20)) != InputStatus::invalid;
+  }
+  if (b[5] == message_mic) {
+    if (slot.sub->audio_format == AudioFormat::none) return false;
+    const size_t size = b.size() - 20;
+    if (gen != slot.sub->generation || flags > audio_flag_pcm || !size || size > max_mic_bytes ||
+        (flags == audio_flag_pcm && size % 2)) return false;
+    (void)hub.writeMic(slot.sub, flags ? AudioFormat::pcm : AudioFormat::opus, b.data() + 20, size);
+    return true;
+  }
+  if (b[5] == message_track_mask) {
+    if (slot.sub->audio_format == AudioFormat::none) return false;
+    if (b.size() != 21 || seq || flags || gen != slot.sub->generation) return false;
+    return trackMessage(slot, b[20]);
+  }
+  return false;
+}
+void Server::applyTracks(const std::shared_ptr<StreamHub::Subscriber>& sub, const TrackMask& mask) {
+  if (mask.video) hub.resumeVideo(sub); else hub.suspendVideo(sub);
+  hub.setAudioTrack(sub, mask.audio);
+}
+
+bool Server::trackMessage(ViewerSlot& slot, uint8_t byte) {
+  TrackMask mask;
+  if (!trackMask(byte, mask)) return false;
+  applyTracks(slot.sub, mask);
+  const auto* response = static_cast<HttpResponse*>(lws_wsi_user(slot.viewer));
+  if (mask.release_input) {
+    if (input_viewer == slot.viewer) {
+      release(); input->cancel(); input_viewer = nullptr;
+#ifdef RELAY_RTC
+      assignRtcInput();
+#endif
     }
-    if (accepted) { stream.capture.acknowledge(gen, seq); stream.updateFlow(config.proxy); }
-    return true;
+  } else if (response && response->target.socket != Socket::watch && input_viewer != slot.viewer) {
+    if (holdsInput()) {
+      evict(slot.viewer);
+      return true;
+    }
+    input_viewer = slot.viewer; input->resetLocks();
   }
-  if (b[5] != 3 || b.size() != 36 || seq || gen != stream.generation) return false;
-  if (input_viewer != stream.viewer) return true;
-  return input->apply(inputEvent(b.data()+20)) != InputStatus::invalid;
+  syncInputOwner();
+  updateSlotFlow(slot);
+  lws_callback_on_writable(slot.viewer);
+  return true;
 }
-void Server::Stream::updateFlow([[maybe_unused]] bool proxy) {
-  if (viewer && !lws_partial_buffered(viewer)) buffered_stream_bytes = 0;
+void Server::updateSlotFlow(ViewerSlot& slot) {
+  if (!slot.viewer || !slot.sub) return;
+  if (!lws_partial_buffered(slot.viewer)) slot.sub->buffered_bytes = 0;
+  std::optional<FlowControl::TransportSample> sample;
 #ifdef __linux__
-  const auto sample = viewer && !proxy ? streamTransportSample(viewer, buffered_stream_bytes) : std::nullopt;
-  uint32_t notsent_lowat;
+  if (!config.proxy) sample = streamTransportSample(slot.viewer, slot.sub->buffered_bytes);
 #endif
-  uint32_t gen; unsigned window; uint64_t bitrate, admit_until, service_deadline; bool paused, inflight;
-  { std::lock_guard<std::mutex> lock(mutex);
-    const auto now = nowUs();
+  unsigned window = 1;
+  uint64_t deadline = 0;
+  uint32_t lowat = 0;
+  hub.updateFlow(slot.sub, steadyMicros(), sample, window, deadline, lowat);
+  (void)window;
 #ifdef __linux__
-    if (sample) flow.sampleTransport(*sample, now); else flow.clearTransport();
-#endif
-    flow.update(now);
-    gen = generation; window = flow.window; bitrate = flow.frameBitrate(); paused = flow.paused(now);
-    inflight = !flow.frames.empty();
-    admit_until = inflight && flow.transport_available ? flow.frames.front().captured_us + flow.transportAgeLimitUs() : 0;
-#ifdef __linux__
-    notsent_lowat = flow.notsentLowat();
-#endif
-    service_deadline = flow.serviceDeadlineUs(now, flow_timer_due_us);
-  }
-#ifdef __linux__
-  if (viewer && notsent_lowat != stream_notsent_lowat) {
-    const int fd = lws_get_socket_fd(viewer);
-    if (fd >= 0) (void)setsockopt(fd, IPPROTO_TCP, TCP_NOTSENT_LOWAT, &notsent_lowat, sizeof(notsent_lowat));
-    stream_notsent_lowat = notsent_lowat;
+  if (lowat != slot.sub->notsent_lowat) {
+    const int fd = lws_get_socket_fd(slot.viewer);
+    if (fd >= 0) (void)setsockopt(fd, IPPROTO_TCP, TCP_NOTSENT_LOWAT, &lowat, sizeof(lowat));
+    slot.sub->notsent_lowat = lowat;
   }
 #endif
-  if (viewer && service_deadline != flow_timer_due_us) {
-    const uint64_t now = nowUs();
-    lws_set_timer_usecs(viewer, service_deadline - std::min(service_deadline, now));
-    flow_timer_due_us = service_deadline;
+  if (deadline != slot.sub->flow_timer_due_us) {
+    const uint64_t now = steadyMicros();
+    lws_set_timer_usecs(slot.viewer, deadline - std::min(deadline, now));
+    slot.sub->flow_timer_due_us = deadline;
   }
-  // Never hold the transport mutex while calling the capture API. Publication takes it later.
-  capture.setFlowControl(gen, window, bitrate, paused, admit_until);
 }
-bool Server::Stream::timedOut() {
-  const std::string error = capture.error();
-  const bool fatal = terminalCaptureError(error) || (displayIdentityError(error) && !owner.owned_virtual_display);
-  if (!error.empty() &&
-      (fatal || !owner.recovery_enabled || owner.recovery_status == RecoveryStatus::reboot_recommended ||
-       owner.reboot_recommended))
-    return true;
-  std::lock_guard<std::mutex> lock(mutex);
-  return failed || flow.timedOut(nowUs());
-}
+
 std::string Server::metrics() {
-  if (input_viewer) return streamFor(input_viewer)->metrics();
-  for (const auto& stream : streams) if (stream && stream->viewer) return stream->metrics();
-  return streams[0]->metrics();
+  return hub.primaryMetrics(steadyMicros());
 }
-std::string Server::Stream::metrics() {
-  std::lock_guard<std::mutex> lock(mutex);
-  return ",\"inflight_frames\":" + std::to_string(flow.frames.size()) +
-      ",\"inflight_bytes\":" + std::to_string(flow.bytes) +
-      ",\"window_frames\":" + std::to_string(flow.window) +
-      ",\"target_bitrate_bps\":" + std::to_string(flow.target_bitrate) +
-      ",\"min_rtt_ms\":" + std::to_string(flow.transport.min_rtt_us / 1000.0) +
-      ",\"delivery_rate_bps\":" + std::to_string(flow.delivery_rate_bps) +
-      ",\"notsent_bytes\":" + std::to_string(flow.transport.notsent_bytes) +
-      ",\"sender_queue_ms\":" + std::to_string(flow.senderQueueUs() / 1000.0) +
-      ",\"retrans\":" + std::to_string(flow.transport.total_retrans) +
-      ",\"ack_rtt_ms\":" + std::to_string(flow.ack_rtt_us / 1000.0) +
-      ",\"oldest_frame_ms\":" + std::to_string(flow.oldestAge(nowUs()) / 1000.0) +
-      ",\"frames_acked\":" + std::to_string(flow.acknowledged) +
-      ",\"frames_encoded\":" + std::to_string(flow.encoded) +
-      ",\"observed_busy_goodput_bps\":" + std::to_string(flow.goodput_bps) +
-      ",\"max_inflight_frames\":" + std::to_string(flow.frameLimit()) +
-      ",\"max_inflight_bytes\":" + std::to_string(FlowControl::max_bytes) +
-      ",\"max_frame_bytes\":" + std::to_string(FlowControl::max_bytes) +
-      ",\"admission_age_ms\":" + std::to_string(flow.admissionAgeUs() / 1000.0) +
-      ",\"no_ack_timeout_ms\":" + std::to_string(FlowControl::timeout_us / 1000) +
-      ",\"max_frame_age_ms\":" + std::to_string(FlowControl::timeout_us / 1000);
+
+std::string Server::rtcConfigJson() const {
+#ifndef RELAY_RTC
+  return "{\"enabled\":false,\"iceServers\":[]}";
+#else
+  std::string json = "{\"enabled\":true,\"iceServers\":[";
+  for (size_t i = 0; i < config.ice_servers.size(); ++i) {
+    if (i) json += ',';
+    const auto& ice = config.ice_servers[i];
+    json += "{\"urls\":" + jsonString(ice.url);
+    if (!ice.username.empty()) {
+      json += ",\"username\":" + jsonString(ice.username);
+      json += ",\"credential\":" + jsonString(ice.credential);
+    }
+    json += '}';
+  }
+  json += "]}";
+  return json;
+#endif
 }
 int Server::writeControl(lws* wsi) {
   if (!control_ready && (replies.empty() || !replies.front()->ready.load(std::memory_order_acquire))) return 0;
   std::vector<uint8_t> wire;
   if (control_ready) controlReady(wire, LWS_PRE, control_generation, width, height);
   else inputReply(wire, LWS_PRE, control_generation, replies.front()->seq, replies.front()->status);
-  const size_t size = wire.size() - LWS_PRE;
-  if (lws_write(wsi, wire.data() + LWS_PRE, size, LWS_WRITE_BINARY) != int(size)) return -1;
+  if (!writeBinary(wsi, wire)) return -1;
   if (control_ready) control_ready = false; else replies.pop_front();
   if (!replies.empty() && replies.front()->ready.load(std::memory_order_acquire)) lws_callback_on_writable(wsi);
   return 0;
@@ -359,8 +496,9 @@ int Server::deferInput(lws* wsi, InputStatus status, size_t applied, size_t post
   { std::lock_guard<std::mutex> lock(reply_mutex); input_replies.push_back(reply); }
   input->fence(std::make_shared<ReplyFence>(wake, [reply, posted](bool complete, size_t dropped) {
     if (!complete) {
+      const size_t completed = dropped < posted ? posted - dropped : 0;
       reply->status = HTTP_STATUS_CONFLICT;
-      reply->body = "{\"error\":\"busy\",\"applied\":" + std::to_string(posted - dropped) + "}";
+      reply->body = "{\"error\":\"busy\",\"applied\":" + std::to_string(completed) + "}";
     }
     reply->ready.store(true, std::memory_order_release);
   }));
@@ -380,69 +518,86 @@ void Server::forgetInput(lws* wsi) {
   input_replies.erase(std::remove_if(input_replies.begin(), input_replies.end(),
       [wsi](const std::shared_ptr<InputReply>& reply) { return reply->wsi == wsi; }), input_replies.end());
 }
-int Server::Stream::write(bool proxy) {
-  auto* wsi = viewer;
-  updateFlow(proxy);
-  std::optional<EncodedFrame> frame;
-  std::optional<CursorImage> cursor;
-  const bool send_notice = lastSequence && clipboard_pending;
-  { std::lock_guard<std::mutex> lock(mutex);
-    if (failed) return -1;
-    if (!send_notice) {
-      // Start with video to establish the generation; then share writes fairly.
-      if (lastSequence && pending_cursor && (!last_write_cursor || pending.empty())) {
-        cursor = std::move(pending_cursor); pending_cursor.reset();
-      } else {
-        if (pending.empty()) return 0;
-        frame.emplace(std::move(pending.front())); pending.pop_front();
-      }
+int Server::writeSlot(ViewerSlot& slot) {
+  auto* wsi = slot.viewer;
+  if (!wsi || !slot.sub) return -1;
+  updateSlotFlow(slot);
+  std::vector<uint8_t> wire;
+  if (slot.sub->audio_format != AudioFormat::none) {
+    const auto status = hub.audioStatus(slot.sub);
+    if (status.revision != slot.audio_status.revision || status.flags != slot.audio_status.flags) {
+      audioStateMessage(wire, LWS_PRE, slot.sub->generation, status.flags, status.revision);
+      if (!writeBinary(wsi, wire)) return -1;
+      slot.audio_status = status;
+      lws_callback_on_writable(wsi);
+      return 0;
     }
   }
-  std::vector<uint8_t> wire;
-  if (send_notice) {
+  const bool generation_sent = slot.sub->last_sent_sequence != 0 || slot.audio_status.revision != 0;
+  if (generation_sent && slot.sub->clipboard_pending) {
     if (lws_partial_buffered(wsi)) {
       lws_callback_on_writable(wsi);
       return 0;
     }
-    clipboardNotice(wire, LWS_PRE, generation);
-    const size_t size = wire.size() - LWS_PRE;
-    if (lws_write(wsi, wire.data() + LWS_PRE, size, LWS_WRITE_BINARY) != int(size)) return -1;
-    clipboard_pending = false;
+    clipboardNotice(wire, LWS_PRE, slot.sub->generation);
+    if (!writeBinary(wsi, wire)) return -1;
+    slot.sub->clipboard_pending = false;
     lws_callback_on_writable(wsi);
     return 0;
   }
-  if (cursor) {
-    if (!cursorMessage(wire, LWS_PRE, generation, *cursor)) return -1;
-    const size_t size = wire.size() - LWS_PRE;
-    if (lws_write(wsi, wire.data() + LWS_PRE, size, LWS_WRITE_BINARY) != int(size)) return -1;
-    buffered_stream_bytes = lws_partial_buffered(wsi) ? size : 0;
-    last_write_cursor = true;
-    updateFlow(proxy);
-    { std::lock_guard<std::mutex> lock(mutex);
-      if (!pending.empty() || pending_cursor) lws_callback_on_writable(wsi);
+  if (slot.sub->audio_format != AudioFormat::none) {
+    AudioPacket packet;
+    bool more = false;
+    if (hub.popAudio(slot.sub, steadyMicros(), packet, more)) {
+      if (packet.frame &&
+          audioMessage(wire, LWS_PRE, slot.sub->generation, packet.sequence, slot.sub->audio_format, *packet.frame)) {
+        if (!writeBinary(wsi, wire)) return -1;
+      }
+      lws_callback_on_writable(wsi);
+      return 0;
     }
+  }
+  std::optional<ViewerPacket> packet;
+  std::optional<CursorImage> cursor;
+  bool failed = false, more_pending = false;
+  if (!hub.popOutbound(slot.sub, packet, cursor, failed, more_pending)) {
+    return failed ? -1 : 0;
+  }
+  if (cursor) {
+    if (!cursorMessage(wire, LWS_PRE, slot.sub->generation, *cursor)) return -1;
+    if (!writeBinary(wsi, wire)) return -1;
+    slot.sub->buffered_bytes = lws_partial_buffered(wsi) ? wire.size() - LWS_PRE : 0;
+    updateSlotFlow(slot);
+    if (more_pending || slot.sub->clipboard_pending) lws_callback_on_writable(wsi);
     return 0;
   }
-  auto& f = *frame;
-  if (f.generation != generation) return 0;
-  if (!frameMessage(wire, LWS_PRE, generation, lastSequence, f, width, height)) return -1;
-  const size_t size = wire.size() - LWS_PRE;
-  if (lws_write(wsi, wire.data() + LWS_PRE, size, LWS_WRITE_BINARY) != int(size)) return -1;
-  buffered_stream_bytes = lws_partial_buffered(wsi) ? size : 0;
-  width = f.width; height = f.height; lastSequence = f.sequence;
-  last_write_cursor = false;
-  { std::lock_guard<std::mutex> lock(mutex); if (!flow.sent(f.sequence, nowUs())) return -1; }
-  updateFlow(proxy);
-  { std::lock_guard<std::mutex> lock(mutex); if (!pending.empty() || pending_cursor) lws_callback_on_writable(wsi); }
+  const auto& f = *packet->frame;
+  if (!frameMessage(wire, LWS_PRE, slot.sub->generation, slot.sub->last_sent_sequence,
+                    packet->sequence, f, slot.width, slot.height)) return -1;
+  if (!writeBinary(wsi, wire)) return -1;
+  slot.sub->buffered_bytes = lws_partial_buffered(wsi) ? wire.size() - LWS_PRE : 0;
+  slot.width = f.width;
+  slot.height = f.height;
+  slot.sub->last_sent_sequence = packet->sequence;
+  if (!hub.markSent(slot.sub, packet->sequence, steadyMicros())) return -1;
+  updateSlotFlow(slot);
+  if (more_pending || slot.sub->clipboard_pending) lws_callback_on_writable(wsi);
   return 0;
 }
 namespace {
-int responseHeaders(lws* wsi, unsigned status, const char* mime, size_t length) {
+std::string httpBearer(lws* wsi) {
+  const auto auth = header(wsi, WSI_TOKEN_HTTP_AUTHORIZATION);
+  return auth.rfind("Bearer ", 0) == 0 ? auth.substr(7) : std::string{};
+}
+int responseHeaders(lws* wsi, unsigned status, const char* mime, size_t length, uint64_t rtcSessionId = 0) {
   unsigned char buffer[LWS_PRE+512];
   unsigned char* start = buffer+LWS_PRE;
   unsigned char* next = start;
   unsigned char* end = buffer+sizeof(buffer);
+  const std::string location = rtcSessionId ? "/rtc/sessions/" + std::to_string(rtcSessionId) : std::string{};
   if (lws_add_http_common_headers(wsi, status, mime, length, &next, end) ||
+      (!location.empty() && lws_add_http_header_by_name(wsi, reinterpret_cast<const unsigned char*>("location:"),
+                                          reinterpret_cast<const unsigned char*>(location.data()), location.size(), &next, end)) ||
       lws_add_http_header_by_name(wsi, reinterpret_cast<const unsigned char*>("cache-control:"),
                                   reinterpret_cast<const unsigned char*>("no-store"), 8, &next, end) ||
       lws_add_http_header_by_token(wsi, WSI_TOKEN_CONNECTION,
@@ -458,13 +613,37 @@ int completeResponse(lws* wsi, HttpResponse* response) {
   if (response) response->closing = true;
   lws_callback_on_writable(wsi); return 0;
 }
+/// Sends a JSON body inline, or streams it when it does not fit the fixed body buffer.
 int jsonResponse(lws* wsi, HttpResponse* response, unsigned status, const std::string& json) {
-  if (!response || json.size() > sizeof(response->body)) return -1;
+  if (!response) return -1;
+  if (json.size() > sizeof(response->body)) {
+    delete response->image;
+    response->image = new std::vector<uint8_t>(json.begin(), json.end());
+    response->image_status = status;
+    response->image_type = "application/json";
+    response->image_headers = false;
+    response->offset = 0;
+    lws_callback_on_writable(wsi);
+    return 0;
+  }
   std::memcpy(response->body, json.data(), json.size()); response->length = json.size();
   return responseHeaders(wsi, status, "application/json", response->length);
 }
 int errorResponse(lws* wsi, HttpResponse* response, unsigned status, const char* error) {
   return jsonResponse(wsi, response, status, "{\"error\":\"" + std::string(error) + "\"}");
+}
+/// Runs a backend hook, reporting an exception instead of letting it unwind into libwebsockets.
+template <typename Fn>
+bool backendCall(Fn&& call) {
+  try {
+    call();
+    return true;
+  } catch (const std::exception& error) {
+    std::cerr << "Backend call failed: " << error.what() << '\n';
+  } catch (...) {
+    std::cerr << "Backend call failed\n";
+  }
+  return false;
 }
 /// Reads the URI's query into name/value pairs; false when a fragment is too long to be valid.
 bool queryArguments(lws* wsi, std::vector<std::pair<std::string, std::string>>& args) {
@@ -481,6 +660,9 @@ bool queryArguments(lws* wsi, std::vector<std::pair<std::string, std::string>>& 
 }
 constexpr unsigned accepted_status = 202;
 constexpr char fileCloseHeaders[] = "connection: close\r\n";
+constexpr char clipFileHeaders[] =
+    "connection: close\r\n"
+    "cache-control: no-store\r\n";
 constexpr char viewerHtmlHeaders[] =
     "connection: close\r\n"
     "content-security-policy: frame-ancestors 'none'\r\n"
@@ -522,9 +704,9 @@ std::string jsonDouble(double value) {
   std::snprintf(text, sizeof(text), "%.2f", value);
   return text;
 }
-#ifdef RELAY_BACKEND_macos
 /// Finishes a `POST /clips` body: resolves a window, validates the rectangle, and starts the recording.
-int clipsStart(lws* wsi, HttpResponse* response, Server* s) {
+int clipsStart(lws* wsi, HttpResponse* response, Server* s, const Backend& backend) {
+  if (!backend.clips) return errorResponse(wsi, response, HTTP_STATUS_BAD_REQUEST, "unsupported");
   std::string body = response->upload ? std::move(*response->upload) : std::string{};
   delete response->upload;
   response->upload = nullptr;
@@ -533,30 +715,92 @@ int clipsStart(lws* wsi, HttpResponse* response, Server* s) {
   std::string error;
   if (!parseClipRequest(body, request, error))
     return errorResponse(wsi, response, HTTP_STATUS_BAD_REQUEST, "invalid_clip");
-  if (request.window && !macos::windowRect(request.window, s->config.point_scale, int(s->width), int(s->height),
-                                           request.rect.x, request.rect.y, request.rect.width, request.rect.height))
-    return errorResponse(wsi, response, HTTP_STATUS_NOT_FOUND, "window_not_found");
+  if (request.window) {
+    if (!backend.windows) return errorResponse(wsi, response, HTTP_STATUS_BAD_REQUEST, "invalid_clip");
+    bool found = false;
+    if (!backendCall([&] {
+          found = backend.windows->rect(request.window, s->config.point_scale, int(s->width), int(s->height),
+                                        request.rect.x, request.rect.y, request.rect.width, request.rect.height);
+        }))
+      return errorResponse(wsi, response, HTTP_STATUS_SERVICE_UNAVAILABLE, "backend_unavailable");
+    if (!found) return errorResponse(wsi, response, HTTP_STATUS_NOT_FOUND, "window_not_found");
+  }
+  const ClipHooks& clips = *backend.clips;
   if (!validCrop(request.rect, int(s->width), int(s->height)) || request.rect.width % 2 || request.rect.height % 2)
     return errorResponse(wsi, response, HTTP_STATUS_BAD_REQUEST, "invalid_clip");
-  const std::string id = macos::startClip(request, error);
+  std::string id;
+  if (!backendCall([&] { id = clips.start(request, error); }))
+    return errorResponse(wsi, response, HTTP_STATUS_SERVICE_UNAVAILABLE, "backend_unavailable");
   if (id.empty()) {
     std::cerr << "Clip start failed: " << error << '\n';
     return errorResponse(wsi, response, HTTP_STATUS_SERVICE_UNAVAILABLE, error == "clip_busy" ? "clip_busy" : "clip_failed");
   }
-  return jsonResponse(wsi, response, accepted_status, macos::clipStatusJson(id));
+  std::string status;
+  if (!backendCall([&] { status = clips.status(id); }) || status.empty())
+    return errorResponse(wsi, response, HTTP_STATUS_SERVICE_UNAVAILABLE, "clip_failed");
+  return jsonResponse(wsi, response, accepted_status, status);
+}
+#ifdef RELAY_RTC
+/** Queues a deferred JSON HTTP response on an open client socket when one is not already pending. */
+void queueHttpJson(lws* wsi, unsigned status, const std::string& body) {
+  if (!wsi) return;
+  auto* response = static_cast<HttpResponse*>(lws_wsi_user(wsi));
+  if (!response || response->image) return;
+  response->image = new std::vector<uint8_t>(body.begin(), body.end());
+  response->image_status = status;
+  response->image_type = "application/json";
+  response->image_headers = false;
+  response->offset = 0;
+  lws_callback_on_writable(wsi);
+}
+/** Starts asynchronous ICE gathering for a WebRTC offer without blocking the lws service loop. */
+int rtcOfferStart(lws* wsi, HttpResponse* response, Server* s) {
+  std::string offer = std::move(*response->upload);
+  const bool complete = offer.size() == response->upload_expected;
+  delete response->upload; response->upload = nullptr; response->rtc_offer = false;
+  s->rtc.offer_uploads.erase(response->grant_id);
+  lws_set_timer_usecs(wsi, LWS_SET_TIMER_USEC_CANCEL);
+  if (!complete) return -1;
+  if (response->grant_id && !s->grants.active(response->grant_id, Grants::Clock::now())) {
+    return errorResponse(wsi, response, HTTP_STATUS_UNAUTHORIZED, "unauthorized");
+  }
+  if (s->rtc.hasOffer()) {
+    if (!rtcOfferCanPreempt(s->rtc.offer.grant_id, response->grant_id)) {
+      return errorResponse(wsi, response, HTTP_STATUS_CONFLICT, "busy");
+    }
+    lws* preempted = s->rtc.offer.client;
+    s->abortPendingRtc(false);
+    if (preempted) {
+      lws_set_timer_usecs(preempted, LWS_SET_TIMER_USEC_CANCEL);
+      queueHttpJson(preempted, HTTP_STATUS_CONFLICT, "{\"error\":\"busy\"}");
+    }
+  }
+  const RtcAdmission admission = s->planRtcAdmission(response->grant_id);
+  if (!admission.allowed) {
+    return errorResponse(wsi, response, HTTP_STATUS_SERVICE_UNAVAILABLE, "viewer_limit");
+  }
+  const bool can_input = response->target.socket != Socket::watch;
+  RtcCallbacks cb;
+  cb.wake = [wake = s->wake] { wake->cancel(); };
+  cb.request_keyframe = [s] { s->hub.requestKeyframe(); };
+  cb.profile_level_id = [s] { return s->hub.profileLevelId(); };
+  auto session = std::make_shared<RtcSession>(s->config.ice_servers, can_input, response->grant_id == 0, std::move(cb));
+  s->rtc.offer.client = wsi;
+  s->rtc.offer.session = session;
+  s->rtc.offer.stage = Server::RtcOfferStage::gathering;
+  s->rtc.offer.can_input = can_input;
+  s->rtc.offer.grant_id = response->grant_id;
+  session->startOffer(std::move(offer));
+  lws_set_timer_usecs(wsi, 5000000);
+  return 0;
 }
 #endif
 int metricsResponse(lws* wsi, HttpResponse* response, Server* server) {
-  if (!response) return -1;
   std::string json;
   const bool available = cgroupMetrics(json);
   if (!available) json = "{\"resources_available\":false,\"usage_usec\":null,\"memory_current\":null,\"inactive_file\":null}";
   json.pop_back(); json += server->metrics() + server->captureMetrics() + "}";
-  if (json.size() > sizeof(response->body)) return -1;
-  std::memcpy(response->body, json.data(), json.size());
-  response->length = json.size();
-  return responseHeaders(wsi, HTTP_STATUS_OK,
-                         "application/json", response->length);
+  return jsonResponse(wsi, response, HTTP_STATUS_OK, json);
 }
 const char* recoveryStatusName(RecoveryStatus status, bool reboot_recommended) {
   if (reboot_recommended || status == RecoveryStatus::reboot_recommended) return "reboot_recommended";
@@ -607,7 +851,7 @@ std::string Server::healthJson() {
           "},\"host\":{\"cpu_idle_pct\":" + jsonDouble(host_cpu_idle_pct) +
           ",\"power_assertion_active\":" + (owned_virtual_display ? "true" : "false") + "}";
 #else
-  json += "\"stream_uptime_s\":0}, \"host\":{\"cpu_idle_pct\":100,\"power_assertion_active\":false}";
+  json += "\"stream_uptime_s\":0},\"host\":{\"cpu_idle_pct\":100,\"power_assertion_active\":false}";
 #endif
   json += ",\"recovery\":{\"state\":\"" + recovery_reason +
           "\",\"tier\":" + std::to_string(recovery_tier) +
@@ -617,14 +861,16 @@ std::string Server::healthJson() {
   return json;
 }
 
-int callback(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t len) {
+namespace {
+int serve(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t len) {
   auto* s = static_cast<Server*>(lws_context_user(lws_get_context(wsi)));
   if (!s) return 0;
+  const Backend& backend = backendFor(s->config.backend);
   switch (reason) {
     case LWS_CALLBACK_HTTP: {
       const std::string path(static_cast<const char*>(in), len);
       auto* response = static_cast<HttpResponse*>(user);
-      if (response) { response->input_reply = false; response->input_headers = false; response->clip_request = false; response->reply_status = 0; }
+      if (response) { response->input_reply = false; response->input_headers = false; response->clip_request = false; response->reply_status = 0; response->rtc_offer = false; response->rtc_session_id = 0; }
       if (path == "/input") {
         if (!response) return -1;
         if (lws_hdr_total_length(wsi, WSI_TOKEN_POST_URI) <= 0) {
@@ -640,6 +886,100 @@ int callback(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t
         if (s->holdsInput()) return errorResponse(wsi, response, HTTP_STATUS_CONFLICT, "busy");
         response->input_length = 0; response->input_expected = length; return 0;
       }
+      if (path == "/rtc/config") {
+        if (!response) return -1;
+        if (lws_hdr_total_length(wsi, WSI_TOKEN_GET_URI) <= 0) {
+          return errorResponse(wsi, response, HTTP_STATUS_METHOD_NOT_ALLOWED, "method_not_allowed");
+        }
+        if (!localRequest(s->config, wsi)) return errorResponse(wsi, response, HTTP_STATUS_FORBIDDEN, "forbidden");
+        if (!authenticated(s->config, wsi) && !s->grants.available(httpBearer(wsi), Grants::Clock::now())) {
+          return errorResponse(wsi, response, HTTP_STATUS_UNAUTHORIZED, "unauthorized");
+        }
+        return jsonResponse(wsi, response, HTTP_STATUS_OK, s->rtcConfigJson());
+      }
+#ifdef RELAY_RTC
+      if (path == "/rtc") {
+        if (!response) return -1;
+        if (lws_hdr_total_length(wsi, WSI_TOKEN_POST_URI) <= 0) {
+          return errorResponse(wsi, response, HTTP_STATUS_METHOD_NOT_ALLOWED, "method_not_allowed");
+        }
+        if (!localRequest(s->config, wsi)) return errorResponse(wsi, response, HTTP_STATUS_FORBIDDEN, "forbidden");
+        response->grant_id = 0;
+        Socket requested_socket = Socket::stream;
+        const bool caller_is_owner = authenticated(s->config, wsi);
+        if (!caller_is_owner) {
+          const auto* grant = s->grants.available(httpBearer(wsi), Grants::Clock::now());
+          if (!grant) return errorResponse(wsi, response, HTTP_STATUS_UNAUTHORIZED, "unauthorized");
+          response->grant_id = grant->id;
+          if (grant->scope == GrantScope::watch) requested_socket = Socket::watch;
+        }
+        if (lws_hdr_fragment_length(wsi, WSI_TOKEN_HTTP_URI_ARGS, 0) > 0) {
+          char arg[8] = {};
+          const int length = lws_hdr_copy_fragment(wsi, arg, sizeof(arg), WSI_TOKEN_HTTP_URI_ARGS, 0);
+          if (length < 0 || std::string(arg, size_t(length)) != "view=1" ||
+              lws_hdr_fragment_length(wsi, WSI_TOKEN_HTTP_URI_ARGS, 1) > 0) {
+            return errorResponse(wsi, response, HTTP_STATUS_BAD_REQUEST, "invalid_query");
+          }
+          requested_socket = Socket::watch;
+        }
+        if (s->rtc.hasOffer() && !rtcOfferCanPreempt(s->rtc.offer.grant_id, response->grant_id)) {
+          return errorResponse(wsi, response, HTTP_STATUS_CONFLICT, "busy");
+        }
+        if (!rtcOfferUploadAllowed(s->rtc.offer_uploads.count(response->grant_id) != 0,
+                                   s->rtc.offer_uploads.size(), response->grant_id)) {
+          return errorResponse(wsi, response, HTTP_STATUS_CONFLICT, "busy");
+        }
+        const RtcAdmission admission = s->planRtcAdmission(response->grant_id);
+        if (!admission.allowed) {
+          return errorResponse(wsi, response, HTTP_STATUS_SERVICE_UNAVAILABLE, "viewer_limit");
+        }
+        uint64_t length = 0;
+        if (!unsignedNumber(header(wsi, WSI_TOKEN_HTTP_CONTENT_LENGTH), length) || !length || length > 65536) {
+          return errorResponse(wsi, response, HTTP_STATUS_BAD_REQUEST, "invalid_offer");
+        }
+        s->rtc.offer_uploads.insert(response->grant_id);
+        lws_set_timer_usecs(wsi, 5000000);
+        response->target.socket = requested_socket;
+        response->upload = new std::string();
+        response->upload->reserve(size_t(length));
+        response->upload_expected = length;
+        response->rtc_offer = true;
+        return 0;
+      }
+      if (path == "/rtc/session" || path.rfind("/rtc/sessions/", 0) == 0) {
+        if (!response) return -1;
+        if (lws_hdr_total_length(wsi, WSI_TOKEN_DELETE_URI) <= 0) {
+          return errorResponse(wsi, response, HTTP_STATUS_METHOD_NOT_ALLOWED, "method_not_allowed");
+        }
+        if (!localRequest(s->config, wsi)) return errorResponse(wsi, response, HTTP_STATUS_FORBIDDEN, "forbidden");
+        const bool caller_is_owner = authenticated(s->config, wsi);
+        uint64_t caller_grant_id = 0;
+        if (!caller_is_owner) {
+          const auto* grant = s->grants.find(httpBearer(wsi), Grants::Clock::now());
+          if (!grant) return errorResponse(wsi, response, HTTP_STATUS_UNAUTHORIZED, "unauthorized");
+          caller_grant_id = grant->id;
+        }
+        uint64_t session_id = 0;
+        if (path != "/rtc/session" && (!unsignedNumber(path.substr(14), session_id) || !session_id)) {
+          return errorResponse(wsi, response, HTTP_STATUS_NOT_FOUND, "not_found");
+        }
+        size_t index = s->rtc.active.size();
+        for (size_t i = s->rtc.active.size(); i > 0; --i) {
+          const auto& active = s->rtc.active[i - 1];
+          if (session_id ? active.session_id == session_id : active.grant_id == caller_grant_id) {
+            index = i - 1;
+            break;
+          }
+        }
+        if (index == s->rtc.active.size()) return errorResponse(wsi, response, HTTP_STATUS_NOT_FOUND, "not_found");
+        if (!rtcSessionAuthorized(caller_is_owner, caller_grant_id, s->rtc.active[index].grant_id)) {
+          return errorResponse(wsi, response, HTTP_STATUS_FORBIDDEN, "forbidden");
+        }
+        s->closeActiveRtc(index);
+        s->assignRtcInput();
+        return jsonResponse(wsi, response, HTTP_STATUS_OK, "{\"ended\":true}");
+      }
+#endif
       if (path == "/clipboard") {
         if (!response) return -1;
         const bool write = lws_hdr_total_length(wsi, WSI_TOKEN_POST_URI) > 0;
@@ -667,7 +1007,8 @@ int callback(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t
         if (!response) return -1;
         if (!localRequest(s->config, wsi)) return errorResponse(wsi, response, HTTP_STATUS_FORBIDDEN, "forbidden");
         if (!authenticated(s->config, wsi)) return errorResponse(wsi, response, HTTP_STATUS_UNAUTHORIZED, "unauthorized");
-#ifdef RELAY_BACKEND_macos
+        if (!backend.clips) return errorResponse(wsi, response, HTTP_STATUS_BAD_REQUEST, "unsupported");
+        const ClipHooks& clips = *backend.clips;
         if (path == "/clips") {
           if (lws_hdr_total_length(wsi, WSI_TOKEN_POST_URI) <= 0)
             return errorResponse(wsi, response, HTTP_STATUS_METHOD_NOT_ALLOWED, "method_not_allowed");
@@ -680,47 +1021,51 @@ int callback(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t
           response->upload->reserve(size_t(length));
           response->upload_expected = length;
           response->clip_request = true;
-          return length ? 0 : clipsStart(wsi, response, s);
+          return length ? 0 : clipsStart(wsi, response, s, backend);
         }
         const std::string name = path.substr(7);
         if (name.rfind("clip", 0) != 0) return errorResponse(wsi, response, HTTP_STATUS_NOT_FOUND, "not_found");
-        std::string id = name;
+        const std::string id = name;
         if (name.size() > 4 && name.compare(name.size() - 4, 4, ".mp4") == 0) {
           if (lws_hdr_total_length(wsi, WSI_TOKEN_GET_URI) <= 0)
             return errorResponse(wsi, response, HTTP_STATUS_METHOD_NOT_ALLOWED, "method_not_allowed");
-          const std::string file = macos::clipFilePath(name.substr(0, name.size() - 4));
-          if (file.empty()) return errorResponse(wsi, response, HTTP_STATUS_NOT_FOUND, "clip_not_ready");
-          std::ifstream input(file, std::ios::binary);
-          if (!input) return errorResponse(wsi, response, HTTP_STATUS_NOT_FOUND, "clip_not_ready");
-          std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
-          response->image = new std::vector<uint8_t>(std::move(bytes));
-          response->image_status = HTTP_STATUS_OK;
-          response->image_type = "video/mp4";
-          response->image_headers = false;
-          response->offset = 0;
-          lws_callback_on_writable(wsi);
-          return 0;
+          std::string file;
+          if (!backendCall([&] { file = clips.path(name.substr(0, name.size() - 4)); }))
+            return errorResponse(wsi, response, HTTP_STATUS_SERVICE_UNAVAILABLE, "backend_unavailable");
+          std::error_code statError;
+          if (file.empty() || !std::filesystem::is_regular_file(file, statError) || statError)
+            return errorResponse(wsi, response, HTTP_STATUS_NOT_FOUND, "clip_not_ready");
+          return lws_serve_http_file(wsi, file.c_str(), "video/mp4", clipFileHeaders,
+                                     int(sizeof(clipFileHeaders) - 1)) < 0 ? -1 : 0;
         }
         if (name.size() > 5 && name.compare(name.size() - 5, 5, "/stop") == 0) {
           if (lws_hdr_total_length(wsi, WSI_TOKEN_POST_URI) <= 0)
             return errorResponse(wsi, response, HTTP_STATUS_METHOD_NOT_ALLOWED, "method_not_allowed");
+          const std::string stop_id = name.substr(0, name.size() - 5);
           std::string error;
-          if (!macos::stopClip(name.substr(0, name.size() - 5), error))
+          bool stopped = false;
+          if (!backendCall([&] { stopped = clips.stop(stop_id, error); }))
+            return errorResponse(wsi, response, HTTP_STATUS_SERVICE_UNAVAILABLE, "backend_unavailable");
+          if (!stopped) return errorResponse(wsi, response, HTTP_STATUS_NOT_FOUND, "not_found");
+          std::string status;
+          if (!backendCall([&] { status = clips.status(stop_id); }) || status.empty())
             return errorResponse(wsi, response, HTTP_STATUS_NOT_FOUND, "not_found");
-          return jsonResponse(wsi, response, HTTP_STATUS_OK, macos::clipStatusJson(name.substr(0, name.size() - 5)));
+          return jsonResponse(wsi, response, HTTP_STATUS_OK, status);
         }
         if (lws_hdr_total_length(wsi, WSI_TOKEN_DELETE_URI) > 0) {
-          if (!macos::deleteClip(id)) return errorResponse(wsi, response, HTTP_STATUS_NOT_FOUND, "not_found");
+          bool removed = false;
+          if (!backendCall([&] { removed = clips.remove(id); }))
+            return errorResponse(wsi, response, HTTP_STATUS_SERVICE_UNAVAILABLE, "backend_unavailable");
+          if (!removed) return errorResponse(wsi, response, HTTP_STATUS_NOT_FOUND, "not_found");
           return jsonResponse(wsi, response, HTTP_STATUS_OK, "{\"deleted\":true}");
         }
         if (lws_hdr_total_length(wsi, WSI_TOKEN_GET_URI) <= 0)
           return errorResponse(wsi, response, HTTP_STATUS_METHOD_NOT_ALLOWED, "method_not_allowed");
-        const std::string status = macos::clipStatusJson(id);
+        std::string status;
+        if (!backendCall([&] { status = clips.status(id); }))
+          return errorResponse(wsi, response, HTTP_STATUS_SERVICE_UNAVAILABLE, "backend_unavailable");
         if (status.empty()) return errorResponse(wsi, response, HTTP_STATUS_NOT_FOUND, "not_found");
         return jsonResponse(wsi, response, HTTP_STATUS_OK, status);
-#else
-        return errorResponse(wsi, response, HTTP_STATUS_BAD_REQUEST, "unsupported");
-#endif
       }
       if (path.rfind("/grants/", 0) == 0) {
         if (!response) return -1;
@@ -785,11 +1130,11 @@ int callback(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t
           return jsonResponse(wsi, response, s->reboot_recommended ? HTTP_STATUS_SERVICE_UNAVAILABLE : HTTP_STATUS_OK,
                               s->healthJson());
         if (path == "/windows") {
-#ifdef RELAY_BACKEND_macos
-          return jsonResponse(wsi, response, HTTP_STATUS_OK, macos::windowsJson(s->config.point_scale));
-#else
-          return errorResponse(wsi, response, HTTP_STATUS_BAD_REQUEST, "unsupported");
-#endif
+          if (!backend.windows) return errorResponse(wsi, response, HTTP_STATUS_BAD_REQUEST, "unsupported");
+          std::string json;
+          if (!backendCall([&] { json = backend.windows->json(s->config.point_scale); }))
+            return errorResponse(wsi, response, HTTP_STATUS_SERVICE_UNAVAILABLE, "backend_unavailable");
+          return jsonResponse(wsi, response, HTTP_STATUS_OK, json);
         }
         if (path == "/screenshot.png") {
           std::vector<std::pair<std::string, std::string>> args;
@@ -804,15 +1149,16 @@ int callback(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t
           }
           if (isolated && *isolated == "1") return errorResponse(wsi, response, HTTP_STATUS_BAD_REQUEST, "unsupported");
           if (window) {
-#ifdef RELAY_BACKEND_macos
+            if (!backend.windows) return errorResponse(wsi, response, HTTP_STATUS_BAD_REQUEST, "unsupported");
             uint64_t id = 0;
             if (!unsignedNumber(*window, id) || !id) return errorResponse(wsi, response, HTTP_STATUS_BAD_REQUEST, "invalid_region");
-            if (!macos::windowRect(uint32_t(id), s->config.point_scale, int(s->width), int(s->height), rect.x, rect.y,
-                                   rect.width, rect.height))
-              return errorResponse(wsi, response, HTTP_STATUS_NOT_FOUND, "window_not_found");
-#else
-            return errorResponse(wsi, response, HTTP_STATUS_BAD_REQUEST, "unsupported");
-#endif
+            bool found = false;
+            if (!backendCall([&] {
+                  found = backend.windows->rect(uint32_t(id), s->config.point_scale, int(s->width), int(s->height),
+                                                rect.x, rect.y, rect.width, rect.height);
+                }))
+              return errorResponse(wsi, response, HTTP_STATUS_SERVICE_UNAVAILABLE, "backend_unavailable");
+            if (!found) return errorResponse(wsi, response, HTTP_STATUS_NOT_FOUND, "window_not_found");
           } else if (!parseRegionQuery(args, s->config.point_scale, int(s->width), int(s->height), rect, regionError)) {
             return errorResponse(wsi, response, HTTP_STATUS_BAD_REQUEST, "invalid_region");
           }
@@ -822,16 +1168,47 @@ int callback(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t
           s->screenshot_client = wsi; response->image_headers = false; response->offset = 0;
           lws_set_timer_usecs(wsi, 5000000); return 0;
         }
-        const std::string backend = s->input->name();
-        const std::string json = "{\"version\":1,\"backend\":\"" + backend +
+        const std::string backend_name = s->input->name();
+        const auto stats = s->hub.stats();
+        const auto audio = s->hub.audioCapabilities();
+        const auto audio_policy = s->hub.audioPolicy();
+        const std::string audio_error = s->hub.audioError();
+        const bool rtc_enabled =
+#ifdef RELAY_RTC
+            true;
+#else
+            false;
+#endif
+        const std::string json = "{\"version\":1,\"backend\":\"" + backend_name +
             "\",\"width\":" + std::to_string(s->width) + ",\"height\":" + std::to_string(s->height) +
             ",\"fps\":" + std::to_string(s->config.fps) +
             ",\"input\":{\"keyboard\":true,\"pointer\":true,\"buttons\":true,\"wheel\":true}," +
-            "\"screenshot\":\"/screenshot.png\",\"screenshot_region\":true,\"windows\":\"/windows\",\"clips\":\"/clips\",\"health\":\"/health\",\"control\":\"/control\",\"wayland\":" +
-            (backend == "wayland" ? "true" : "false") +
-            ",\"max_input_pending\":32,\"cursor\":" + (s->streams[0]->capture.stats().cursor_supported ? "true" : "false") +
+            "\"screenshot\":\"/screenshot.png\",\"screenshot_region\":true" +
+            (backend.windows ? ",\"windows\":\"/windows\"" : "") +
+            (backend.clips ? ",\"clips\":\"/clips\"" : "") +
+            ",\"health\":\"/health\",\"control\":\"/control\",\"wayland\":" +
+            (backend_name == "wayland" ? "true" : "false") +
+            ",\"max_input_pending\":32,\"cursor\":" + (stats.cursor_supported ? "true" : "false") +
+            ",\"encoder\":" + jsonString(stats.encoder) +
+            ",\"hardware_encoder\":" + (stats.hardware_encoder ? "true" : "false") +
+            ",\"encoder_state\":" + jsonString(stats.encoder_state) +
+            ",\"transfer_tier\":" + jsonString(transferTierName(stats.transfer_tier)) +
+            ",\"rtc\":" + (rtc_enabled ? "true" : "false") +
+            ",\"ice_servers\":" + std::to_string(s->config.ice_servers.size()) +
             ",\"input_endpoint\":\"/input\",\"max_input_batch\":" + std::to_string(max_input_batch) +
-            ",\"audio\":false,\"clipboard\":" + (s->clipboard.available() ? "true" : "false") +
+            ",\"audio\":" + (audio.output ? "true" : "false") +
+            ",\"audio_info\":{\"output\":" + (audio.output ? "true" : "false") +
+            ",\"microphone\":" + (audio.microphone ? "true" : "false") +
+            ",\"mic_demand\":" + (audio.mic_demand ? "true" : "false") +
+            ",\"loopback_mix\":" + (audio.loopback_mix ? "true" : "false") +
+            ",\"codecs\":" + (audio.output || audio.microphone ? "[\"opus\",\"pcm-s16le\"]" : "[]") +
+            ",\"sample_rate\":" + std::to_string(audio.sample_rate) +
+            ",\"background\":\"" + (audio_policy.background_continue ? "continue" : "pause") + "\"" +
+            ",\"echo_cancellation\":" + (audio_policy.echo_cancellation ? "true" : "false") +
+            ",\"noise_suppression\":" + (audio_policy.noise_suppression ? "true" : "false") +
+            ",\"auto_gain_control\":" + (audio_policy.auto_gain_control ? "true" : "false") +
+            ",\"error\":" + (audio_error.empty() ? std::string("null") : jsonString(audio_error)) + "}" +
+            ",\"clipboard\":" + (s->clipboard.available() ? "true" : "false") +
             ",\"clipboard_endpoint\":\"/clipboard\",\"max_clipboard_bytes\":" + std::to_string(max_clipboard_bytes) +
             ",\"resize\":false,\"ime\":false}";
         return jsonResponse(wsi, response, HTTP_STATUS_OK, json);
@@ -862,7 +1239,7 @@ int callback(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t
       if (response->image) {
         if (!response->image_headers) {
           response->image_headers = true;
-          return responseHeaders(wsi, response->image_status, response->image_type, response->image->size());
+          return responseHeaders(wsi, response->image_status, response->image_type, response->image->size(), response->rtc_session_id);
         }
         unsigned char chunk[LWS_PRE + 16384];
         const size_t count = std::min<size_t>(16384, response->image->size() - response->offset);
@@ -874,11 +1251,11 @@ int callback(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t
         closeScreenshot(s, wsi, response); return completeResponse(wsi, response);
       }
       if (!response->length) return 0;
-      unsigned char buffer[LWS_PRE+2048];
-      std::memcpy(buffer+LWS_PRE, response->body, response->length);
+      unsigned char buffer[LWS_PRE + sizeof(response->body)];
+      std::memcpy(buffer + LWS_PRE, response->body, response->length);
       const size_t count = response->length;
       response->length = 0;
-      if (lws_write(wsi, buffer+LWS_PRE, count, LWS_WRITE_HTTP_FINAL) != int(count)) return -1;
+      if (lws_write(wsi, buffer + LWS_PRE, count, LWS_WRITE_HTTP_FINAL) != int(count)) return -1;
       return completeResponse(wsi, response);
     }
     case LWS_CALLBACK_HTTP_BODY: {
@@ -895,8 +1272,12 @@ int callback(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t
     }
     case LWS_CALLBACK_HTTP_BODY_COMPLETION: {
       auto* response = static_cast<HttpResponse*>(user);
-#ifdef RELAY_BACKEND_macos
-      if (response && response->clip_request) return clipsStart(wsi, response, s);
+      if (response && response->clip_request) {
+        if (!backend.clips) return errorResponse(wsi, response, HTTP_STATUS_BAD_REQUEST, "unsupported");
+        return clipsStart(wsi, response, s, backend);
+      }
+#ifdef RELAY_RTC
+      if (response && response->upload && response->rtc_offer) return rtcOfferStart(wsi, response, s);
 #endif
       if (response && response->upload) return clipboardWrite(wsi, response, s);
       return response && response->input_expected ? inputResponse(wsi, response, s) : 0;
@@ -904,6 +1285,13 @@ int callback(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t
     case LWS_CALLBACK_CLOSED_HTTP: {
       auto* response = static_cast<HttpResponse*>(user);
       closeScreenshot(s, wsi, response); s->forgetInput(wsi); s->clipboard.forget(wsi);
+#ifdef RELAY_RTC
+      if (response && response->rtc_offer) {
+        s->rtc.offer_uploads.erase(response->grant_id);
+        response->rtc_offer = false;
+      }
+      if (s->rtc.offer.client == wsi) s->abortPendingRtc(false);
+#endif
       if (response) { delete response->upload; response->upload = nullptr; }
       return 0;
     }
@@ -926,12 +1314,12 @@ int callback(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t
       if (authenticated(s->config, wsi, true)) {
         if (!allowedOrigin(s->config, wsi)) return 1;
       } else {
-        const auto* grant = s->grants.find(websocketBearer(wsi), Grants::Clock::now());
+        const auto* grant = s->grants.available(websocketBearer(wsi), Grants::Clock::now());
         if (!grant || parsed.clipboard || (grant->scope == GrantScope::watch && parsed.socket != Socket::watch)) return 1;
         response->grant_id = grant->id;
       }
-      if (!s->planConnection(parsed.socket, response->grant_id != 0).open && parsed.socket != Socket::control) return 1;
-      response->socket = parsed.socket; response->clipboard = parsed.clipboard;
+      if (openOutcome(parsed, s->planConnection(parsed.socket, response->grant_id != 0).open, s->holdsInput()) == OpenOutcome::reject) return 1;
+      response->target = parsed;
       return 0;
     }
     case LWS_CALLBACK_ESTABLISHED: {
@@ -941,10 +1329,11 @@ int callback(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t
         s->evict(wsi, LWS_CLOSE_STATUS_POLICY_VIOLATION, "grant ended");
         return 0;
       }
-      const Socket socket = response->socket;
-      const auto plan = s->planConnection(socket, response->grant_id != 0);
+      const Target& target = response->target;
+      const auto plan = s->planConnection(target.socket, response->grant_id != 0);
       if (!plan.open) {
-        if (socket == Socket::control) { s->evict(wsi, close_busy, "busy"); return 0; }
+        const auto outcome = openOutcome(target, false, s->holdsInput());
+        if (outcome == OpenOutcome::busy) { s->evict(wsi, close_busy, "busy"); return 0; }
         return -1;
       }
       // Claimed only now, so a connection refused for another reason doesn't
@@ -953,26 +1342,27 @@ int callback(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t
         s->evict(wsi, LWS_CLOSE_STATUS_POLICY_VIOLATION, "grant used");
         return 0;
       }
-      if (socket == Socket::control) {
+      if (target.socket == Socket::control) {
         s->control = wsi; s->control_generation = ++s->nextGeneration; s->control_received.clear();
         s->input->resetLocks();
         s->control_ready = true; lws_callback_on_writable(wsi);
+        s->syncInputOwner();
         return 0;
       }
-      return s->startStream(wsi, socket, plan, response->clipboard);
+      return s->startStream(wsi, target, plan);
     }
     case LWS_CALLBACK_RECEIVE: {
       if (s->closing.count(wsi)) return 0;
       if (const auto* response = static_cast<HttpResponse*>(user); response && response->grant_id &&
           !s->grants.active(response->grant_id, Grants::Clock::now())) { s->expireGrants(); return 0; }
-      auto* stream = s->streamFor(wsi);
-      if (!stream && s->control != wsi) return -1;
-      auto& received = stream ? stream->received : s->control_received;
-      if (!lws_frame_is_binary(wsi) || len > 65536-received.size()) return -1;
-      received.insert(received.end(), static_cast<uint8_t*>(in), static_cast<uint8_t*>(in)+len);
-      if (received.size() > 36) return -1;
+      auto* slot = s->slotFor(wsi);
+      if (!slot && s->control != wsi) return -1;
+      auto& received = slot ? slot->sub->received : s->control_received;
+      if (!lws_frame_is_binary(wsi) || len > 65536 - received.size()) return -1;
+      received.insert(received.end(), static_cast<uint8_t*>(in), static_cast<uint8_t*>(in) + len);
+      if (received.size() > (slot ? inboundLimit(slot->sub->audio_format) : 36)) return -1;
       if (lws_is_final_fragment(wsi) && !lws_remaining_packet_payload(wsi)) {
-        if (!(stream ? s->streamMessage(*stream) : s->controlMessage())) return -1;
+        if (!(slot ? s->streamMessage(*slot) : s->controlMessage())) return -1;
         received.clear();
       }
       return 0;
@@ -981,24 +1371,186 @@ int callback(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t
       if (s->closing.count(wsi)) return 0;
       if (const auto* response = static_cast<HttpResponse*>(user); response && response->grant_id &&
           !s->grants.active(response->grant_id, Grants::Clock::now())) { s->expireGrants(); return 0; }
-      if (auto* stream = s->streamFor(wsi)) {
-        const int result = stream->write(s->config.proxy);
-        if (stream->width) { s->width = stream->width; s->height = stream->height; }
+      if (auto* slot = s->slotFor(wsi)) {
+        const int result = s->writeSlot(*slot);
+        if (slot->width) { s->width = slot->width; s->height = slot->height; }
         return result;
       }
       return s->control == wsi ? s->writeControl(wsi) : -1;
     }
     case LWS_CALLBACK_EVENT_WAIT_CANCELLED: {
-      if (s->clipboard_changed.exchange(false) && s->input_viewer) {
-        if (auto* stream = s->streamFor(s->input_viewer); stream && stream->clipboard_notices) {
-          stream->clipboard_pending = true;
-        }
+      if (s->clipboard_changed.exchange(false)) {
+        s->hub.notifyClipboard();
       }
-      for (const auto& stream : s->streams) if (stream && stream->viewer) {
-        stream->updateFlow(s->config.proxy);
-        lws_callback_on_writable(stream->viewer);
+      for (auto& slot : s->viewers) if (slot.viewer) {
+        s->updateSlotFlow(slot);
+        lws_callback_on_writable(slot.viewer);
       }
       if (s->control) lws_callback_on_writable(s->control);
+#ifdef RELAY_RTC
+      if (s->rtc.offer.stage == Server::RtcOfferStage::gathering && s->rtc.offer.session) {
+        std::string answer, error;
+        const bool settled = s->rtc.offer.session->takeAnswer(answer, error);
+        const RtcOfferOutcome outcome = classifyRtcOffer(settled, !answer.empty() && error.empty(), s->rtc.offer.session->closed());
+        if (outcome != RtcOfferOutcome::waiting) {
+          auto finished = std::move(s->rtc.offer.session);
+          lws* client = s->rtc.offer.client;
+          const bool offer_can_input = s->rtc.offer.can_input;
+          const uint64_t offer_grant_id = s->rtc.offer.grant_id;
+          s->rtc.offer.stage = Server::RtcOfferStage::none;
+          s->rtc.offer.client = nullptr;
+          s->rtc.offer.can_input = false;
+          s->rtc.offer.grant_id = 0;
+          if (client) lws_set_timer_usecs(client, LWS_SET_TIMER_USEC_CANCEL);
+          auto* response = client ? static_cast<HttpResponse*>(lws_wsi_user(client)) : nullptr;
+          const bool grant_expired = offer_grant_id != 0 && !s->grants.active(offer_grant_id, Grants::Clock::now());
+          const RtcAdmission admission = s->planRtcAdmission(offer_grant_id);
+          const bool generation_exhausted = s->nextGeneration == UINT32_MAX || s->rtc.next_session_id == UINT64_MAX;
+          if (outcome == RtcOfferOutcome::failed || grant_expired || !admission.allowed || generation_exhausted || !client || !response) {
+            finished->close();
+            if (client && response) {
+              const std::string code = grant_expired ? "unauthorized"
+                                     : (!admission.allowed || generation_exhausted) ? "viewer_limit"
+                                     : (error.empty() ? "rtc_failed" : error);
+              const unsigned status = grant_expired ? unsigned(HTTP_STATUS_UNAUTHORIZED)
+                                    : (!admission.allowed || generation_exhausted) ? unsigned(HTTP_STATUS_SERVICE_UNAVAILABLE)
+                                    : rtcOfferErrorStatus(code);
+              const std::string body = "{\"error\":" + jsonString(code) + "}";
+              response->image = new std::vector<uint8_t>(body.begin(), body.end());
+              response->image_status = status;
+              response->image_type = "application/json";
+              response->image_headers = false; response->offset = 0;
+              lws_callback_on_writable(client);
+            }
+          } else if (offer_grant_id != 0 && !s->grants.reserve(offer_grant_id)) {
+            finished->close();
+            const std::string body = "{\"error\":\"unauthorized\"}";
+            response->image = new std::vector<uint8_t>(body.begin(), body.end());
+            response->image_status = HTTP_STATUS_UNAUTHORIZED;
+            response->image_type = "application/json";
+            response->image_headers = false; response->offset = 0;
+            lws_callback_on_writable(client);
+          } else {
+            std::weak_ptr<RtcSession> weak_rtc = finished;
+            StreamHub::SubscriberSinks sinks;
+            sinks.frame = [weak_rtc](const std::shared_ptr<const EncodedFrame>& frame, uint32_t generation, uint32_t sequence) {
+              if (auto locked = weak_rtc.lock()) locked->pushFrame(frame, generation, sequence);
+            };
+            sinks.cursor = [weak_rtc](uint32_t generation, const CursorImage& cursor) {
+              if (auto locked = weak_rtc.lock()) locked->pushCursor(generation, cursor);
+            };
+            sinks.clipboard = [weak_rtc](uint32_t generation) {
+              if (auto locked = weak_rtc.lock()) locked->pushClipboardNotice(generation);
+            };
+            sinks.audio = [weak_rtc](uint32_t, const AudioPacket& packet) {
+              if (auto locked = weak_rtc.lock()) locked->pushAudio(packet.frame);
+            };
+            const SubscriberRole role = offer_can_input ? SubscriberRole::rtc : SubscriberRole::watch;
+            auto sub = s->hub.attach(role, ++s->nextGeneration, offer_grant_id == 0, std::move(sinks),
+                                     StreamHub::Tracks{true, finished->audioNegotiated() ? AudioFormat::opus : AudioFormat::none});
+            if (!sub) {
+              if (offer_grant_id != 0) s->grants.release(offer_grant_id);
+              finished->close();
+              const std::string body = "{\"error\":\"capture_unavailable\"}";
+              response->image = new std::vector<uint8_t>(body.begin(), body.end());
+              response->image_status = HTTP_STATUS_SERVICE_UNAVAILABLE;
+              response->image_type = "application/json";
+              response->image_headers = false; response->offset = 0;
+              lws_callback_on_writable(client);
+            } else {
+              if (admission.replace) {
+                auto replace = std::find_if(s->rtc.active.begin(), s->rtc.active.end(),
+                    [offer_grant_id](const Server::ActiveRtcSession& active) {
+                      return offer_grant_id ? active.grant_id == offer_grant_id : active.grant_id != 0;
+                    });
+                if (replace == s->rtc.active.end() && !offer_grant_id) {
+                  replace = s->rtc.active.begin();
+                }
+                if (replace != s->rtc.active.end()) {
+                  s->closeActiveRtc(size_t(replace - s->rtc.active.begin()));
+                } else {
+                  lws* victim = nullptr;
+                  for (auto& slot : s->viewers) {
+                    if (!slot.viewer) continue;
+                    const auto* r = static_cast<HttpResponse*>(lws_wsi_user(slot.viewer));
+                    if (!offer_grant_id && r && r->grant_id) { victim = slot.viewer; break; }
+                    if (!victim) victim = slot.viewer;
+                  }
+                  if (victim) { s->evict(victim); s->endStream(victim, false); }
+                }
+              }
+              const uint64_t session_id = ++s->rtc.next_session_id;
+              s->rtc.active.push_back({session_id, std::move(finished), sub, sub->id, offer_grant_id,
+                                       offer_can_input, Server::InputLease::idle, offer_grant_id == 0});
+              s->assignRtcInput();
+              response->rtc_session_id = session_id;
+              response->image = new std::vector<uint8_t>(answer.begin(), answer.end());
+              response->image_status = 201;
+              response->image_type = "application/sdp";
+              response->image_headers = false; response->offset = 0;
+              lws_callback_on_writable(client);
+            }
+          }
+        }
+      }
+      for (size_t i = s->rtc.active.size(); i > 0; --i) {
+        auto& active = s->rtc.active[i - 1];
+        if (active.grant_id && active.session->everConnected()) s->grants.commit(active.grant_id);
+        if ((active.grant_id && !s->grants.active(active.grant_id, Grants::Clock::now())) || active.session->closed()) {
+          s->closeActiveRtc(i - 1);
+          continue;
+        }
+        for (const auto& ack : active.session->takeAcks()) {
+          const uint64_t now = steadyMicros();
+          if (s->hub.acknowledge(active.sub, ack.generation, ack.sequence, now, ack.wait_us)) {
+            unsigned window = 1;
+            uint64_t deadline = 0;
+            uint32_t lowat = 0;
+            s->hub.updateFlow(active.sub, now, std::nullopt, window, deadline, lowat);
+          }
+        }
+        for (const auto& record : active.session->takeInput()) {
+          if (s->ownsInput(active.sub) && s->input && s->input->pending() < max_queued_events) {
+            s->input->apply(inputEvent(record.data()));
+          }
+        }
+        for (const auto& payload : active.session->takeMic()) {
+          s->hub.writeMic(active.sub, AudioFormat::opus, payload.data(), payload.size());
+        }
+        bool closed_active = false;
+        for (const auto& entry : active.session->takeTrackMasks()) {
+          if (entry.generation != active.sub->generation) continue;
+          TrackMask mask;
+          if (!trackMask(entry.mask, mask)) continue;
+          s->applyTracks(active.sub, mask);
+          if (mask.release_input) {
+            if (active.lease == Server::InputLease::held) {
+              s->release();
+              if (s->input) s->input->cancel();
+            }
+            active.lease = Server::InputLease::released;
+          } else if (active.lease != Server::InputLease::held && active.can_input) {
+            if (s->holdsInput()) {
+              s->closeActiveRtc(i - 1);
+              closed_active = true;
+              break;
+            }
+            active.lease = Server::InputLease::held;
+            if (s->input) s->input->resetLocks();
+          }
+          s->syncInputOwner();
+        }
+        if (closed_active) continue;
+        if (active.sub->audio_format != AudioFormat::none || active.session->micNegotiated()) {
+          const auto status = s->hub.audioStatus(active.sub);
+          if (status.revision != active.audio_status.revision || status.flags != active.audio_status.flags) {
+            active.session->pushAudioState(active.sub->generation, status.flags, status.revision);
+            active.audio_status = status;
+          }
+        }
+      }
+      s->assignRtcInput();
+#endif
       for (const auto& reply : s->readyInputs()) {
         auto* response = reply->wsi ? static_cast<HttpResponse*>(lws_wsi_user(reply->wsi)) : nullptr;
         if (!response) continue;
@@ -1036,12 +1588,28 @@ int callback(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t
     case LWS_CALLBACK_TIMER:
       if (s->closing.erase(wsi)) return -1;
       if (s->screenshot_client == wsi) { closeScreenshot(s, wsi, static_cast<HttpResponse*>(user)); return -1; }
-      if (auto* stream = s->streamFor(wsi)) {
-        stream->flow_timer_due_us = 0;
-        if (stream->timedOut()) {
+#ifdef RELAY_RTC
+      if (auto* response = static_cast<HttpResponse*>(user); response && response->rtc_offer) {
+        s->rtc.offer_uploads.erase(response->grant_id);
+        delete response->upload; response->upload = nullptr; response->rtc_offer = false;
+        return -1;
+      }
+      if (s->rtc.offer.client == wsi) {
+        const bool gathering = s->rtc.offer.stage == Server::RtcOfferStage::gathering;
+        s->abortPendingRtc(false);
+        if (gathering) {
+          queueHttpJson(wsi, HTTP_STATUS_SERVICE_UNAVAILABLE, "{\"error\":\"rtc_timeout\"}");
+          return 0;
+        }
+        return -1;
+      }
+#endif
+      if (auto* slot = s->slotFor(wsi)) {
+        slot->sub->flow_timer_due_us = 0;
+        if (s->hub.timedOut(slot->sub, steadyMicros())) {
           std::cerr << "Viewer capture or flow failed\n"; s->endStream(wsi); return -1;
         }
-        stream->updateFlow(s->config.proxy);
+        s->updateSlotFlow(*slot);
         return 0;
       }
       return -1;
@@ -1049,8 +1617,22 @@ int callback(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t
       s->closing.erase(wsi);
       s->endStream(wsi);
       if (s->control == wsi) s->endControl();
+#ifdef RELAY_RTC
+      s->assignRtcInput();
+#endif
       return 0;
     default: return 0;
   }
+}
+}
+int callback(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t len) {
+  try {
+    return serve(wsi, reason, user, in, len);
+  } catch (const std::exception& error) {
+    std::cerr << "Request failed: " << error.what() << '\n';
+  } catch (...) {
+    std::cerr << "Request failed\n";
+  }
+  return reason == LWS_CALLBACK_EVENT_WAIT_CANCELLED ? 0 : -1;
 }
 }  // namespace relay

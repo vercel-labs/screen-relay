@@ -76,18 +76,40 @@ std::string jsonString(const std::string& text) {
   return out + '"';
 }
 Target viewerTarget(const std::string& target) {
-  if (target == "/stream?view=1") return {Socket::watch, false};
-  if (target == "/stream") return {Socket::stream, false};
-  if (target == "/stream?clipboard=1") return {Socket::stream, true};
-  if (target == "/stream?take=1") return {Socket::take, false};
-  if (target == "/stream?take=1&clipboard=1") return {Socket::take, true};
-  if (target == "/control") return {Socket::control, false};
-  return {};
+  if (target == "/control") return {Socket::control, false, AudioFormat::none, true};
+  if (target != "/stream" && target.compare(0, 8, "/stream?") != 0) return {};
+  if (target == "/stream") return {Socket::stream, false, AudioFormat::none, true};
+  const std::string query = target.substr(8);
+  if (query.empty()) return {};
+  Target result{Socket::stream, false, AudioFormat::none, true};
+  bool seen[5] = {};
+  int last = -1;
+  for (size_t pos = 0;;) {
+    const size_t amp = query.find('&', pos);
+    const std::string flag = query.substr(pos, amp == std::string::npos ? std::string::npos : amp - pos);
+    int index = -1;
+    if (flag == "view=1") index = 0;
+    else if (flag == "take=1") index = 1;
+    else if (flag == "clipboard=1") index = 2;
+    else if (flag == "audio=1") { index = 3; result.audio = AudioFormat::opus; }
+    else if (flag == "audio=pcm") { index = 3; result.audio = AudioFormat::pcm; }
+    else if (flag == "video=0") index = 4;
+    if (index < 0 || index <= last || seen[index]) return {};
+    seen[index] = true;
+    last = index;
+    if (amp == std::string::npos) break;
+    pos = amp + 1;
+  }
+  if ((seen[0] && seen[1]) || (seen[0] && seen[2]) || (seen[4] && !seen[3])) return {};
+  result.socket = seen[0] ? Socket::watch : seen[1] ? Socket::take : Socket::stream;
+  result.clipboard = seen[2];
+  result.video = !seen[4];
+  return result;
 }
 ConnectionPlan connectionPlan(Socket socket, size_t viewerCount, bool streamOwnsInput, bool controlOpen,
                               size_t grantViewerCount, bool grant, bool inputViewerHasGrant) {
   const bool idle = !streamOwnsInput && !controlOpen;
-  const bool replacing = socket == Socket::take && streamOwnsInput;
+  const bool replacing = socket == Socket::take && streamOwnsInput && (!grant || inputViewerHasGrant);
   const bool capacity = viewerCount < max_viewers || (viewerCount == max_viewers && replacing);
   const bool grantCapacity = !grant || grantViewerCount < max_viewers - 1 ||
                              (grantViewerCount == max_viewers - 1 && replacing && inputViewerHasGrant);
@@ -97,17 +119,53 @@ ConnectionPlan connectionPlan(Socket socket, size_t viewerCount, bool streamOwns
     case Socket::watch: return {capacity && grantCapacity, false, false};
     case Socket::stream: return {capacity && grantCapacity && idle, false, false};
     case Socket::take:
-      return capacity && grantCapacity ? ConnectionPlan{true, streamOwnsInput, controlOpen} : ConnectionPlan{};
+      return capacity && grantCapacity && (!grant || !streamOwnsInput || inputViewerHasGrant) ? ConnectionPlan{true, streamOwnsInput, controlOpen} : ConnectionPlan{};
   }
   return {};
 }
+bool rtcSessionAuthorized(bool callerIsOwner, uint64_t callerGrantId, uint64_t sessionGrantId) {
+  if (callerIsOwner) return true;
+  return callerGrantId != 0 && sessionGrantId != 0 && callerGrantId == sessionGrantId;
+}
+RtcAdmission rtcAdmission(size_t wsViewerCount, size_t wsGrantViewerCount,
+                          size_t rtcViewerCount, size_t rtcGrantViewerCount, uint64_t callerGrantId, bool hasReplaceableGrantRtc) {
+  const size_t total = wsViewerCount + rtcViewerCount;
+  if (!callerGrantId) return {total <= max_viewers, total == max_viewers};
+  const size_t grants = wsGrantViewerCount + rtcGrantViewerCount;
+  if (total < max_viewers && grants < max_viewers - 1) return {true, false};
+  const bool replace = hasReplaceableGrantRtc && rtcViewerCount && rtcGrantViewerCount &&
+                       total <= max_viewers && grants <= max_viewers - 1;
+  return {replace, replace};
+}
+size_t rtcOfferSlots(const RtcAdmission& admission) {
+  return admission.allowed && !admission.replace ? 1 : 0;
+}
+bool rtcOfferCanPreempt(uint64_t pendingGrantId, uint64_t callerGrantId) {
+  return callerGrantId == 0 && pendingGrantId != 0;
+}
+bool rtcOfferUploadAllowed(bool callerHasUpload, size_t activeUploads, uint64_t callerGrantId) {
+  if (callerHasUpload) return false;
+  return callerGrantId == 0 || activeUploads < max_viewers;
+}
+RtcOfferOutcome classifyRtcOffer(bool settled, bool hasAnswer, bool sessionClosed) {
+  if (settled) return hasAnswer ? RtcOfferOutcome::answered : RtcOfferOutcome::failed;
+  return sessionClosed ? RtcOfferOutcome::failed : RtcOfferOutcome::waiting;
+}
+unsigned rtcOfferErrorStatus(const std::string& error) {
+  return error == "no_h264" || error == "invalid_offer" || error == "invalid_query"
+      ? HTTP_STATUS_BAD_REQUEST : HTTP_STATUS_SERVICE_UNAVAILABLE;
+}
 bool frameMessage(std::vector<uint8_t>& out, size_t pre, uint32_t generation, uint32_t lastSequence, const EncodedFrame& f,
                   uint16_t width, uint16_t height) {
-  if (!f.sequence || f.sequence != lastSequence + 1 || !f.width || !f.height ||
+  return frameMessage(out, pre, generation, lastSequence, f.sequence, f, width, height);
+}
+bool frameMessage(std::vector<uint8_t>& out, size_t pre, uint32_t generation, uint32_t lastSequence, uint32_t sequence,
+                  const EncodedFrame& f, uint16_t width, uint16_t height) {
+  if (!sequence || sequence != lastSequence + 1 || !f.width || !f.height ||
       f.width > width || f.height > height || f.annex_b.empty() || f.annex_b.size() > FlowControl::max_bytes ||
       (!lastSequence && !f.keyframe)) return false;
   auto* p = start(out, pre, 32 + f.annex_b.size(), 1, generation);
-  put(p+6, f.keyframe ? 1 : 0, 2); put(p+12, f.sequence, 4);
+  put(p+6, f.keyframe ? 1 : 0, 2); put(p+12, sequence, 4);
   put(p+16, 12+f.annex_b.size(), 4); put(p+20, f.width, 2); put(p+22, f.height, 2); put(p+24, f.pts_us, 8);
   std::memcpy(p+32, f.annex_b.data(), f.annex_b.size());
   return true;
@@ -132,5 +190,37 @@ void inputReply(std::vector<uint8_t>& out, size_t pre, uint32_t generation, uint
   auto* p = start(out, pre, 21, 5, generation);
   put(p+12, sequence, 4); put(p+16, 1, 4);
   p[20] = uint8_t(status);
+}
+size_t inboundLimit(AudioFormat audio) {
+  return audio == AudioFormat::none ? 36 : max_audio_inbound;
+}
+OpenOutcome openOutcome(const Target& target, bool planOpen, bool inputHeld) {
+  if (planOpen) return OpenOutcome::accept;
+  if (target.socket == Socket::control) return OpenOutcome::busy;
+  if (target.socket == Socket::stream && target.audio != AudioFormat::none && inputHeld) return OpenOutcome::busy;
+  return OpenOutcome::reject;
+}
+bool trackMask(uint8_t byte, TrackMask& out) {
+  const uint8_t known = track_video | track_audio | track_release_input;
+  if (byte & ~known) return false;
+  out.video = (byte & track_video) != 0;
+  out.audio = (byte & track_audio) != 0;
+  out.release_input = (byte & track_release_input) != 0;
+  return true;
+}
+bool audioMessage(std::vector<uint8_t>& out, size_t pre, uint32_t generation, uint32_t sequence, AudioFormat format,
+                  const AudioFrame& frame) {
+  if (format == AudioFormat::none || !sequence) return false;
+  const std::vector<uint8_t>& data = format == AudioFormat::pcm ? frame.pcm : frame.opus;
+  if (data.empty() || (format == AudioFormat::pcm && data.size() % 4)) return false;
+  auto* p = start(out, pre, 28 + data.size(), message_audio, generation);
+  put(p+6, format == AudioFormat::pcm ? audio_flag_pcm : 0, 2); put(p+12, sequence, 4);
+  put(p+16, 8 + data.size(), 4); put(p+20, frame.capture_us, 8);
+  std::memcpy(p+28, data.data(), data.size());
+  return true;
+}
+void audioStateMessage(std::vector<uint8_t>& out, size_t pre, uint32_t generation, uint8_t flags, uint16_t revision) {
+  auto* p = start(out, pre, 23, message_audio_state, generation);
+  put(p+16, 3, 4); p[20] = flags; put(p+21, revision, 2);
 }
 }  // namespace relay

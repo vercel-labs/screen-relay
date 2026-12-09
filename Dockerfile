@@ -13,7 +13,7 @@ RUN apt-get update \
     && chown -R relay:relay /home/relay \
     && npm run typecheck \
     && npm test \
-    && apt-get install -y --no-install-recommends libavcodec-dev libavutil-dev libswscale-dev \
+    && apt-get install -y --no-install-recommends libavcodec-dev libavutil-dev libswscale-dev libswresample-dev libopus-dev \
     && make -C /opt/relay-src test clean \
     && rm -rf /opt/relay-src /root/.npm /var/lib/apt/lists/* \
     && mkdir -p /tmp/.X11-unix && chmod 1777 /tmp/.X11-unix

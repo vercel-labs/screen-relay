@@ -67,7 +67,7 @@ Keep these limits in mind:
 - A change made inside the running session, for example with `xfconf-query`, lasts only until the session restarts.
 - A desktop you attach to with `--display`, or another desktop command, keeps its own compositor. Turn it off in that desktop's settings.
 
-To confirm, compare the frame rate in the viewer's **Stream statistics**, which reports the frames actually drawn. With compositing off, a 1280x720 session set to 120 fps draws at the configured rate while the encoder uses a fraction of one core.
+To confirm, compare the frame rate in the viewer's **Stream statistics**, which reports the frames actually drawn. With compositing off, a 1280x720 session set to 240 fps draws at the configured rate while the encoder uses a fraction of one core.
 
 ## Input
 
@@ -78,6 +78,16 @@ To confirm, compare the frame rate in the viewer's **Stream statistics**, which 
 | Text has the wrong case | Local and desktop Caps Lock states differ. Reload the viewer and press Caps Lock to match the state you want. Local Caps Lock does not affect `screen-relay type`. |
 | Characters are wrong, or `unsupported_input` | Set `keyboard.layout` and restart. With `--display`, change the existing desktop's layout instead. Use `screen-relay type` for text and `screen-relay key` for shortcuts. See [Configuration](/docs/configuration). |
 | Mac Command shortcuts behave differently | Open **Send keys** and turn off **Use ⌘ as Ctrl** to send Command as Super instead of Ctrl. |
+
+## Audio
+
+| Symptom | Cause and fix |
+| --- | --- |
+| No sound in the viewer | Browsers block autoplay until you interact with the page, so click the page or press a key. A viewer opened on the same machine as a macOS, Windows, or attached Linux session starts muted to avoid feedback, so use its unmute control. Check that `audio.output` is not `off`. On Linux, if PulseAudio is missing, run `screen-relay install` and `screen-relay doctor`. Audio needs macOS 13.0 or later. |
+| The desktop microphone is not used | Microphone input works only on Linux. The viewer must hold control. Allow microphone access in the browser, and open the viewer over HTTPS or from `localhost` or `127.0.0.1`. Check that `audio.mic` is not `off`. |
+| `busy` from `screen-relay audio inject` or `connect({ audio: true })` | A viewer or another client holds control. Choose **Release control** in the viewer or close the other owner, then retry. A watch grant does not hold control. |
+| `audio_unavailable` | The session has no audio for the requested direction. macOS and Windows have no microphone input, so `audio inject` fails there. `audio.output: off`, or a missing PulseAudio on Linux, makes desktop audio unavailable. `screen-relay status` shows the `Audio output` and `Microphone` rows when capabilities are known. |
+| `audio inject` rejects a compressed file with `invalid_input` | The command takes 16-bit PCM WAV or raw PCM16 only. Convert the file first, for example `ffmpeg -i in.mp3 -ar 48000 -ac 1 -c:a pcm_s16le out.wav`. |
 
 ## Remote access
 

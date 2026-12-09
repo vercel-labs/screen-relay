@@ -17,8 +17,24 @@ export const SUBPROTOCOL = 'nsl1';
 export const CLOSE_TAKEN = 4001;
 /** Close code for a /control socket refused because input is already owned. */
 export const CLOSE_BUSY = 4003;
-export const MESSAGE_TYPES = { frame: 1, ack: 2, input: 3, controlReady: 4, inputResponse: 5, cursor: 6, clipboard: 7 } as const;
+export const MESSAGE_TYPES = { frame: 1, ack: 2, input: 3, controlReady: 4, inputResponse: 5, cursor: 6, clipboard: 7, audio: 8, mic: 9, audioState: 10, trackMask: 11 } as const;
 export const INPUT_TYPES = { keyDown: 1, keyUp: 2, pointerMove: 3, buttonDown: 4, buttonUp: 5, wheel: 6, releaseAll: 7, text: 8 } as const;
+export const AUDIO_SAMPLE_RATE = 48000;
+export const AUDIO_FLAG_PCM = 1;
+export const AUDIO_STATE_OUTPUT = 1;
+export const AUDIO_STATE_MIC = 2;
+export const AUDIO_STATE_MIC_DEMAND = 4;
+export const AUDIO_STATE_LOOPBACK_MIX = 8;
+export const AUDIO_STATE_BG_CONTINUE = 16;
+export const AUDIO_STATE_AEC = 32;
+export const AUDIO_STATE_NS = 64;
+export const AUDIO_STATE_AGC = 128;
+export const TRACK_VIDEO = 1;
+export const TRACK_AUDIO = 2;
+export const TRACK_RELEASE_INPUT = 4;
+export const MAX_MIC_BYTES = 3840;
+const MAX_TYPE = MESSAGE_TYPES.trackMask;
+const MAX_PAYLOAD = MAX_BYTES_IN_FLIGHT + 12;
 
 export type InputEvent = (
   | { type: 'keyDown' | 'keyUp'; key: number }
@@ -96,16 +112,22 @@ export function batches(groups: InputEvent[][], limit = MAX_INPUT_BATCH): InputE
   return result;
 }
 
-export function header(type: number, generation: number, sequence: number, size: number): Uint8Array {
-  integer(type, 1, 7, 'message type');
+function maxFlags(type: number): number {
+  return type === MESSAGE_TYPES.frame || type === MESSAGE_TYPES.audio || type === MESSAGE_TYPES.mic ? 1 : 0;
+}
+
+export function header(type: number, generation: number, sequence: number, size: number, flags = 0): Uint8Array {
+  integer(type, 1, MAX_TYPE, 'message type');
   integer(generation, 1, 0xffffffff, 'generation');
   integer(sequence, 0, 0xffffffff, 'sequence');
-  integer(size, 0, 8388620, 'payload length');
+  integer(size, 0, MAX_PAYLOAD, 'payload length');
+  integer(flags, 0, maxFlags(type), 'flags');
   const bytes = new Uint8Array(HEADER_SIZE + size);
   const view = new DataView(bytes.buffer);
   view.setUint32(0, MAGIC);
   view.setUint8(4, VERSION);
   view.setUint8(5, type);
+  view.setUint16(6, flags);
   view.setUint32(8, generation);
   view.setUint32(12, sequence);
   view.setUint32(16, size);
@@ -127,15 +149,36 @@ export function encodeAck(generation: number, sequence: number, viewerWaitMs?: n
   return bytes;
 }
 
+/** Builds a type 9 mic packet from Opus or PCM16 little-endian mono audio, rejecting empty or oversized payloads. */
+export function encodeAudioMic(data: Uint8Array, generation: number, sequence: number, pcm = false): Uint8Array {
+  if (!(data instanceof Uint8Array) || data.byteLength < 1 || data.byteLength > MAX_MIC_BYTES) throw new RelayError('invalid_input', 'Invalid mic audio');
+  if (pcm && data.byteLength % 2) throw new RelayError('invalid_input', 'PCM mic audio must be an even number of bytes');
+  const bytes = header(MESSAGE_TYPES.mic, generation, sequence, data.byteLength, pcm ? AUDIO_FLAG_PCM : 0);
+  bytes.set(data, HEADER_SIZE);
+  return bytes;
+}
+
+/** Builds a type 11 track mask telling the engine which tracks a client wants and whether it releases input. */
+export type TrackMask = { video: boolean; audio: boolean; releaseInput?: boolean };
+
+export function encodeTrackMask(mask: TrackMask, generation: number): Uint8Array {
+  if (!mask || typeof mask !== 'object' || typeof mask.video !== 'boolean' || typeof mask.audio !== 'boolean' ||
+      (mask.releaseInput !== undefined && typeof mask.releaseInput !== 'boolean')) throw new RelayError('invalid_input', 'Invalid track mask');
+  const bytes = header(MESSAGE_TYPES.trackMask, generation, 0, 1);
+  new DataView(bytes.buffer).setUint8(HEADER_SIZE, (mask.video ? TRACK_VIDEO : 0) | (mask.audio ? TRACK_AUDIO : 0) | (mask.releaseInput ? TRACK_RELEASE_INPUT : 0));
+  return bytes;
+}
+
 export interface Header { type: number; flags: number; generation: number; sequence: number; payloadLength: number }
 
 export function parseHeader(bytes: Uint8Array | ArrayBuffer): Header {
   const data = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
-  if (data.byteLength < HEADER_SIZE || data.byteLength > HEADER_SIZE + 12 + MAX_BYTES_IN_FLIGHT) throw new RelayError('protocol_error', 'Invalid message length');
+  if (data.byteLength < HEADER_SIZE || data.byteLength > HEADER_SIZE + MAX_PAYLOAD) throw new RelayError('protocol_error', 'Invalid message length');
   const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
   const type = view.getUint8(5), flags = view.getUint16(6), generation = view.getUint32(8);
-  if (view.getUint32(0) !== MAGIC || view.getUint8(4) !== VERSION || type < 1 || type > 7 ||
-      flags > (type === MESSAGE_TYPES.frame ? 1 : 0) || !generation || view.getUint32(16) !== data.byteLength - HEADER_SIZE) {
+  if (view.getUint32(0) !== MAGIC || view.getUint8(4) !== VERSION || type < 1 || type > MAX_TYPE ||
+      flags > maxFlags(type) ||
+      !generation || view.getUint32(16) !== data.byteLength - HEADER_SIZE) {
     throw new RelayError('protocol_error', 'Invalid message envelope');
   }
   return { type, flags, generation, sequence: view.getUint32(12), payloadLength: view.getUint32(16) };
@@ -146,7 +189,10 @@ export type Message =
   | { type: 'cursor'; generation: number; width: number; height: number; hotX: number; hotY: number; pixels: Uint8ClampedArray }
   | { type: 'controlReady'; generation: number; width: number; height: number }
   | { type: 'inputResponse'; generation: number; sequence: number; status: number }
-  | { type: 'clipboard'; generation: number };
+  | { type: 'clipboard'; generation: number }
+  | { type: 'audio'; generation: number; sequence: number; format: 'opus' | 'pcm-s16le'; timestamp: number; data: Uint8Array }
+  | { type: 'audioState'; generation: number; output: boolean; microphone: boolean; micDemanded: boolean; loopbackMix: boolean;
+      backgroundContinue: boolean; echoCancellation: boolean; noiseSuppression: boolean; autoGainControl: boolean; revision: number };
 
 /** Validates and decodes one server message; throws a protocol_error RelayError for anything malformed or client-bound. */
 export function parseMessage(bytes: Uint8Array | ArrayBuffer): Message {
@@ -179,6 +225,21 @@ export function parseMessage(bytes: Uint8Array | ArrayBuffer): Message {
     if (size || sequence) throw invalid('clipboard notice');
     return { type: 'clipboard', generation };
   }
+  if (type === MESSAGE_TYPES.audio) {
+    if (size <= 8 || !sequence || (flags === AUDIO_FLAG_PCM && (size - 8) % 4)) throw invalid('audio message');
+    const timestamp = view.getBigUint64(0);
+    if (timestamp > BigInt(Number.MAX_SAFE_INTEGER)) throw invalid('audio message');
+    return { type: 'audio', generation, sequence, format: flags === AUDIO_FLAG_PCM ? 'pcm-s16le' : 'opus',
+      timestamp: Number(timestamp), data: data.subarray(HEADER_SIZE + 8) };
+  }
+  if (type === MESSAGE_TYPES.audioState) {
+    if (size !== 3 || sequence) throw invalid('audio state');
+    const state = view.getUint8(0);
+    return { type: 'audioState', generation, output: (state & AUDIO_STATE_OUTPUT) !== 0, microphone: (state & AUDIO_STATE_MIC) !== 0,
+      micDemanded: (state & AUDIO_STATE_MIC_DEMAND) !== 0, loopbackMix: (state & AUDIO_STATE_LOOPBACK_MIX) !== 0,
+      backgroundContinue: (state & AUDIO_STATE_BG_CONTINUE) !== 0, echoCancellation: (state & AUDIO_STATE_AEC) !== 0,
+      noiseSuppression: (state & AUDIO_STATE_NS) !== 0, autoGainControl: (state & AUDIO_STATE_AGC) !== 0, revision: view.getUint16(1) };
+  }
   throw invalid('message type');
 }
 
@@ -195,8 +256,52 @@ export function h264Codec(bytes: Uint8Array): string {
   throw new RelayError('protocol_error', 'Keyframe is missing SPS');
 }
 
-/** Returns the WebSocket URL and subprotocols for `/stream`, `/stream?view=1`, or `/control` on an engine origin. */
-export function socketTarget(origin: URL, path: '/stream' | '/stream?view=1' | '/stream?take=1' | '/stream?clipboard=1' | '/stream?take=1&clipboard=1' | '/control', token?: string): { url: URL; protocols: string[] } {
+export interface SocketTarget { socket: 'watch' | 'stream' | 'take' | 'control'; clipboard: boolean; audio: 'opus' | 'pcm' | null; video: boolean }
+
+/** Parses `/control` or `/stream` with canonical query flags, returning null for unknown, repeated, reordered, or conflicting flags. */
+export function parseSocketTarget(path: string): SocketTarget | null {
+  if (path === '/control') return { socket: 'control', clipboard: false, audio: null, video: true };
+  if (path === '/stream') return { socket: 'stream', clipboard: false, audio: null, video: true };
+  if (typeof path !== 'string' || !path.startsWith('/stream?')) return null;
+  const flags = path.slice('/stream?'.length);
+  if (!flags) return null;
+  const ranks: Record<string, number> = { 'view=1': 0, 'take=1': 1, 'clipboard=1': 2, 'audio=1': 3, 'audio=pcm': 3, 'video=0': 4 };
+  const seen = new Set<string>();
+  let last = -1;
+  for (const flag of flags.split('&')) {
+    if (!Object.hasOwn(ranks, flag) || ranks[flag] <= last) return null;
+    last = ranks[flag];
+    seen.add(flag);
+  }
+  const view = seen.has('view=1'), take = seen.has('take=1'), clipboard = seen.has('clipboard=1'), video = !seen.has('video=0');
+  const audio: 'opus' | 'pcm' | null = seen.has('audio=pcm') ? 'pcm' : seen.has('audio=1') ? 'opus' : null;
+  if ((view && take) || (view && clipboard) || (!video && !audio)) return null;
+  return { socket: view ? 'watch' : take ? 'take' : 'stream', clipboard, audio, video };
+}
+
+/** Builds a canonical `/stream` request target, rejecting options the engine cannot accept. */
+export function streamPath(options: { view?: boolean; take?: boolean; clipboard?: boolean; audio?: 'opus' | 'pcm'; video?: boolean } = {}): string {
+  if (typeof options !== 'object' || options === null) throw new RelayError('invalid_input', 'Invalid stream options');
+  const { view, take, clipboard, audio, video } = options;
+  for (const [name, value] of [['view', view], ['take', take], ['clipboard', clipboard], ['video', video]] as const) {
+    if (value !== undefined && typeof value !== 'boolean') throw new RelayError('invalid_input', `Invalid stream option ${name}`);
+  }
+  if (audio !== undefined && audio !== 'opus' && audio !== 'pcm') throw new RelayError('invalid_input', 'Invalid stream audio');
+  if (view && take) throw new RelayError('invalid_input', 'View and take cannot be combined');
+  if (view && clipboard) throw new RelayError('invalid_input', 'View and clipboard cannot be combined');
+  if (video === false && audio === undefined) throw new RelayError('invalid_input', 'Audio is required when video is disabled');
+  const flags: string[] = [];
+  if (view) flags.push('view=1');
+  if (take) flags.push('take=1');
+  if (clipboard) flags.push('clipboard=1');
+  if (audio !== undefined) flags.push(audio === 'opus' ? 'audio=1' : 'audio=pcm');
+  if (video === false) flags.push('video=0');
+  return flags.length ? `/stream?${flags.join('&')}` : '/stream';
+}
+
+/** Returns the WebSocket URL and subprotocols for a valid `/stream` or `/control` request target on an engine origin. */
+export function socketTarget(origin: URL, path: string, token?: string): { url: URL; protocols: string[] } {
+  if (parseSocketTarget(path) === null) throw new RelayError('invalid_input', 'Invalid socket path');
   const url = new URL(path, origin);
   url.protocol = origin.protocol === 'https:' ? 'wss:' : 'ws:';
   return { url, protocols: token ? [SUBPROTOCOL, `bearer.${token}`] : [SUBPROTOCOL] };

@@ -19,6 +19,14 @@ const unsupported = ['rhel', 'rocky', 'almalinux', 'centos'];
 const runtimeDirectory = dirname(fileURLToPath(import.meta.url));
 let table: string[][] | undefined;
 
+export function readOsRelease(): string {
+  try {
+    return readFileSync('/etc/os-release', 'utf8');
+  } catch {
+    return '';
+  }
+}
+
 /** Rows of packages.tsv, read on first use from beside the installed CLI or from the root of a source checkout. */
 export function rows(): string[][] {
   if (table) return table;
@@ -74,6 +82,25 @@ export function groupPackages(family: Family, groups: string[], skip: string[] =
 /** Whether packages.tsv has a row that provides this program or library. */
 export function provides(name: string): boolean {
   return rows().some((row) => row[1] === name);
+}
+
+/** The argv that exits 0 when the package is installed; apt prints a status word the caller must check for 'install ok installed'. */
+export function installedCheck(family: Family, name: string): string[] {
+  switch (family) {
+    case 'apt': return ['dpkg-query', '-W', '-f=${Status}', name];
+    case 'dnf': return ['rpm', '-q', name];
+    case 'pacman': return ['pacman', '-Q', name];
+    case 'apk': return ['apk', 'info', '-e', name];
+  }
+}
+
+export type AudioSetup = 'present' | 'install' | 'pipewire';
+
+/** How this host gets its audio server: PulseAudio installed with its ALSA plugin, PipeWire covering it, or an install still needed. */
+export function audioSetup(family: Family, pulseaudio: boolean, plugin: boolean, installed: (name: string) => boolean): AudioSetup {
+  if (pulseaudio && plugin) return 'present';
+  if (groupPackages(family, ['pipewire']).some(installed)) return 'pipewire';
+  return 'install';
 }
 
 /** The non-interactive install command to paste, with prefix '' or 'sudo '. */

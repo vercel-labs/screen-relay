@@ -19,7 +19,8 @@ int main() {
   require(id.rfind("clip-", 0) == 0, "clip prefix");
   const uint8_t other[] = {0x00, 0x0f, 0xab, 0xfe};
   require(relay::clipId(other, sizeof(other)) != id, "different bytes give a different id");
-  require(relay::clipId(bytes, 16).size() == 5 + 32, "sixteen bytes give a long id");
+  const uint8_t sixteen[16] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
+  require(relay::clipId(sixteen, sizeof(sixteen)).size() == 5 + 32, "sixteen bytes give a long id");
   std::puts("clip id checks passed");
   return 0;
 }

@@ -71,6 +71,8 @@ class InputBackend {
   virtual bool typeText(uint32_t codepoint) = 0;
   virtual void pressButton(unsigned button) = 0;
   virtual void releaseButton(unsigned button) = 0;
+  /// Whether the backend can deliver this pointer button; the controller refuses buttons it cannot.
+  virtual bool supportsButton(unsigned /*button*/) const { return true; }
   virtual void move(int x, int y) = 0;
   /// Scrolls notches on axis 0 (vertical) or 1 (horizontal); positive means down or right.
   virtual void scroll(unsigned axis, int notches) = 0;

@@ -36,13 +36,13 @@ The engine captures the screen, encodes it as H.264 video, and streams it to the
 
 | Platform | Backend | Start a desktop | Details |
 | --- | --- | --- | --- |
-| Linux | `x11` (default) or `wayland` | `screen-relay up -d` | [Linux](/docs/linux) |
+| Linux | `x11` (default), `wayland`, or `android` | `screen-relay up -d` | [Linux](/docs/linux) |
 | macOS 12.3 or later | `macos` | `screen-relay up -d` | [macOS](/docs/macos) |
 | Windows 10 or later, x64 | `windows` | `screen-relay up -d` | [Windows](/docs/windows) |
 
 ## Limits
 
-- Audio, IME, relative pointer, and hardware encoding are not supported. The clipboard carries text only.
+- Desktop audio streams on Linux, macOS 13 or later, and Windows. Microphone input works on Linux only. IME and relative pointer are not supported. The clipboard carries text only. See [Configuration](/docs/configuration#audio) for the audio settings.
 - Three capture failures in a row end the session. `screen-relay logs` shows why.
 
 Control, desktop size, and access rules are covered in [CLI reference](/docs/cli), [Configuration](/docs/configuration), and [Remote access](/docs/remote-access).
