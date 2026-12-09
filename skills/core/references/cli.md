@@ -17,11 +17,12 @@ screen-relay up [-d] [--name NAME] [--config FILE] [--port PORT] [--desktop xfce
          [--audio-output auto|off] [--mic on-demand|off] [--audio-background continue|pause]
          [--echo-cancellation|--no-echo-cancellation] [--noise-suppression|--no-noise-suppression]
          [--auto-gain-control|--no-auto-gain-control]
-         [--tls-cert FILE --tls-key FILE] [--bind ADDRESS] [--timeout SECONDS] [--yes]
+         [--tls-cert FILE --tls-key FILE] [--bind ADDRESS] [--no-link] [--timeout SECONDS] [--yes]
 screen-relay down [--name NAME]
 screen-relay logs [component] [--name NAME] [-f|--follow]
 screen-relay run -- <app> [args]... [--name NAME] [--restart]
 screen-relay doctor [--config FILE]
+screen-relay rotate [--revoke-all]
 ```
 
 - `install` sets up the machine without starting a session. It installs the system packages for the backend and builds the engine. It is safe to repeat. When nothing is missing, it reports `unchanged`.
@@ -42,11 +43,13 @@ screen-relay doctor [--config FILE]
   - `--ice-server URL`: add a credential-free STUN, TURN, or TURNS server URL for WebRTC viewers; repeat up to 8 times. Set credential-bearing TURN URLs in `server.ice_servers` in `config.yaml` or `SCREEN_RELAY_ICE_SERVERS` (whitespace-separated).
   - Audio: `--audio-output auto|off` (`SCREEN_RELAY_AUDIO_OUTPUT`, default `auto`), `--mic on-demand|off` (`SCREEN_RELAY_AUDIO_MIC`, default `on-demand`) and `--audio-background continue|pause` (`SCREEN_RELAY_AUDIO_BACKGROUND`, default `continue`). `--echo-cancellation`/`--no-echo-cancellation`, `--noise-suppression`/`--no-noise-suppression` and `--auto-gain-control`/`--no-auto-gain-control` set the viewer browser defaults; the matching `SCREEN_RELAY_AUDIO_ECHO_CANCELLATION`, `SCREEN_RELAY_AUDIO_NOISE_SUPPRESSION` and `SCREEN_RELAY_AUDIO_AUTO_GAIN_CONTROL` take `true` or `false`. The same settings are `audio` config keys.
   - `--bind ADDRESS`: listen address. Defaults to `127.0.0.1`, including with `--public`; another address generates a token.
+  - `--no-link`: skip the one-time `#join=` viewer link that `up` mints and prints on a token-protected session. Run `screen-relay link` later for a link.
   - Backend setup: [Wayland](wayland.md) and [macOS](macos.md).
 - `down` stops the session and everything it started. On Windows, apps started with `run` keep running. It is safe to repeat. JSON outcome: `stopped` or `unchanged`.
 - `logs` prints the last 200 lines of one component (`display`, `dbus`, `desktop`, `engine`, `apps`), or of every component log. `-f` follows; it cannot be combined with `--json`.
 - `run` starts an app on the session desktop and returns its pid. The app shares the desktop's display, the available D-Bus session bus, runtime, config, cache and X authority settings, and it clears ambient capabilities. On Wayland it also sets `WAYLAND_DISPLAY`. On macOS it clears `DISPLAY`, `WAYLAND_DISPLAY` and `XAUTHORITY`. `--restart` restarts the app until the session stops. Windows does not support `--restart`. App output goes to `screen-relay logs apps`.
 - `doctor` checks the machine it runs on and prints a fix command for each problem. On macOS it checks `platform` (macOS 12.3 or later), `engine` and `permissions`. On Windows it checks the Windows version, MSYS2, the engine and whether it runs in a desktop session; the MSYS2 check fails when setup cannot verify the installation's owner and write rules. Off Linux, macOS and Windows, the platform check fails. The backend comes from `SCREEN_RELAY_BACKEND`, then the config file's `backend` key (from `--config FILE` or the default config), then the engine's default. Use `SCREEN_RELAY_BACKEND=wayland screen-relay doctor` for Wayland or `SCREEN_RELAY_BACKEND=android screen-relay doctor` for Android.
+- `rotate` replaces the host token without stopping the desktop. It writes a new owner-only token file and reloads it over the loopback admin listener. Owner viewer sessions and host-token connections close at once; desktop apps keep running. `--revoke-all` also revokes every guest `watch` and `control` grant. A session without a token returns `invalid_option`. JSON: `{"rotated":true,"revoked_grants":N,"outcome":"rotated"}`.
 
 ## Client commands
 
@@ -54,6 +57,11 @@ Run these on the VM, or on another machine with `--url` and a token file. Each o
 
 ```sh
 screen-relay status [--name NAME] [--url URL] [--token-file FILE] [--timeout SECONDS] [--show-token]
+screen-relay link [--ttl DURATION] [--label NAME] [--url URL] [--token-file FILE] [--timeout SECONDS]
+screen-relay share [--control] [--ttl DURATION] [--label NAME] [--url URL] [--token-file FILE] [--timeout SECONDS]
+screen-relay grants [--url URL] [--token-file FILE] [--timeout SECONDS]
+screen-relay revoke <id> [--url URL] [--token-file FILE] [--timeout SECONDS]
+screen-relay revoke --all [--url URL] [--token-file FILE] [--timeout SECONDS]
 screen-relay screenshot [file] [--url URL] [--token-file FILE] [--timeout SECONDS]
 screen-relay click <x> <y> [--button left|middle|right]
 screen-relay move <x> <y>
@@ -75,6 +83,11 @@ screen-relay audio inject <file|-> [--format wav|pcm-s16le]
   - `backend`: `x11`, `wayland`, `android`, `macos` or `windows`.
   - `waylandDisplay`: the Wayland socket, such as `wayland-1`. Wayland only.
   - `runtimeDir`: the runtime directory of the sway session. Wayland only, when screen-relay starts sway. `down` deletes it.
+- `link` mints a one-time `owner` viewer link and prints `<origin>/#join=<ticket>`. `--ttl` sets the grant lifetime up to 12 hours and defaults to 12 hours. The ticket redeems once within 10 minutes, or the grant lifetime when that is shorter. The link can view, control, and sync the clipboard, but it cannot manage grants or rotate the host token.
+- `share` mints a one-time guest link. It uses `watch` scope, which cannot send input, sync the clipboard, or use the microphone. Add `--control` for input and microphone audio while the viewer holds control. `--ttl` defaults to 10 minutes and is at most 1 hour. Neither scope reads or writes the clipboard.
+- `link` and `share` need a token-protected session and return `invalid_option` without one. `--label` is 1 to 32 letters, digits, `.`, `_` or `-`, and appears in `grants`. `--ttl` accepts `30s`, `15m` or `2h`; a bare number is seconds.
+- `grants` lists active grants with id, scope, optional label, `pending` or `redeemed`, and remaining time. It never prints a ticket or token.
+- `revoke <id>` ends one grant, and `revoke --all` ends every grant. Give one or the other, and give a positive integer id. A revoke closes that grant's live WebSocket and WebRTC connections at once.
 - `screenshot` writes `screen.png` by default. `-` writes PNG bytes to stdout (not with `--json`).
 - `click` defaults to the left button. `move` only moves the pointer.
 - `scroll` needs a nonzero `--dx` or `--dy`. `--dy` is vertical wheel notches, positive down. `--dx` is horizontal, positive right. Scrolling moves the pointer to the given point first.
@@ -113,6 +126,11 @@ With `--json`, success is one document on stdout, with a trailing newline, and s
 | `screen-relay down --json` | `{"session":{...},"outcome":"stopped"}` or `"unchanged"` |
 | `screen-relay install --json` | `{"install":{"backends":["x11"],"engine":"..."},"outcome":"installed"}` or `"unchanged"` |
 | `screen-relay status --json` | `{"session":{...}}` |
+| `screen-relay link --json`, `screen-relay share --json` | `{"grant":{"id","scope","label"?,"viewer","ticket_expires_in","expires_in"},"outcome":"created"}` |
+| `screen-relay grants --json` | `{"grants":[{"id","scope","label"?,"expires_in","redeemed"}]}` |
+| `screen-relay revoke <id> --json` | `{"grant":{"id"},"outcome":"revoked"}` |
+| `screen-relay revoke --all --json` | `{"revoked":N,"outcome":"revoked"}` |
+| `screen-relay rotate --json` | `{"rotated":true,"revoked_grants":N,"outcome":"rotated"}` |
 | `screen-relay screenshot file.png --json` | `{"screenshot":{"path","width","height","bytes"},"outcome":"saved"}` |
 | `screen-relay click`, `move`, `scroll`, `key`, `type`, `input` | `{"input":{"events":N},"outcome":"sent"}` |
 | `screen-relay clipboard get --json` | `{"clipboard":{"text":"...","bytes":N}}` |
