@@ -87,6 +87,7 @@ InputStatus InputController::apply(const InputEvent& input) {
   } else {
     if ((event == 3 && code) || ((event == 4 || event == 5) && (code < 1 || code > 3)) ||
         (event == 6 && (code > 1 || value < -1200 || value > 1200 || value % 120))) return InputStatus::invalid;
+    if ((event == 4 || event == 5) && !backend->supportsButton(code)) return InputStatus::unsupported;
     const auto size = backend->dimensions();
     backend->move(pixelCoordinate(input.x, size.first), pixelCoordinate(input.y, size.second));
     if (event == 4) { if (buttons.insert(code).second) backend->pressButton(code); }

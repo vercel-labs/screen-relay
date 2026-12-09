@@ -28,6 +28,7 @@ export const ERROR_REASONS = {
   unsupported_input: { class: 'platform', code: 'UNSUPPORTED', exitCode: 1 },
   unsupported_platform: { class: 'platform', code: 'UNSUPPORTED', exitCode: 1 },
   clipboard_unavailable: { class: 'platform', code: 'UNSUPPORTED', exitCode: 1 },
+  audio_unavailable: { class: 'platform', code: 'UNSUPPORTED', exitCode: 1 },
   missing_dependency: { class: 'platform', code: 'UNSUPPORTED', exitCode: 1 },
   component_failed: { class: 'platform', code: 'HTTP_ERROR', exitCode: 1 },
   spawn_failed: { class: 'platform', code: 'IO_ERROR', exitCode: 1 },

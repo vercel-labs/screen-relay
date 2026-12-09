@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/audio-source.hpp"
 #include "core/capture-source.hpp"
 #include "core/clip-request.hpp"
 #include "core/clipboard.hpp"
@@ -32,6 +33,8 @@ struct Backend {
   std::unique_ptr<InputBackend> (*input)();
   /// The desktop clipboard, or null when this desktop has none the engine can use.
   std::unique_ptr<ClipboardBackend> (*clipboard)(ClipboardChanged changed);
+  /// The desktop audio backend, or null when this platform has none; the factory may also return null or throw.
+  std::unique_ptr<AudioBackend> (*audio)(const AudioBackendConfig& config) = nullptr;
   /// Window routes, or null when the desktop cannot enumerate windows.
   const WindowHooks* windows = nullptr;
   /// Clip routes, or null when the desktop cannot record clips.

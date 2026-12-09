@@ -1,4 +1,4 @@
-import { closeSync, fstatSync, linkSync, lstatSync, openSync, readFileSync, readdirSync, readSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { closeSync, fchmodSync, fstatSync, linkSync, lstatSync, openSync, readFileSync, readdirSync, readSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { execFileSync, spawn } from 'node:child_process';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -30,24 +30,48 @@ export function writeSession(directory: string, data: SessionData): void {
   renameSync(temporary, join(directory, 'session.json'));
 }
 
+/** Writes a file only this user can read, removing any file or symlink already at that path instead of following it. */
+export function writePrivateFile(path: string, contents: string): void {
+  rmSync(path, { force: true });
+  const descriptor = openSync(path, 'wx', 0o600);
+  try {
+    fchmodSync(descriptor, 0o600);
+    writeFileSync(descriptor, contents);
+  } finally {
+    closeSync(descriptor);
+  }
+}
+
+function removeOwnedDir(dir: string, pattern: RegExp, identity: { dev: string; ino: string; uid: string } | undefined): void {
+  if (!pattern.test(dir) || !identity || typeof process.getuid !== 'function') return;
+  try {
+    const stat = lstatSync(dir, { bigint: true });
+    if (stat.isDirectory() && String(stat.dev) === identity.dev && String(stat.ino) === identity.ino &&
+        String(stat.uid) === identity.uid && stat.uid === BigInt(process.getuid())) {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  } catch {}
+}
+
 export function cleanupWaylandRuntime(session: SessionData | null): boolean {
   if (session?.backend !== 'wayland' || typeof session.runtimeDir !== 'string') return false;
   const runtimeDir = session.runtimeDir;
-  const identity = session.runtimeIdentity;
-  if (/^\/tmp\/relay-[a-zA-Z0-9]{6}$/.test(runtimeDir) && identity && typeof process.getuid === 'function') {
-    try {
-      const stat = lstatSync(runtimeDir, { bigint: true });
-      if (stat.isDirectory() && String(stat.dev) === identity.dev && String(stat.ino) === identity.ino &&
-          String(stat.uid) === identity.uid && stat.uid === BigInt(process.getuid())) {
-        rmSync(runtimeDir, { recursive: true, force: true });
-      }
-    } catch {}
-  }
+  removeOwnedDir(runtimeDir, /^\/tmp\/relay-[a-zA-Z0-9]{6}$/, session.runtimeIdentity);
   if (session.environment?.XDG_RUNTIME_DIR === runtimeDir) delete session.environment.XDG_RUNTIME_DIR;
   if (typeof session.environment?.SWAYSOCK === 'string' && session.environment.SWAYSOCK.startsWith(`${runtimeDir}/`)) delete session.environment.SWAYSOCK;
   delete session.runtimeDir;
   delete session.runtimeIdentity;
   delete session.waylandDisplay;
+  return true;
+}
+
+/** Removes the private audio directory a session created once its identity matches what is saved. */
+export function cleanupAudioDir(session: SessionData | null): boolean {
+  if (!session || typeof session.audioDir !== 'string') return false;
+  const audioDir = session.audioDir;
+  removeOwnedDir(audioDir, /^\/tmp\/sr-pa-[a-zA-Z0-9]{6}$/, session.audioIdentity);
+  delete session.audioDir;
+  delete session.audioIdentity;
   return true;
 }
 

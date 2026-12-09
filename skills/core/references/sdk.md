@@ -12,7 +12,7 @@ import { createClient, connect, RelayError } from 'screen-relay';
 
 ## Options
 
-`createClient(options)` and `connect(options)` take the same options.
+`createClient(options)` and `connect(options)` take the same connection options. `connect` also takes `audio`, `video`, and `viewOnly`; see [Audio](#audio).
 
 | Option | Default | Meaning |
 | --- | --- | --- |
@@ -36,11 +36,15 @@ type(text)
 input(events)                                      // raw SDK input events
 clipboard(): Promise<string>                       // clipboard text, '' when it holds no text
 setClipboard(text): Promise<void>                  // UTF-8, up to 256 KiB; '' clears it
+recordAudio({ durationMs }): Promise<Uint8Array>   // 48 kHz stereo 16-bit WAV, 1 to 600000 ms
+injectAudio(data, { format? }): Promise<{ durationMs }>  // plays into the microphone; WAV or raw pcm-s16le
 ```
+
+`Capabilities` includes `encoder` (the active encoder's name), `hardware_encoder`, `encoder_state`, `rtc` (whether WebRTC is available), `ice_servers` (how many are configured), and `transfer_tier` (`zero_copy`, `dirty_upload`, `full_upload`, or `software`). `auto` keeps a hardware encoder while it holds the frame budget and adapts back to `x264` when it fails or falls behind, so `encoder` can change during a session.
 
 ## connect
 
-`connect(options)` opens a control session that owns input until `close()`.
+`connect(options)` opens a control session that owns input until `close()`. `connect({ audio: true })` opens a PCM16 audio session instead, described in [Audio](#audio).
 
 ```ts
 surface: { width, height }
@@ -52,6 +56,35 @@ close(): void
 ```
 
 Only one controller sends input at a time. A control session can run while a viewer watches. A viewer that chooses **Take control** ends the session. Pending and future input and future `session.screenshot()` calls fail with `control_taken`. `session.capabilities()` and `session.status()` still make independent HTTP requests. See [One controller](../SKILL.md#one-controller).
+
+## Audio
+
+`connect({ audio: true })` opens a PCM16 session that also owns input, so `input()` and `audio.write()` work together. `connect({ audio: true, viewOnly: true })` is a read-only tap. Connecting while another controller holds input fails with `busy`; a viewer that chooses **Take control** ends the session with `control_taken`. `video` may only be `false`, and `viewOnly` needs `audio: true`.
+
+```ts
+audio.output                       // AsyncIterable<PcmChunk>, 48 kHz stereo s16le; nothing arrives during silence
+audio.micDemanded                  // true while a desktop app records from the session microphone
+audio.onMicDemand(listener)        // returns a function that removes the listener
+audio.write(pcm)                   // mono 48 kHz s16le, sent in 20 ms frames; pace it yourself; Linux only
+```
+
+- `PcmChunk` is `{ data: Uint8Array; timestampUs: number; sampleRate: 48000; channels: 2 }`. `output` ends after `close()`. Read it from one consumer.
+- Microphone input is Linux only, so `write()` and `injectAudio()` reject with `audio_unavailable` on macOS and Windows, and when `audio.mic: off`.
+- `capabilities().audio_info` reports `output`, `microphone`, `mic_demand`, `loopback_mix`, `codecs` (`opus`, `pcm-s16le`), and `sample_rate` (48000).
+- `recordAudio` opens a read-only tap and returns WAV bytes for `durationMs` (1 to 600000); silence is written as zero samples.
+- `injectAudio(data, { format })` plays 16-bit PCM at 48000 Hz, mono or stereo, into the microphone and resolves with `{ durationMs }` after playback. Raw PCM needs `format: 'pcm-s16le'`; compressed formats are rejected.
+- Audio and control sessions and the audio helpers reject `ca`, `certificate`, and `connect` with `invalid_option`.
+
+```js
+import { writeFile } from 'node:fs/promises';
+import { createClient, connect } from 'screen-relay';
+
+const client = createClient();
+await writeFile('out.wav', await client.recordAudio({ durationMs: 5000 }));
+
+const desktop = await connect({ audio: true });
+for await (const chunk of desktop.audio.output) console.log(chunk.timestampUs);
+```
 
 ## Errors
 

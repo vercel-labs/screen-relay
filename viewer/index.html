@@ -14,6 +14,7 @@ body{font:13px/1.2 system-ui,-apple-system,"Segoe UI",sans-serif;color:#ededed}
 #screen{--w:1280;--h:720;display:block;margin:auto;flex:none;background:#000;outline:none;touch-action:none;cursor:default;
   width:min(100vw,calc(100vh*var(--w)/var(--h)));height:min(100vh,calc(100vw*var(--h)/var(--w)));
   width:min(100vw,calc(100dvh*var(--w)/var(--h)));height:min(100dvh,calc(100vw*var(--h)/var(--w)))}
+#video{flex:1;min-width:0;width:100%;height:100%;object-fit:contain;background:#000;outline:none;touch-action:none}
 body.actual #stage{overflow:auto}
 #cursor{position:fixed;pointer-events:none;z-index:1}
 #clipboard-sink{position:fixed;left:-9999px;top:0;width:1px;height:1px;opacity:0;pointer-events:none;border:0;padding:0;resize:none}
@@ -22,7 +23,7 @@ body.actual #stage{overflow:auto}
   border:1px solid rgba(255,255,255,.12);box-shadow:0 8px 24px rgba(0,0,0,.45)}
 .bar{display:flex;align-items:center;gap:2px;padding:3px;border-radius:999px;transition:opacity .15s}
 #toolbar:not(.open) .bar{opacity:.6}
-#toolbar:not(.open) .bar:hover,#toolbar .bar:focus-within{opacity:1}
+#toolbar:not(.open) .bar:hover,#toolbar .bar:focus-within,#toolbar .bar:has(.mic-indicator:not([hidden])){opacity:1}
 #toolbar-actions{display:flex;align-items:center;gap:2px}
 .bar button{display:grid;place-items:center;width:28px;height:28px;padding:0;border:0;border-radius:999px;
   background:transparent;color:#a1a1a1;font:600 11px/1 system-ui,sans-serif;cursor:pointer}
@@ -40,25 +41,54 @@ svg{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.75;strok
 #keys-panel{flex-wrap:wrap;justify-content:center;max-width:min(92vw,540px)}
 .panel label{padding:0 2px 0 4px;color:#a1a1a1}
 #access-token{width:22ch;padding:6px 8px;border:1px solid rgba(255,255,255,.14);border-radius:8px;background:rgba(255,255,255,.06);color:#ededed;font:inherit}
-button:focus-visible,input:focus-visible{outline:2px solid #3b82f6;outline-offset:2px}
+button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid #3b82f6;outline-offset:2px}
 #stats{position:fixed;left:8px;bottom:8px;z-index:2;padding:5px 8px;border-radius:6px;background:rgba(12,12,12,.8);
   color:#d4d4d4;font:12px/1.3 ui-monospace,SFMono-Regular,Menlo,monospace;pointer-events:none}
+.mic-indicator{display:inline-flex;align-items:center;gap:5px;height:22px;padding:0 8px;border-radius:999px;color:#ededed;
+  font:600 11px/1 system-ui,sans-serif;white-space:nowrap}
+.mic-dot{position:relative;flex:none;width:8px;height:8px;border-radius:50%;background:#a1a1a1}
+.mic-indicator[data-state=live] .mic-dot{background:#f85149;box-shadow:0 0 0 3px rgba(248,81,73,.18)}
+.mic-indicator[data-state=muted]{color:#8a8a8a}
+.mic-indicator[data-state=muted] .mic-dot{background:#6b7280}
+.mic-indicator[data-state=muted] .mic-dot::after{content:"";position:absolute;left:50%;top:50%;width:11px;height:1.5px;
+  border-radius:1px;background:#0c0c0c;transform:translate(-50%,-50%) rotate(-45deg)}
+.audio-panel{flex-direction:column;align-items:stretch;gap:8px;width:min(92vw,340px);padding:8px}
+.audio-row{display:flex;flex-wrap:wrap;align-items:center;gap:6px}
+.audio-row .reason{flex:1 0 100%}
+.audio-panel label{display:flex;align-items:center;gap:6px}
+.audio-panel select{padding:5px 8px;border:1px solid rgba(255,255,255,.14);border-radius:8px;
+  background:rgba(255,255,255,.06);color:#ededed;font:inherit}
+.audio-checks{display:flex;flex-wrap:wrap;gap:6px 12px}
+#audio-volume{flex:1;min-width:80px;accent-color:#3b82f6}
+#mic-status{color:#a1a1a1}
+.reason{font-size:11px;line-height:1.3;color:#8a8a8a}
+.reason:empty{display:none}
+.panel button:disabled,.audio-panel input:disabled,.audio-panel select:disabled{opacity:.45;cursor:not-allowed}
+input[type=checkbox]{accent-color:#3b82f6}
+.pills{position:fixed;left:50%;bottom:24px;transform:translateX(-50%);z-index:10;display:flex;flex-wrap:wrap;
+  justify-content:center;gap:8px;max-width:92vw;pointer-events:none}
+.pill{padding:8px 14px;border:1px solid rgba(255,255,255,.14);border-radius:999px;background:rgba(12,12,12,.86);
+  -webkit-backdrop-filter:blur(12px);backdrop-filter:blur(12px);box-shadow:0 8px 24px rgba(0,0,0,.45);color:#ededed;
+  font:600 12px/1 system-ui,sans-serif;cursor:pointer;pointer-events:auto}
+.pill:hover{background:rgba(255,255,255,.14)}
 </style>
 </head>
 <body>
-<main id="stage"><canvas id="screen" width="1280" height="720" tabindex="0" aria-label="Remote desktop. Focus to send keyboard and pointer input."></canvas></main>
+<main id="stage"><canvas id="screen" width="1280" height="720" tabindex="0" aria-label="Remote desktop. Focus to send keyboard and pointer input."></canvas><video id="video" autoplay muted playsinline tabindex="0" aria-label="Remote desktop. Focus to send keyboard and pointer input." hidden></video><audio id="audio" playsinline muted hidden></audio></main>
 <canvas id="cursor" width="1" height="1" aria-hidden="true" hidden></canvas>
 <textarea id="clipboard-sink" aria-hidden="true" tabindex="-1" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"></textarea>
 <div id="stats" hidden><span id="hud" aria-label="Stream statistics">Stream 1280x720 · Drawn FPS: 0.0 · Stream Mbps: 0.00 · Cgroup CPU (one core): unavailable · Cgroup RAM: unavailable</span></div>
 <nav id="toolbar" aria-label="Viewer controls">
   <div class="bar">
     <button id="toolbar-toggle" type="button" aria-expanded="false" aria-controls="toolbar-actions" aria-label="Viewer controls"><span id="dot" class="dot"></span></button>
+    <span id="mic-indicator" class="mic-indicator" role="status" aria-live="polite" hidden><span class="mic-dot"></span><span id="mic-indicator-label">Mic live</span></span>
     <div id="toolbar-actions" hidden>
       <span id="status" role="status" aria-live="polite">Connecting…</span>
       <span class="divider"></span>
       <button type="button" data-action="fullscreen" aria-pressed="false" aria-label="Fullscreen" title="Fullscreen"><svg viewBox="0 0 24 24"><path d="M8 3H5a2 2 0 0 0-2 2v3M21 8V5a2 2 0 0 0-2-2h-3M3 16v3a2 2 0 0 0 2 2h3M16 21h3a2 2 0 0 0 2-2v-3"/></svg></button>
       <button type="button" data-action="scale" aria-expanded="false" aria-controls="scale-panel" aria-label="Scaling" title="Scaling"><svg viewBox="0 0 24 24"><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/></svg></button>
       <button type="button" data-action="keys" aria-expanded="false" aria-controls="keys-panel" aria-label="Send keys" title="Send keys"><svg viewBox="0 0 24 24"><rect x="2" y="6" width="20" height="12" rx="2"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M7 14h10"/></svg></button>
+      <button type="button" data-action="audio" aria-expanded="false" aria-controls="audio-panel" aria-label="Audio" title="Audio"><svg viewBox="0 0 24 24"><path d="M11 5 6 9H2v6h4l5 4z"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg></button>
       <button type="button" data-action="screenshot" aria-label="Save screenshot" title="Save screenshot"><svg viewBox="0 0 24 24"><path d="M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3z"/><circle cx="12" cy="13" r="3"/></svg></button>
       <button type="button" data-action="clipboard" aria-expanded="false" aria-controls="clipboard-panel" aria-label="Clipboard" title="Clipboard" hidden><svg viewBox="0 0 24 24"><rect x="8" y="2" width="8" height="4" rx="1"/><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/></svg></button>
       <button type="button" data-action="control" aria-pressed="false" aria-label="Take control" title="Take control"><svg viewBox="0 0 24 24"><path d="M8 13V6a1.5 1.5 0 0 1 3 0v6M11 12V4.5a1.5 1.5 0 0 1 3 0V12M14 12V6a1.5 1.5 0 0 1 3 0v8a6 6 0 0 1-6 6h-1.5A5.5 5.5 0 0 1 4 14.5V12"/></svg></button>
@@ -83,6 +113,26 @@ button:focus-visible,input:focus-visible{outline:2px solid #3b82f6;outline-offse
     <button type="button" data-keys="MetaLeft+KeyD">Super+D</button>
     <button type="button" id="meta-ctrl" aria-pressed="false" title="Use ⌘ as Ctrl">Use ⌘ as Ctrl</button>
   </div>
+  <div id="audio-panel" class="panel audio-panel" hidden>
+    <div class="audio-row">
+      <button type="button" id="audio-mute" aria-pressed="false">Mute</button>
+      <input type="range" id="audio-volume" min="0" max="100" value="100" aria-label="Volume">
+      <span id="audio-reason" class="reason"></span>
+    </div>
+    <label><input type="checkbox" id="audio-background"> Keep audio playing in background tabs</label>
+    <div class="audio-row">
+      <span id="mic-status">Microphone</span>
+      <button type="button" id="mic-mute" aria-pressed="false">Mute mic</button>
+      <button type="button" id="mic-block" aria-pressed="false">Block mic</button>
+      <span id="mic-reason" class="reason"></span>
+    </div>
+    <label>Input <select id="mic-device"><option value="">Default microphone</option></select></label>
+    <div class="audio-checks">
+      <label><input type="checkbox" id="mic-aec"> Echo cancellation</label>
+      <label><input type="checkbox" id="mic-ns"> Noise suppression</label>
+      <label><input type="checkbox" id="mic-agc"> Auto gain</label>
+    </div>
+  </div>
   <div id="clipboard-panel" class="panel" role="group" aria-label="Clipboard" hidden>
     <button type="button" data-clipboard="pull" title="Put the remote clipboard text on this computer's clipboard">Copy from remote</button>
     <button type="button" data-clipboard="push" title="Put this computer's clipboard text on the remote clipboard">Send to remote</button>
@@ -98,6 +148,10 @@ button:focus-visible,input:focus-visible{outline:2px solid #3b82f6;outline-offse
     <button id="reconnect" type="submit">Reconnect</button>
   </form>
 </nav>
+<div class="pills">
+  <button type="button" id="audio-pill" class="pill" hidden>Turn on audio</button>
+  <button type="button" id="mic-pill" class="pill" hidden>Allow microphone</button>
+</div>
 <script src="viewer.js"></script>
 </body>
 </html>

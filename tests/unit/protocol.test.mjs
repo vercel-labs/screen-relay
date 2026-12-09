@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { encodeInputRecord, encodeAck, encodeInput, encodeInputBatch, comboEvents, textEvents, batches, baseUrl, parseHeader, parseMessage, header, RelayError } from '../../dist/protocol/index.js';
+import { encodeInputRecord, encodeAck, encodeInput, encodeInputBatch, comboEvents, textEvents, batches, baseUrl, parseHeader, parseMessage, header, RelayError,
+  encodeAudioMic, encodeTrackMask, parseSocketTarget, streamPath, socketTarget, MAX_MIC_BYTES } from '../../dist/protocol/index.js';
 const hex = bytes => Buffer.from(bytes).toString('hex');
+const fromHex = text => new Uint8Array(text.match(/../g).map(byte => parseInt(byte, 16)));
 
 test('input records and WebSocket envelope match golden bytes', () => {
   for (const [event, expected] of [
@@ -113,4 +115,117 @@ test('a clipboard notice is an empty type 7 message', () => {
   assert.throws(() => parseMessage(header(7, 3, 1, 0)), { reason: 'protocol_error' });
   assert.throws(() => parseMessage(header(7, 3, 0, 1)), { reason: 'protocol_error' });
   assert.throws(() => parseMessage(header(7, 3, 0, 0).map((byte, index) => index === 5 ? 8 : byte)), { reason: 'protocol_error' });
+});
+
+test('mic and track mask encoders match the golden bytes', () => {
+  assert.equal(hex(encodeAudioMic(fromHex('dead'), 2, 9)), '4e534c3101090000000000020000000900000002dead');
+  assert.equal(hex(encodeAudioMic(fromHex('01000200'), 2, 9, true)), '4e534c310109000100000002000000090000000401000200');
+  assert.equal(hex(encodeTrackMask({ video: false, audio: true, releaseInput: true }, 4)), '4e534c31010b000000000004000000000000000106');
+  assert.equal(hex(encodeTrackMask({ video: true, audio: true }, 4)), '4e534c31010b000000000004000000000000000103');
+});
+
+test('audio and audio state messages decode the golden bytes', () => {
+  assert.deepEqual(parseMessage(fromHex('4e534c310108000000000005000000070000000a0001020304050607aabb')), {
+    type: 'audio', generation: 5, sequence: 7, format: 'opus', timestamp: 283686952306183, data: Uint8Array.from([0xaa, 0xbb]),
+  });
+  assert.deepEqual(parseMessage(fromHex('4e534c310108000100000005000000070000000c000102030405060701020304')), {
+    type: 'audio', generation: 5, sequence: 7, format: 'pcm-s16le', timestamp: 283686952306183, data: Uint8Array.from([1, 2, 3, 4]),
+  });
+  assert.deepEqual(parseMessage(fromHex('4e534c31010a00000000000300000000000000032b0102')), {
+    type: 'audioState', generation: 3, output: true, microphone: true, micDemanded: false, loopbackMix: true,
+    backgroundContinue: false, echoCancellation: true, noiseSuppression: false, autoGainControl: false, revision: 258,
+  });
+});
+
+test('rejects malformed audio messages and client-bound types', () => {
+  const rejects = bytes => assert.throws(() => parseMessage(bytes), { reason: 'protocol_error' });
+  rejects(header(8, 1, 1, 8));
+  rejects(header(8, 1, 0, 9));
+  rejects(header(8, 1, 1, 10, 1));
+  rejects(header(10, 1, 0, 2));
+  rejects(header(10, 1, 0, 4));
+  rejects(header(10, 1, 1, 3));
+  rejects(header(9, 1, 1, 2));
+  rejects(header(11, 1, 0, 1));
+  const state = header(10, 1, 0, 3);
+  new DataView(state.buffer).setUint16(6, 1);
+  assert.throws(() => parseHeader(state), { reason: 'protocol_error' });
+  const unknown = header(10, 1, 0, 3);
+  unknown[5] = 12;
+  assert.throws(() => parseHeader(unknown), { reason: 'protocol_error' });
+  const timestamp = header(8, 1, 1, 9);
+  new DataView(timestamp.buffer).setBigUint64(20, BigInt(Number.MAX_SAFE_INTEGER) + 1n);
+  rejects(timestamp);
+  new DataView(timestamp.buffer).setBigUint64(20, BigInt(Number.MAX_SAFE_INTEGER));
+  assert.equal(parseMessage(timestamp).timestamp, Number.MAX_SAFE_INTEGER);
+});
+
+test('mic and track mask encoders reject invalid input', () => {
+  for (const data of [[], [1, 2], new ArrayBuffer(2), null, new Uint8Array(0), new Uint8Array(MAX_MIC_BYTES + 1)]) {
+    assert.throws(() => encodeAudioMic(data, 1, 1), { reason: 'invalid_input' });
+  }
+  assert.throws(() => encodeAudioMic(Uint8Array.of(1, 2, 3), 1, 1, true), { reason: 'invalid_input' });
+  for (const mask of [null, { video: 1, audio: true }, { video: true, audio: '1' }, { video: true, audio: true, releaseInput: 1 }]) {
+    assert.throws(() => encodeTrackMask(mask, 1), { reason: 'invalid_input' });
+  }
+});
+
+test('socket targets parse the shared valid table', () => {
+  for (const [target, socket, clipboard, audio, video] of [
+    ['/control', 'control', false, null, true],
+    ['/stream', 'stream', false, null, true],
+    ['/stream?view=1', 'watch', false, null, true],
+    ['/stream?take=1', 'take', false, null, true],
+    ['/stream?clipboard=1', 'stream', true, null, true],
+    ['/stream?take=1&clipboard=1', 'take', true, null, true],
+    ['/stream?audio=1', 'stream', false, 'opus', true],
+    ['/stream?audio=pcm', 'stream', false, 'pcm', true],
+    ['/stream?view=1&audio=1', 'watch', false, 'opus', true],
+    ['/stream?view=1&audio=pcm&video=0', 'watch', false, 'pcm', false],
+    ['/stream?audio=pcm&video=0', 'stream', false, 'pcm', false],
+    ['/stream?take=1&clipboard=1&audio=1', 'take', true, 'opus', true],
+    ['/stream?take=1&audio=1&video=0', 'take', false, 'opus', false],
+    ['/stream?clipboard=1&audio=pcm', 'stream', true, 'pcm', true],
+  ]) assert.deepEqual(parseSocketTarget(target), { socket, clipboard, audio, video });
+});
+
+test('socket targets reject every invalid table row', () => {
+  for (const target of ['/', '/stream?view=0', '/stream?view=1&x=2', '/control?view=1', '/stream?control=1', '/stream?take=0',
+    '/control?take=1', '/stream?view=1&take=1', '/stream?clipboard=0', '/stream?view=1&clipboard=1', '/control?clipboard=1',
+    '/stream?clipboard=1&take=1', '/stream?', '/stream?video=0', '/stream?audio=2', '/stream?audio=opus', '/stream?audio=1&audio=1',
+    '/stream?audio=1&audio=pcm', '/stream?video=0&audio=1', '/stream?audio=1&take=1', '/stream?audio=1&video=1', '/stream?view=1&view=1',
+    '/stream?&audio=1', '/stream?audio=1&', '/streams', '/stream/x', '/control?audio=1', '/stream?Audio=1',
+    '/stream?view=1&take=1&audio=1']) assert.equal(parseSocketTarget(target), null);
+  assert.equal(parseSocketTarget(undefined), null);
+});
+
+test('stream paths are canonical and round-trip through the parser', () => {
+  assert.equal(streamPath(), '/stream');
+  assert.equal(streamPath({}), '/stream');
+  assert.equal(streamPath({ video: true }), '/stream');
+  assert.equal(streamPath({ view: true, audio: 'pcm', video: false }), '/stream?view=1&audio=pcm&video=0');
+  assert.equal(streamPath({ take: true, clipboard: true, audio: 'opus' }), '/stream?take=1&clipboard=1&audio=1');
+  assert.equal(streamPath({ audio: 'pcm', video: false }), '/stream?audio=pcm&video=0');
+  assert.equal(streamPath({ clipboard: true }), '/stream?clipboard=1');
+  for (const options of [undefined, {}, { view: true, audio: 'opus' }, { clipboard: true },
+    { video: false, audio: 'opus' }, { audio: 'pcm', video: false }, { take: true, audio: 'opus', video: false }]) {
+    assert.notEqual(parseSocketTarget(streamPath(options)), null);
+  }
+  for (const options of [null, 'stream', { view: true, take: true }, { view: true, clipboard: true }, { video: false },
+    { audio: 'x' }, { view: '1' }, { take: 1 }, { clipboard: 'yes' }, { video: 'no' }]) {
+    assert.throws(() => streamPath(options), { reason: 'invalid_input' });
+  }
+});
+
+test('socketTarget rejects invalid paths and accepts streamPath output', () => {
+  const origin = new URL('http://localhost:8080');
+  assert.throws(() => socketTarget(origin, '/stream?audio=1&'), { reason: 'invalid_input' });
+  const { url, protocols } = socketTarget(origin, streamPath({ view: true, audio: 'pcm', video: false }));
+  assert.equal(url.protocol, 'ws:');
+  assert.equal(url.pathname, '/stream');
+  assert.equal(url.search, '?view=1&audio=pcm&video=0');
+  assert.deepEqual(protocols, ['nsl1']);
+  const secure = socketTarget(new URL('https://example.com'), '/control', 'a'.repeat(64));
+  assert.equal(secure.url.protocol, 'wss:');
+  assert.deepEqual(secure.protocols, ['nsl1', `bearer.${'a'.repeat(64)}`]);
 });

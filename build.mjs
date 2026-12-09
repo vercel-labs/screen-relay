@@ -4,6 +4,13 @@ import { execFileSync } from 'node:child_process';
 
 const { version } = JSON.parse(await readFile(new URL('./package.json', import.meta.url), 'utf8'));
 
+const browserBuildOptions = {
+  bundle: true,
+  format: 'iife',
+  platform: 'browser',
+  target: 'es2020',
+};
+
 const entries = [
   { entry: 'src/cli/main.ts', outfile: 'dist/cli/relay.mjs' },
   { entry: 'src/sdk/index.ts', outfile: 'dist/sdk/index.js' },
@@ -24,14 +31,18 @@ await Promise.all(entries.map(async ({ entry, outfile, neutral }) => {
   });
   await chmod(outfile, 0o755);
 }));
+const worklet = await build({
+  entryPoints: ['viewer/audio-worklet.ts'],
+  write: false,
+  ...browserBuildOptions,
+});
+const workletText = worklet.outputFiles[0].text;
 await build({
   entryPoints: ['viewer/main.ts'],
   outfile: 'dist/viewer/viewer.js',
-  bundle: true,
-  platform: 'browser',
-  format: 'iife',
+  ...browserBuildOptions,
   globalName: 'relayViewer',
-  target: 'es2020',
+  define: { __RELAY_AUDIO_WORKLET__: JSON.stringify(workletText) },
 });
 await mkdir('dist/viewer', { recursive: true });
 await copyFile('viewer/index.html', 'dist/viewer/index.html');

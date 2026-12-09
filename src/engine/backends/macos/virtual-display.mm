@@ -2,6 +2,7 @@
 #import <CoreGraphics/CoreGraphics.h>
 #import <Foundation/Foundation.h>
 #import <dispatch/dispatch.h>
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -57,10 +58,25 @@ dispatch_queue_t ownerQueue = nil;
 NSArray* ownerModes = nil;
 id ownerTerminationHandler = nil;
 
-bool classesAvailable() {
-  return NSClassFromString(@"CGVirtualDisplay") != nil && NSClassFromString(@"CGVirtualDisplayDescriptor") != nil &&
-         NSClassFromString(@"CGVirtualDisplayMode") != nil && NSClassFromString(@"CGVirtualDisplaySettings") != nil;
+/// Looks the private classes up at runtime so the binary still loads on macOS versions that lack them.
+struct VirtualDisplayClasses {
+  Class descriptor = nil;
+  Class display = nil;
+  Class settings = nil;
+  Class mode = nil;
+  explicit operator bool() const { return descriptor && display && settings && mode; }
+};
+
+VirtualDisplayClasses virtualDisplayClasses() {
+  VirtualDisplayClasses classes;
+  classes.descriptor = NSClassFromString(@"CGVirtualDisplayDescriptor");
+  classes.display = NSClassFromString(@"CGVirtualDisplay");
+  classes.settings = NSClassFromString(@"CGVirtualDisplaySettings");
+  classes.mode = NSClassFromString(@"CGVirtualDisplayMode");
+  return classes;
 }
+
+bool classesAvailable() { return bool(virtualDisplayClasses()); }
 
 /// Waits until CoreGraphics reports the display's settled pixel size and refresh rate, or times out.
 bool settle(uint32_t id, const VirtualDisplaySpec& spec) {
@@ -78,36 +94,44 @@ bool settle(uint32_t id, const VirtualDisplaySpec& spec) {
   return false;
 }
 
-std::vector<CGDirectDisplayID> onlineDisplays() {
+std::vector<CGDirectDisplayID> activeDisplays() {
   uint32_t count = 0;
-  if (CGGetOnlineDisplayList(0, nullptr, &count) != kCGErrorSuccess) return {};
+  if (CGGetActiveDisplayList(0, nullptr, &count) != kCGErrorSuccess) return {};
   std::vector<CGDirectDisplayID> ids(count);
-  if (count && CGGetOnlineDisplayList(count, ids.data(), &count) != kCGErrorSuccess) return {};
+  if (count && CGGetActiveDisplayList(count, ids.data(), &count) != kCGErrorSuccess) return {};
   ids.resize(count);
   return ids;
 }
 
-/// Moves the owned display to the main position, or beside the current main display, in one configuration change.
+/// Moves the owned display to the main position, or to the right of every other active display.
 bool placeDisplay(uint32_t id, const VirtualDisplaySpec& spec) {
+  std::vector<CGDirectDisplayID> others;
+  for (const auto other : activeDisplays())
+    if (other != id) others.push_back(other);
+  if (!spec.main && others.empty()) return true;
+  int32_t target_x = 0;
+  if (!spec.main) {
+    double right = 0;
+    for (const auto other : others) right = std::max(right, CGRectGetMaxX(CGDisplayBounds(other)));
+    target_x = int32_t(std::lround(right));
+  }
   CGDisplayConfigRef config = nullptr;
   if (CGBeginDisplayConfiguration(&config) != kCGErrorSuccess) return false;
-  bool placed = true;
-  if (spec.main) {
-    placed = CGConfigureDisplayOrigin(config, id, 0, 0) == kCGErrorSuccess;
-    for (const auto other : onlineDisplays()) {
-      if (other == id) continue;
+  bool placed = CGConfigureDisplayOrigin(config, id, target_x, 0) == kCGErrorSuccess;
+  if (placed && spec.main) {
+    for (const auto other : others) {
       const CGRect bounds = CGDisplayBounds(other);
       if (bounds.origin.x == 0 && bounds.origin.y == 0 &&
           CGConfigureDisplayOrigin(config, other, spec.width, 0) != kCGErrorSuccess)
         placed = false;
     }
-  } else {
-    const CGRect mainBounds = CGDisplayBounds(CGMainDisplayID());
-    placed = CGConfigureDisplayOrigin(config, id, int32_t(mainBounds.size.width), 0) == kCGErrorSuccess;
   }
-  if (CGCompleteDisplayConfiguration(config, kCGConfigureForSession) != kCGErrorSuccess) placed = false;
-  if (!placed) std::fprintf(stderr, "Virtual display was created but could not be positioned; continuing at its default origin\n");
-  return placed;
+  if (!placed || CGCompleteDisplayConfiguration(config, kCGConfigureForSession) != kCGErrorSuccess) {
+    if (!placed) CGCancelDisplayConfiguration(config);
+    std::fprintf(stderr, "Virtual display was created but could not be positioned; continuing at its default origin\n");
+    return false;
+  }
+  return true;
 }
 }  // namespace
 
@@ -119,12 +143,13 @@ uint32_t createVirtualDisplay(const VirtualDisplaySpec& spec, std::string& error
     error = "This engine already owns a virtual display";
     return 0;
   }
-  if (!virtualDisplayAvailable()) {
+  const VirtualDisplayClasses classes = virtualDisplayClasses();
+  if (!classes) {
     error = "This macOS version does not provide the CGVirtualDisplay classes; use --output DISPLAY_ID instead";
     return 0;
   }
   @autoreleasepool {
-    CGVirtualDisplayDescriptor* descriptor = [[CGVirtualDisplayDescriptor alloc] init];
+    CGVirtualDisplayDescriptor* descriptor = [[classes.descriptor alloc] init];
     descriptor.name = @"Screen Relay Virtual Display";
     descriptor.vendorID = 0x1e6d;
     descriptor.productID = 0x5b11;
@@ -146,17 +171,17 @@ uint32_t createVirtualDisplay(const VirtualDisplaySpec& spec, std::string& error
     } copy];
     descriptor.terminationHandler = ownerTerminationHandler;
     ownerDescriptor = descriptor;
-    CGVirtualDisplay* display = [[CGVirtualDisplay alloc] initWithDescriptor:descriptor];
+    CGVirtualDisplay* display = [[classes.display alloc] initWithDescriptor:descriptor];
     if (!display) {
       error = "Creating the virtual display failed";
       return 0;
     }
-    CGVirtualDisplaySettings* settings = [[CGVirtualDisplaySettings alloc] init];
+    CGVirtualDisplaySettings* settings = [[classes.settings alloc] init];
     settings.hiDPI = spec.scale >= 2;
     settings.rotation = 0;
-    ownerModes = @[ [[CGVirtualDisplayMode alloc] initWithWidth:uint32_t(spec.width)
-                                                         height:uint32_t(spec.height)
-                                                    refreshRate:refresh_hz] ];
+    ownerModes = @[ [[classes.mode alloc] initWithWidth:uint32_t(spec.width)
+                                                height:uint32_t(spec.height)
+                                           refreshRate:refresh_hz] ];
     settings.modes = ownerModes;
     if (![display applySettings:settings]) {
       error = "Applying the virtual display mode failed";
