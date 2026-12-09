@@ -78,7 +78,9 @@ jobs:
   build-npm:
     name: Build the npm package
     needs: check-release
-    if: needs.check-release.outputs.should_release == 'true'
+    if: >-
+      needs.check-release.outputs.should_release == 'true' ||
+      needs.check-release.outputs.needs_pypi_release == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -107,7 +109,7 @@ jobs:
 
   build-pypi:
     name: Build the Python launcher
-    needs: check-release
+    needs: [check-release, build-npm]
     if: needs.check-release.outputs.needs_pypi_release == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -120,6 +122,10 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version-file: .node-version
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+        with:
+          name: npm-dist
+          path: dist-npm
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: '0.13.5'
@@ -145,15 +151,17 @@ jobs:
           set -euo pipefail
           WHEEL="$GITHUB_WORKSPACE/dist-python/screen_relay-${VERSION}-py3-none-any.whl"
           SDIST="$GITHUB_WORKSPACE/dist-python/screen_relay-${VERSION}.tar.gz"
+          TARBALL=$(ls "$GITHUB_WORKSPACE"/dist-npm/*.tgz)
           CACHE_DIR=$(mktemp -d)
           trap 'rm -rf "$CACHE_DIR"' EXIT
+          npm install --prefix "$CACHE_DIR/screen-relay/cli/$VERSION" \
+            --no-save --no-package-lock --ignore-scripts --no-audit --no-fund "$TARBALL"
           ENTRY="$CACHE_DIR/screen-relay/cli/$VERSION/node_modules/screen-relay/dist/cli/relay.mjs"
-          mkdir -p "$(dirname "$ENTRY")"
-          printf 'console.log(process.argv.slice(2).join(" "));\n' > "$ENTRY"
+          [ -f "$ENTRY" ] || { echo "The npm tarball has no dist/cli/relay.mjs"; exit 1; }
           WHEEL_OUTPUT=$(XDG_CACHE_HOME="$CACHE_DIR" uvx --from "$WHEEL" screen-relay --version)
-          [ "$WHEEL_OUTPUT" = "--version" ] || { echo "Expected --version from wheel, got '${WHEEL_OUTPUT:-}'"; exit 1; }
+          [ "$WHEEL_OUTPUT" = "$VERSION" ] || { echo "Expected $VERSION from wheel, got '${WHEEL_OUTPUT:-}'"; exit 1; }
           SDIST_OUTPUT=$(XDG_CACHE_HOME="$CACHE_DIR" uvx --from "$SDIST" screen-relay --version)
-          [ "$SDIST_OUTPUT" = "--version" ] || { echo "Expected --version from sdist, got '${SDIST_OUTPUT:-}'"; exit 1; }
+          [ "$SDIST_OUTPUT" = "$VERSION" ] || { echo "Expected $VERSION from sdist, got '${SDIST_OUTPUT:-}'"; exit 1; }
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: python-dist
