@@ -381,6 +381,12 @@ if (process.argv.includes('--help')) {
   const image = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64');
   const listener = createServer((req, res) => {
     if (req.headers.authorization !== 'Bearer ' + token) { res.writeHead(401).end(); return; }
+    if (req.method === 'POST' && req.url === '/grants/owner') {
+      res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({
+        id: '1', scope: 'owner', ticket: 'a'.repeat(64), ticket_expires_in: 600, expires_in: 43200,
+      }));
+      return;
+    }
     res.writeHead(200, { 'Content-Type': 'image/png' }).end(image);
   });
   listener.listen(Number(option('--port')), option('--bind'), () => {
