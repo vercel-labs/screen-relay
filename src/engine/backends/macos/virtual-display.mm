@@ -192,8 +192,8 @@ uint32_t createVirtualDisplay(const VirtualDisplaySpec& spec, std::string& error
     } copy];
     descriptor.terminationHandler = ownerTerminationHandler;
     ownerDescriptor = descriptor;
-    CGVirtualDisplay* display = [[classes.display alloc] initWithDescriptor:descriptor];
-    if (!display) {
+    owned = [[classes.display alloc] initWithDescriptor:descriptor];
+    if (!owned) {
       clearOwnerLocked();
       error = "Creating the virtual display failed";
       return 0;
@@ -205,12 +205,12 @@ uint32_t createVirtualDisplay(const VirtualDisplaySpec& spec, std::string& error
                                                 height:uint32_t(spec.height)
                                            refreshRate:refresh_hz] ];
     settings.modes = ownerModes;
-    if (![display applySettings:settings]) {
+    if (![owned applySettings:settings]) {
       clearOwnerLocked();
       error = "Applying the virtual display mode failed";
       return 0;
     }
-    const uint32_t id = display.displayID;
+    const uint32_t id = owned.displayID;
     if (!id) {
       clearOwnerLocked();
       error = "The virtual display did not report a display ID";
@@ -229,7 +229,6 @@ uint32_t createVirtualDisplay(const VirtualDisplaySpec& spec, std::string& error
         return 0;
       }
     }
-    owned = display;
     static bool registered = false;
     if (!registered) { std::atexit(destroyVirtualDisplay); registered = true; }
     return id;
