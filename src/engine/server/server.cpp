@@ -194,7 +194,7 @@ Server::ActiveRtcSession* Server::pickRtcInputOwner() {
   const auto now = Grants::Clock::now();
   for (bool grant : {false, true}) {
     for (auto it = rtc.active.rbegin(); it != rtc.active.rend(); ++it) {
-      if (!it->can_input || it->lease == InputLease::released || it->session->closed() ||
+      if (!it->can_input || it->lease == InputLease::released || !it->session->everConnected() || it->session->closed() ||
           (it->grant_id && !grants.active(it->grant_id, now))) continue;
       if ((it->grant_id != 0) == grant) return &*it;
     }
@@ -659,13 +659,18 @@ bool queryArguments(lws* wsi, std::vector<std::pair<std::string, std::string>>& 
   return true;
 }
 constexpr unsigned accepted_status = 202;
-constexpr char fileCloseHeaders[] = "connection: close\r\n";
 constexpr char clipFileHeaders[] =
     "connection: close\r\n"
     "cache-control: no-store\r\n";
+constexpr char viewerJsHeaders[] =
+    "connection: close\r\n"
+    "x-content-type-options: nosniff\r\n";
 constexpr char viewerHtmlHeaders[] =
     "connection: close\r\n"
-    "content-security-policy: frame-ancestors 'none'\r\n"
+    "cache-control: no-store\r\n"
+    "referrer-policy: no-referrer\r\n"
+    "x-content-type-options: nosniff\r\n"
+    "content-security-policy: default-src 'none'; script-src 'self' blob:; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; media-src 'self' blob:; worker-src 'self' blob:; frame-ancestors 'none'\r\n"
     "x-frame-options: DENY\r\n";
 void closeScreenshot(Server* server, lws* wsi, HttpResponse* response) {
   if (server->screenshot_client == wsi) {
@@ -1227,7 +1232,7 @@ int serve(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t le
       }
       if (path == "/viewer.js") {
         file=s->config.viewer+"/viewer.js"; mime="application/javascript";
-        headers=fileCloseHeaders; headerCount=int(sizeof(fileCloseHeaders)-1);
+        headers=viewerJsHeaders; headerCount=int(sizeof(viewerJsHeaders)-1);
       }
       if (file.empty()) return errorResponse(wsi, response, HTTP_STATUS_NOT_FOUND, "not_found");
       return lws_serve_http_file(wsi, file.c_str(), mime, headers, headerCount) < 0 ? -1 : 0;
@@ -1307,9 +1312,11 @@ int serve(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t le
       char uri[256] = {}, arg[256] = {};
       if (lws_hdr_copy(wsi, uri, sizeof(uri), WSI_TOKEN_GET_URI) <= 0 || !user) return 1;
       std::string target(uri);
-      for (int index = 0; lws_hdr_copy_fragment(wsi, arg, sizeof(arg), WSI_TOKEN_HTTP_URI_ARGS, index) > 0; ++index) {
+      for (int index = 0; lws_hdr_fragment_length(wsi, WSI_TOKEN_HTTP_URI_ARGS, index) > 0; ++index) {
+        const int length = lws_hdr_copy_fragment(wsi, arg, sizeof(arg), WSI_TOKEN_HTTP_URI_ARGS, index);
+        if (length < 0) return 1;
         target += index ? '&' : '?';
-        target += arg;
+        target.append(arg, size_t(length));
       }
       const Target parsed = viewerTarget(target);
       if (parsed.socket == Socket::none || !localHost(s->config, wsi) || s->nextGeneration == UINT32_MAX) return 1;

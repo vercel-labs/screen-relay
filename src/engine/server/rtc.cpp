@@ -30,6 +30,10 @@ const char* rtcStateName(RtcState state) {
   return "unknown";
 }
 
+bool rtcConnectingTimedOut(RtcState state, uint64_t elapsed_ms) {
+  return state == RtcState::connecting && elapsed_ms >= rtc_connect_timeout_ms;
+}
+
 bool RtcAnswerGate::begin() {
   if (state_ != RtcAnswerState::idle) return false;
   state_ = RtcAnswerState::pending;
@@ -211,6 +215,7 @@ struct RtcSession::Impl : public std::enable_shared_from_this<Impl> {
   bool ever_connected = false;
   bool awaiting_keyframe = true;
   bool gathering_complete = false;
+  std::optional<Clock::time_point> connecting_at;
   std::optional<Clock::time_point> disconnected_at;
   Clock::time_point last_overrun_idr{};
   std::deque<std::array<uint8_t, 16>> input;
@@ -274,6 +279,7 @@ struct RtcSession::Impl : public std::enable_shared_from_this<Impl> {
       std::lock_guard<std::mutex> lock(mutex);
       answer.reject(reason);
       state = RtcState::closed;
+      connecting_at.reset();
       disconnected_at.reset();
       clearPendingLocked();
 #ifdef RELAY_RTC
@@ -315,6 +321,7 @@ struct RtcSession::Impl : public std::enable_shared_from_this<Impl> {
       if (state != RtcState::closed) {
         state = RtcState::closing;
         state = RtcState::closed;
+        connecting_at.reset();
         disconnected_at.reset();
         clearPendingLocked();
         cv.notify_all();
@@ -341,6 +348,7 @@ struct RtcSession::Impl : public std::enable_shared_from_this<Impl> {
       state = RtcState::gathering;
       awaiting_keyframe = true;
       gathering_complete = false;
+      connecting_at.reset();
       disconnected_at.reset();
       clearPendingLocked();
     }
@@ -672,6 +680,7 @@ struct RtcSession::Impl : public std::enable_shared_from_this<Impl> {
           if (s == rtc::PeerConnection::State::Connected) {
             self->state = RtcState::connected;
             self->ever_connected = true;
+            self->connecting_at.reset();
             self->disconnected_at.reset();
             should_wake = true;
           } else if (s == rtc::PeerConnection::State::Disconnected) {
@@ -749,7 +758,10 @@ struct RtcSession::Impl : public std::enable_shared_from_this<Impl> {
         answer.resolve(std::string(*local));
         audio_negotiated = send_audio;
         mic_negotiated = receive_audio;
-        if (state == RtcState::gathering) state = RtcState::connecting;
+        if (state == RtcState::gathering) {
+          state = RtcState::connecting;
+          connecting_at = Clock::now();
+        }
       }
       wake();
     } catch (const std::invalid_argument& ex) {
@@ -897,6 +909,10 @@ struct RtcSession::Impl : public std::enable_shared_from_this<Impl> {
     std::lock_guard<std::mutex> lock(mutex);
     if (state == RtcState::closed) return true;
 #ifdef RELAY_RTC
+    if (connecting_at &&
+        rtcConnectingTimedOut(state, uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - *connecting_at).count()))) {
+      return true;
+    }
     if (disconnected_at && Clock::now() - *disconnected_at >= rtc_disconnect_grace) return true;
 #endif
     return false;

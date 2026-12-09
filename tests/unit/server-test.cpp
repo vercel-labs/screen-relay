@@ -712,6 +712,10 @@ int main() {
     assert(!rtcOfferUploadAllowed(true, 1, 7));
     assert(!rtcOfferUploadAllowed(false, max_viewers, 7));
     assert(rtcOfferUploadAllowed(false, max_viewers, 0));
+    assert(!rtcConnectingTimedOut(RtcState::connecting, rtc_connect_timeout_ms - 1));
+    assert(rtcConnectingTimedOut(RtcState::connecting, rtc_connect_timeout_ms));
+    assert(!rtcConnectingTimedOut(RtcState::connected, rtc_connect_timeout_ms * 2));
+    assert(!rtcConnectingTimedOut(RtcState::gathering, rtc_connect_timeout_ms * 2));
     assert(!rtcOfferUploadAllowed(true, max_viewers, 0));
   }
 #ifdef RELAY_RTC
