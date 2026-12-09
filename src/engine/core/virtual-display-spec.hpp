@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/surface-budget.hpp"
 #include <string>
 
 namespace relay {
@@ -15,8 +16,8 @@ struct VirtualDisplaySpec {
 };
 /**
  * Parses a virtual display size such as `1512x982` or `1512x982@2x`. Width and height are logical points;
- * the scale is 1 or 2. The pixel size must be at most 4096 on each axis and even, and the logical size at
- * least 320x240, so the display fits the H.264 Level 5.2 surface budget natively.
+ * the scale is 1 or 2. The pixel size must be at most 4096 on each axis, even, and inside the H.264 Level 5.2
+ * surface budget at 60 fps, and the logical size at least 320x240.
  */
 bool parseVirtualDisplaySpec(const std::string& text, VirtualDisplaySpec& spec, std::string& error);
 
@@ -62,6 +63,10 @@ inline bool parseVirtualDisplaySpec(const std::string& text, VirtualDisplaySpec&
   }
   if (parsed.pixelWidth() % 2 || parsed.pixelHeight() % 2) {
     error = "Virtual display pixels must be even";
+    return false;
+  }
+  if (!fitsSurfaceBudget(parsed.pixelWidth(), parsed.pixelHeight(), SurfaceBudget::forFps(60))) {
+    error = "Virtual display pixels must fit the H.264 Level 5.2 surface budget at 60 fps";
     return false;
   }
   spec = parsed;

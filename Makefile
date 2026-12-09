@@ -124,7 +124,7 @@ build/surface-budget-test: tests/unit/surface-budget-test.cpp src/engine/core/su
 test-surface-budget: build/surface-budget-test
 	./build/surface-budget-test
 
-build/virtual-display-spec-test: tests/unit/virtual-display-spec-test.cpp src/engine/core/virtual-display-spec.hpp
+build/virtual-display-spec-test: tests/unit/virtual-display-spec-test.cpp src/engine/core/virtual-display-spec.hpp src/engine/core/surface-budget.hpp src/engine/core/capture-source.hpp
 	mkdir -p build
 	$(CXX) -Isrc/engine $(CXXFLAGS) tests/unit/virtual-display-spec-test.cpp -o $@
 

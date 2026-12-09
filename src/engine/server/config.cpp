@@ -310,8 +310,9 @@ bool parseConfig(int argc, char** argv, Config& config) {
                    "origin is a lowercase https://HOST[:PORT] origin, or http://localhost[:PORT] or\n"
                    "http://127.0.0.1[:PORT] for a page served on the machine itself.\n"
                    "--check initializes the backend and exits without starting capture or the server.\n"
-                   "--virtual-display creates the one display the engine owns (macOS only; default\n"
-                   "1512x982 at 2x). --virtual-display-main moves it to the main position.\n"
+                   "--virtual-display WIDTHxHEIGHT[@1x|@2x] creates the one display the\n"
+                   "engine owns (macOS only; the scale defaults to @2x, as in 1512x982).\n"
+                   "--virtual-display-main moves it to the main position.\n"
                    "Attach to DISPLAY using the caller's XAUTHORITY. Defaults: 127.0.0.1:8080, 60 fps,\n"
                    "1000000/8000000/40000000 bps.\n"
                 << "Compiled backends: " << backendNames() << '\n';
