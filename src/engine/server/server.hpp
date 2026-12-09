@@ -3,6 +3,7 @@
 #include "clipboard.hpp"
 #include "config.hpp"
 #include "core/input.hpp"
+#include "core/recovery-policy.hpp"
 #include "screenshot.hpp"
 #include "stream-hub.hpp"
 #include "wire.hpp"
@@ -85,6 +86,13 @@ struct Server {
   std::unique_ptr<InputController> input;
   uint32_t nextGeneration = 0;
   uint16_t width = 0, height = 0;
+  bool owned_virtual_display = false, power_assertion_active = false, reboot_recommended = false,
+       recovery_enabled = false;
+  RecoveryStatus recovery_status = RecoveryStatus::healthy;
+  double host_cpu_idle_pct = 100.0;
+  int recovery_tier = 0;
+  std::string recovery_reason = "healthy";
+  uint64_t stream_recreates = 0, display_recreates = 0;
 #ifdef RELAY_RTC
   /** Explicit stage of an in-flight POST /rtc offer before promotion to an active session. */
   enum class RtcOfferStage : uint8_t { none, gathering };
@@ -117,7 +125,6 @@ struct Server {
   };
   RtcSlot rtc;
 #endif
-
   explicit Server(Config settings);
   ViewerSlot* slotFor(lws* wsi);
   void wsViewerCounts(size_t& count, size_t& grantCount, bool& inputViewerHasGrant) const;
@@ -154,6 +161,10 @@ struct Server {
   bool streamMessage(ViewerSlot& slot);
   bool controlMessage();
   std::string metrics();
+  /// Capture and recovery fields for /metrics, each prefixed with a comma; empty on backends without them.
+  std::string captureMetrics();
+  /// The /health body.
+  std::string healthJson();
   std::string rtcConfigJson() const;
   /** Holds the HTTP response until the input backend applies or drops the batch. */
   int deferInput(lws* wsi, InputStatus status, size_t applied, size_t posted);

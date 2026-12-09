@@ -64,6 +64,8 @@ class CaptureSource {
   /** Fills the pixel rectangles changed since the previous capture(); false means treat the whole frame as changed. */
   virtual bool changedRects(std::vector<DamageRect>& /*rects*/) { return false; }
   virtual bool cursorSupported() const { return false; }
+  /** True when this source no longer shares the live capture and the caller should create a fresh one. */
+  virtual bool stale() const { return false; }
   /** Returns the latest cursor image when changed or forced; called on the capture owner thread. */
   virtual std::optional<CursorImage> cursor(bool /*force*/) { return std::nullopt; }
 };

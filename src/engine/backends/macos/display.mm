@@ -3,6 +3,7 @@
 #include "core/capture-source.hpp"
 #include "core/native-options.hpp"
 #include "core/surface-budget.hpp"
+#include <atomic>
 #include <charconv>
 #include <iostream>
 #include <mutex>
@@ -14,10 +15,17 @@
 namespace relay {
 namespace macos {
 namespace {
+std::mutex displayMutex;
 std::string chosen;
 unsigned target_fps = 60;
+// The display the user consented to share. Pinned on the first lookup so a change of the main display
+// cannot silently move sharing onto a different physical display.
+bool pinned = false;
+CGDirectDisplayID pinned_id = 0;
+std::atomic<uint64_t> epoch{0};
 }
 Display findDisplay() {
+  std::lock_guard<std::mutex> lock(displayMutex);
   uint32_t count = 0;
   if (CGGetOnlineDisplayList(0, nullptr, &count) != kCGErrorSuccess)
     throw std::runtime_error("Cannot list online displays");
@@ -27,7 +35,9 @@ Display findDisplay() {
   displays.resize(count);
   CGDirectDisplayID selected = CGMainDisplayID();
   bool valid = true;
-  if (!chosen.empty()) {
+  if (pinned) {
+    selected = pinned_id;
+  } else if (!chosen.empty()) {
     const auto result = std::from_chars(chosen.data(), chosen.data() + chosen.size(), selected);
     valid = result.ec == std::errc{} && result.ptr == chosen.data() + chosen.size();
   }
@@ -49,17 +59,35 @@ Display findDisplay() {
                                  std::to_string(height) + " for H.264 level 5.2 at " +
                                  std::to_string(target_fps) + " fps");
       }
+      if (!pinned) {
+        pinned = true;
+        pinned_id = id;
+      }
       return {id, bounds, width, height, plan.stream_width, plan.stream_height};
     }
   }
   if (names.empty()) names = "none";
-  throw std::runtime_error((chosen.empty() ? "Main display not found" : "Display " + chosen + " not found") +
+  const std::string wanted = !chosen.empty() ? chosen : (pinned ? std::to_string(pinned_id) : std::string{});
+  throw std::runtime_error((wanted.empty() ? "Main display not found" : "Display " + wanted + " not found") +
                            "; online displays: " + names);
 }
+void selectDisplay(uint32_t id) {
+  {
+    std::lock_guard<std::mutex> lock(displayMutex);
+    chosen = std::to_string(id);
+    pinned = true;
+    pinned_id = id;
+  }
+  epoch.fetch_add(1, std::memory_order_release);
+}
+uint64_t displayEpoch() { return epoch.load(std::memory_order_acquire); }
 /// Checks screen capture and event posting permissions, requests each missing one once, and validates --output.
 bool initializeNativeBackend(NativeOptions& options) {
-  chosen = options.output;
-  target_fps = options.fps ? options.fps : 60u;
+  {
+    std::lock_guard<std::mutex> lock(displayMutex);
+    chosen = options.output;
+    target_fps = options.fps ? options.fps : 60u;
+  }
   const bool screen = CGPreflightScreenCaptureAccess();
   const bool input = CGPreflightPostEventAccess();
   if (!screen) {
@@ -79,7 +107,10 @@ bool initializeNativeBackend(NativeOptions& options) {
     std::string error;
     const uint32_t id = createVirtualDisplay(options.virtual_spec, error);
     if (!id) { std::cerr << error << '\n'; return false; }
-    chosen = std::to_string(id);
+    {
+      std::lock_guard<std::mutex> lock(displayMutex);
+      chosen = std::to_string(id);
+    }
     std::cerr << "Owned virtual display " << id << " (" << options.virtual_spec.width << 'x' << options.virtual_spec.height
               << " points at " << options.virtual_spec.scale << "x, 60 Hz)\n";
   }

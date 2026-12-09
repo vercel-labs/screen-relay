@@ -270,6 +270,14 @@ struct CaptureEncoder::Impl {
         source_factory(std::move(factory)), encoder_factories(std::move(ef)), bitrate(settings.start_bitrate) {}
 
   void wake() { wake_event.signal(); }
+  void stopWorker() {
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      stopping = true;
+      wake();
+    }
+    if (worker.joinable()) worker.join();
+  }
 
   void syncEncoderStats(const EncoderController& controller) {
     std::lock_guard<std::mutex> lock(mutex);
@@ -281,7 +289,6 @@ struct CaptureEncoder::Impl {
     counters.dropped_frames = controller.droppedFrames();
     counters.fallback_count = controller.fallbackCount();
   }
-
   void run() {
     try {
       require(wake_event.valid(), "creating capture wake handle failed");
@@ -699,18 +706,34 @@ CaptureEncoder::CaptureEncoder(Publish publish, CaptureSettings settings, Captur
 
 CaptureEncoder::~CaptureEncoder() { stop(); }
 
+bool CaptureEncoder::restart(std::string& error) {
+  auto& i = *impl_;
+  i.stopWorker();
+  {
+    std::lock_guard<std::mutex> lock(i.mutex);
+    i.stopping = false;
+    i.initialized = false;
+    i.running = false;
+    i.startup_error.clear();
+    i.fatal_error.clear();
+    i.active = i.generation != 0;
+    i.keyframe_requested = true;
+    ++i.revision;
+    i.wake();
+  }
+  return start(error);
+}
+
 bool CaptureEncoder::start(std::string& error) {
   auto& i = *impl_;
   i.worker = std::thread([&i] { i.run(); });
   std::unique_lock<std::mutex> lock(i.mutex);
   i.ready.wait(lock, [&i] { return i.initialized; });
-  if (!i.running) {
-    error = i.startup_error;
-    lock.unlock();
-    if (i.worker.joinable()) i.worker.join();
-    return false;
-  }
-  return true;
+  error = i.startup_error.empty() ? i.fatal_error : i.startup_error;
+  const bool success = i.running;
+  lock.unlock();
+  if (!success) i.stopWorker();
+  return success;
 }
 
 void CaptureEncoder::beginSession(uint32_t generation) {
@@ -774,19 +797,16 @@ std::pair<int, int> CaptureEncoder::dimensions() const {
 }
 std::string CaptureEncoder::error() const {
   std::lock_guard<std::mutex> lock(impl_->mutex);
-  return impl_->fatal_error;
+  return impl_->fatal_error.empty() ? impl_->startup_error : impl_->fatal_error;
 }
 
 void CaptureEncoder::stop() {
   if (!impl_) return;
   auto& i = *impl_;
-  {
-    std::lock_guard<std::mutex> lock(i.mutex);
-    i.stopping = true;
-    i.active = false;
-  }
-  i.wake();
-  if (i.worker.joinable()) i.worker.join();
+  i.stopWorker();
+  std::lock_guard<std::mutex> lock(i.mutex);
+  i.generation = 0;
+  i.active = false;
 }
 
 }  // namespace relay

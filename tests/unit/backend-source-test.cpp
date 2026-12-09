@@ -666,6 +666,79 @@ static void scaledSurfaceFitsLevel52(int width, int height, unsigned fps) {
   decodedPixel(initial, false, stream.first, stream.second);
   encoder.stop();
 }
+static void restartKeepsSession() {
+  auto state = std::make_shared<SourceState>(); Frames frames;
+  relay::CaptureEncoder encoder([&](std::shared_ptr<const relay::EncodedFrame> f) { return frames.publish(std::move(f)); },
+      capture_settings, [state] { return std::make_unique<CpuSource>(state); });
+  std::string error;
+  require(encoder.start(error), error.c_str());
+  encoder.beginSession(23);
+  const auto first = frames.at(0);
+  require(first.generation == 23 && first.sequence == 1, "restart test initial frame");
+  encoder.acknowledge(23, 1);
+  state->red = true; state->damage();
+  const auto second = frames.at(1);
+  require(second.generation == 23 && second.sequence == 2, "restart test second frame");
+  encoder.acknowledge(23, 2);
+  require(encoder.restart(error), error.c_str());
+  state->damage();
+  const auto third = frames.at(2);
+  require(third.generation == 23 && third.sequence == 3 && third.keyframe,
+          "restart must keep the viewer's generation and sequence and resume with a keyframe");
+  encoder.stop();
+}
+static void restartAfterFailedStartKeepsSession() {
+  auto state = std::make_shared<SourceState>(); Frames frames;
+  std::atomic<int> starts{0};
+  relay::CaptureEncoder encoder([&](std::shared_ptr<const relay::EncodedFrame> f) { return frames.publish(std::move(f)); },
+      capture_settings, [state, &starts]() -> std::unique_ptr<relay::CaptureSource> {
+        if (starts++ == 1) return nullptr;
+        return std::make_unique<CpuSource>(state);
+      });
+  std::string error;
+  require(encoder.start(error), error.c_str());
+  encoder.beginSession(24);
+  const auto first = frames.at(0);
+  require(first.generation == 24 && first.sequence == 1, "failed restart test initial frame");
+  encoder.acknowledge(24, 1);
+  state->red = true; state->damage();
+  const auto second = frames.at(1);
+  require(second.generation == 24 && second.sequence == 2, "failed restart test second frame");
+  encoder.acknowledge(24, 2);
+  require(!encoder.restart(error) && !error.empty(), "failing source restart reported success");
+  require(!encoder.error().empty(), "failing source restart lost its error");
+  error.clear();
+  require(encoder.restart(error), error.c_str());
+  state->damage();
+  const auto third = frames.at(2);
+  require(third.generation == 24 && third.sequence == 3 && third.keyframe,
+          "restart after a failed start must keep the session and resume the sequence");
+  encoder.stop();
+}
+static void beginSessionWhileFailedThenRestartResumes() {
+  auto state = std::make_shared<SourceState>(); Frames frames;
+  std::atomic<int> starts{0};
+  relay::CaptureEncoder encoder([&](std::shared_ptr<const relay::EncodedFrame> f) { return frames.publish(std::move(f)); },
+      capture_settings, [state, &starts]() -> std::unique_ptr<relay::CaptureSource> {
+        if (starts++ == 1) return nullptr;
+        return std::make_unique<CpuSource>(state);
+      });
+  std::string error;
+  require(encoder.start(error), error.c_str());
+  encoder.beginSession(25);
+  const auto first = frames.at(0);
+  require(first.generation == 25 && first.sequence == 1, "reconnect test initial frame");
+  encoder.endSession(25);
+  require(!encoder.restart(error), "expected failed restart while idle");
+  encoder.beginSession(26);
+  error.clear();
+  require(encoder.restart(error), error.c_str());
+  state->damage();
+  const auto resumed = frames.at(1);
+  require(resumed.generation == 26 && resumed.sequence == 1 && resumed.keyframe,
+          "viewer attaching while capture is failed must receive a keyframe after restart");
+  encoder.stop();
+}
 int main() {
   try {
     healthySource(); runtimeSize(1920, 1080); runtimeSize(1366, 768); runtimeSize(3840, 2160);
@@ -674,6 +747,7 @@ int main() {
     scaledSurfaceFitsLevel52(3008, 1692, 120);
     fullScreenDamage(1920, 1080); fullScreenDamage(1366, 768);
     identicalDamageRefines(); invalidSource(1); invalidSource(2);
+    restartKeepsSession(); restartAfterFailedStartKeepsSession(); beginSessionWhileFailedThenRestartResumes();
     bufferedDamageDrainedWithoutWake();
     watcherCatchesStreamAddedDuringSnapshot(); watcherIgnoresRemovedSnapshotEntry();
     watcherDropsLateReplyForRemovedStream(); watcherClearsMissingStreams();

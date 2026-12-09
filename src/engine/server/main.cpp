@@ -1,5 +1,13 @@
 #include "server.hpp"
 #include "backend.hpp"
+#ifdef RELAY_BACKEND_macos
+#include "backends/macos/display.hpp"
+#include "backends/macos/health.hpp"
+#include "backends/macos/virtual-display.hpp"
+#include "core/capture-errors.hpp"
+#include "core/recovery-policy.hpp"
+#include <chrono>
+#endif
 #include <csignal>
 #include <iostream>
 #include <unistd.h>
@@ -41,6 +49,12 @@ int main(int argc, char** argv) {
   if (config.check) return 0;
   std::signal(SIGINT, signalStop); std::signal(SIGTERM, signalStop);
   relay::Server s(config);
+#ifdef RELAY_BACKEND_macos
+  s.owned_virtual_display = config.virtual_display;
+  s.recovery_enabled = true;
+  s.hub.setRecoveryMode(true, config.virtual_display);
+  if (config.virtual_display) s.power_assertion_active = relay::macos::holdDisplaySleepAssertion();
+#endif
   std::string captureError;
   if (!s.hub.start(captureError)) {
     std::cerr << "Capture startup failed: " << captureError << '\n';
@@ -87,18 +101,85 @@ int main(int argc, char** argv) {
   int result = 0;
   std::cerr << "Relay listening on " << config.bind << ':' << config.port << '\n';
   std::cout << "{\"ready\":true,\"pid\":" << getpid() << ",\"port\":" << config.port << "}" << std::endl;
-  while (!stopping) {
-    captureError = s.hub.error();
-    if (!captureError.empty()) {
-      std::cerr << "Capture worker failed: " << captureError << '\n';
-      result = 1; break;
+#ifdef RELAY_BACKEND_macos
+  relay::RecoveryPolicy recovery;
+  double recoveryDue = 0;
+  bool errorSeen = false;
+  const auto currentCaptureError = [&]() {
+    std::string error = s.hub.error();
+    const std::string source_error = relay::macos::captureFailure();
+    if (relay::terminalCaptureError(source_error) || error.empty()) error = source_error;
+    return error;
+  };
+  const auto recoveryCheck = [&]() {
+    const std::string error = currentCaptureError();
+    const bool display_changed = relay::displayIdentityError(error) && !s.owned_virtual_display;
+    if (relay::terminalCaptureError(error) || display_changed) {
+      std::cerr << "Capture worker failed: " << error << '\n';
+      return false;
     }
+    const auto window = relay::macos::captureWindow(15.0);
+    const double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    const double cpu_idle = relay::macos::hostCpuIdlePercent();
+    s.host_cpu_idle_pct = cpu_idle;
+    const double* active_fps = (s.owned_virtual_display && window.fps) ? &*window.fps : nullptr;
+    const auto decision =
+        recovery.evaluate(relay::macos::screenLocked(), cpu_idle < 20.0, !error.empty(),
+                          s.owned_virtual_display, active_fps, window.p95_ms, window.samples, now);
+    s.recovery_reason = decision.reason;
+    s.recovery_tier = decision.tier;
+    s.recovery_status = decision.status;
+    if (decision.status == relay::RecoveryStatus::reboot_recommended) {
+      s.reboot_recommended = true;
+      s.hub.setRecoveryExhausted(true);
+    }
+    if (decision.status == relay::RecoveryStatus::recovering) {
+      std::string failure;
+      bool replaced = true;
+      if (decision.tier == 1) {
+        relay::macos::resetCapture();
+      } else if (decision.tier == 2 && s.owned_virtual_display) {
+        auto lifecycle = relay::macos::holdCaptureLifecycle();
+        relay::macos::resetCapture();
+        if (const uint32_t id = relay::macos::replaceVirtualDisplay(failure)) {
+          relay::macos::selectDisplay(id);
+          ++s.display_recreates;
+        } else {
+          std::cerr << "Display recreate failed: " << failure << '\n';
+          replaced = false;
+        }
+        failure.clear();
+      }
+      const bool restarted = s.hub.restart(failure);
+      if (!restarted && !failure.empty()) std::cerr << "Capture restart failed: " << failure << '\n';
+      if (decision.tier == 1 && restarted) ++s.stream_recreates;
+      if (!replaced || !restarted) s.recovery_status = relay::RecoveryStatus::degraded;
+    }
+    errorSeen = !currentCaptureError().empty();
+    return true;
+  };
+#endif
+  while (!stopping) {
     if (lws_service(s.context, 100) < 0) {
       std::cerr << "WebSocket service failed\n";
       result = 1; break;
     }
     s.expireGrants();
     s.hub.refreshAudioCapabilities();
+#ifdef RELAY_BACKEND_macos
+    const double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    const bool new_error = !errorSeen && !currentCaptureError().empty();
+    if (now >= recoveryDue || new_error) {
+      recoveryDue = now + 15.0;
+      if (!recoveryCheck()) { result = 1; break; }
+    }
+#else
+    captureError = s.hub.error();
+    if (!captureError.empty()) {
+      std::cerr << "Capture worker failed: " << captureError << '\n';
+      result = 1; break;
+    }
+#endif
   }
   if (backend.clips && backend.clips->stopAll) {
     try {
@@ -107,6 +188,9 @@ int main(int argc, char** argv) {
       std::cerr << "Stopping clips failed: " << error.what() << '\n';
     }
   }
+#ifdef RELAY_BACKEND_macos
+  relay::macos::releaseDisplaySleepAssertion();
+#endif
   s.end();
   s.hub.stop();
   s.screenshot.stop();

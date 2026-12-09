@@ -22,6 +22,9 @@ class SyntheticSource final : public relay::CaptureSource {
     fillSolid(40, 120, 200);
   }
 
+  bool stale_ = false;
+  bool stale() const override { return stale_; }
+
   void fillSolid(uint8_t b, uint8_t g, uint8_t r) {
     for (size_t i = 0; i < pixels_.size(); i += 4) {
       pixels_[i] = b;
@@ -235,6 +238,12 @@ int main() {
     require(fitted->changedRects(rects) && rects.empty(), "empty source damage must report no stream damage");
   }
 
+  {
+    auto raw = std::make_unique<SyntheticSource>(640, 480);
+    raw->stale_ = true;
+    auto fitted = fitCaptureSourceToBudget(std::move(raw), 60);
+    require(fitted->stale(), "a fitted source forwards staleness");
+  }
   std::puts("surface budget and scaler checks passed");
   return 0;
 }

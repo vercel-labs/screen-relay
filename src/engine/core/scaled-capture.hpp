@@ -32,6 +32,7 @@ class ScaledCaptureSource final : public CaptureSource {
   bool drainDamage() override { return inner_->drainDamage(); }
   PixelFormat pixelFormat() const override { return format_; }
   bool cursorSupported() const override { return inner_->cursorSupported(); }
+  bool stale() const override { return inner_->stale(); }
 
   std::optional<CursorImage> cursor(bool force) override {
     auto raw = inner_->cursor(force);

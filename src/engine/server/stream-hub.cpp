@@ -1,4 +1,5 @@
 #include "stream-hub.hpp"
+#include "core/capture-errors.hpp"
 #include <algorithm>
 #include <tuple>
 #include <utility>
@@ -65,6 +66,80 @@ bool StreamHub::start(std::string& error) {
   }
   std::lock_guard<std::mutex> lock(mutex_);
   state_ = HubState::idle;
+  return true;
+}
+
+void StreamHub::setRecoveryMode(bool enabled, bool owned_virtual_display) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  recovery_enabled_ = enabled;
+  owned_virtual_display_ = owned_virtual_display;
+}
+
+void StreamHub::setRecoveryExhausted(bool exhausted) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  recovery_exhausted_ = exhausted;
+}
+
+bool StreamHub::recoverableFailureLocked(const std::string& error) const {
+  if (error.empty() || !recovery_enabled_ || recovery_exhausted_) return false;
+  if (terminalCaptureError(error)) return false;
+  if (displayIdentityError(error) && !owned_virtual_display_) return false;
+  return true;
+}
+
+bool StreamHub::restart(std::string& error) {
+  bool detach_audio = false;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (audio_backend_ && (audio_state_ == HubState::streaming || audio_state_ == HubState::failed)) {
+      audio_state_ = HubState::idle;
+      audio_error_.clear();
+      clearAudioPendingLocked();
+      bumpAudioRevisionLocked();
+      detach_audio = true;
+    }
+  }
+  if (detach_audio && audio_backend_) {
+    audio_backend_->stopOutput();
+    audio_pipeline_.resetOutput();
+  }
+  if (!capture_.restart(error)) return false;
+  uint32_t enc_gen = 0;
+  unsigned window = 1;
+  uint64_t bitrate = settings_.start_bitrate, admit_until = 0;
+  bool paused = false, push_flow = false, request_idr = false;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const uint64_t now = steadyMicros();
+    bool has_video = false;
+    for (auto& sub : subscribers_) {
+      if (!sub || !videoActive(sub->state) || sub->failed) continue;
+      has_video = true;
+      if (sub->state == ViewerState::awaiting_idr) {
+        sub->awaiting_idr_since_us = now;
+        sub->keyframe_requested_us = now;
+      }
+    }
+    if (state_ == HubState::failed) state_ = has_video ? HubState::streaming : HubState::idle;
+    if (state_ == HubState::streaming && encoder_generation_) {
+      active_driver_id_ = driverIdLocked(now);
+      pushDriverFlowLocked(now, active_driver_id_, enc_gen, window, bitrate, paused, admit_until, push_flow);
+      request_idr = true;
+    }
+    if (audio_backend_ && audio_state_ == HubState::failed) {
+      audio_state_ = HubState::idle;
+      audio_error_.clear();
+      clearAudioPendingLocked();
+      bumpAudioRevisionLocked();
+    }
+  }
+  if (push_flow) capture_.setFlowControl(enc_gen, window, bitrate, paused, admit_until);
+  if (request_idr) capture_.requestKeyframe();
+  if (audio_backend_) {
+    refreshAudioCapabilities();
+    reconcileAudioOutput();
+  }
+  if (wake_) wake_();
   return true;
 }
 
@@ -466,6 +541,7 @@ void StreamHub::updateFlow(const std::shared_ptr<Subscriber>& sub, uint64_t now_
   uint64_t bitrate = settings_.start_bitrate, admit_until = 0;
   bool paused = false, push_flow = false, request_idr = false;
 
+  const std::string capture_error = capture_.error();
   {
     std::lock_guard<std::mutex> lock(mutex_);
     if (!sub || sub->state == ViewerState::disconnected || sub->state == ViewerState::suspended) {
@@ -480,7 +556,8 @@ void StreamHub::updateFlow(const std::shared_ptr<Subscriber>& sub, uint64_t now_
     out_window = sub->flow.window;
     out_lowat = sub->flow.notsentLowat();
     out_deadline_us = sub->flow.serviceDeadlineUs(now_us, sub->flow_timer_due_us);
-    if (sub->state == ViewerState::awaiting_idr && sub->awaiting_idr_since_us) {
+    const bool recovering = recoverableFailureLocked(capture_error);
+    if (!recovering && sub->state == ViewerState::awaiting_idr && sub->awaiting_idr_since_us) {
       const uint64_t idr_due = sub->awaiting_idr_since_us + FlowControl::timeout_us;
       out_deadline_us = out_deadline_us ? std::min(out_deadline_us, idr_due) : idr_due;
       if (sub->keyframe_requested_us < sub->awaiting_idr_since_us &&
@@ -609,11 +686,13 @@ bool StreamHub::markSent(const std::shared_ptr<Subscriber>& sub, uint32_t sequen
 }
 
 bool StreamHub::timedOut(const std::shared_ptr<Subscriber>& sub, uint64_t now_us) const {
-  if (!capture_.error().empty()) return true;
+  const std::string err = capture_.error();
   std::lock_guard<std::mutex> lock(mutex_);
+  const bool recovering = recoverableFailureLocked(err);
+  if (!err.empty() && !recovering) return true;
   if (!sub) return true;
   if (sub->state == ViewerState::suspended) return sub->failed;
-  if (sub->state == ViewerState::awaiting_idr && sub->awaiting_idr_since_us &&
+  if (!recovering && sub->state == ViewerState::awaiting_idr && sub->awaiting_idr_since_us &&
       now_us >= sub->awaiting_idr_since_us + FlowControl::timeout_us) {
     return true;
   }

@@ -1,9 +1,12 @@
+#include "core/capture-errors.hpp"
 #include "core/capture-source.hpp"
 #include "core/wait.hpp"
 #include "backends/macos/audio-sink.hpp"
 #include "backends/macos/audio.hpp"
 #include "backends/macos/display.hpp"
 #include "backends/macos/frame-tap.hpp"
+#include "backends/macos/health.hpp"
+#include "core/capture-telemetry.hpp"
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 #import <CoreMedia/CoreMedia.h>
 #import <CoreVideo/CoreVideo.h>
@@ -41,6 +44,10 @@ namespace relay {
 namespace macos {
 namespace {
 constexpr size_t max_pending_rects = 256;
+
+double nowSeconds() {
+  return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
 
 std::string errorMessage(NSError* error, const char* action) {
   if (error.code == SCStreamErrorUserDeclined)
@@ -152,6 +159,7 @@ class MacCapture;
 struct CaptureState {
   explicit CaptureState(Display selected) : display(selected) {
     requireSurfaceSize(display.width, display.height);
+    telemetry.start(nowSeconds());
   }
   ~CaptureState() {
     if (latest_buffer) CVPixelBufferRelease(latest_buffer);
@@ -166,7 +174,9 @@ struct CaptureState {
   std::condition_variable arrived;
   CVPixelBufferRef latest_buffer = nullptr;
   std::vector<MacCapture*> sources;
-  std::vector<TapEntry> taps;
+  std::mutex telemetryMutex;
+  CaptureTelemetry telemetry;
+  std::atomic<bool> retired{false};
   bool haveFrame = false;
   std::string failure;
   AudioSink sink;
@@ -184,19 +194,50 @@ struct CaptureState {
 namespace {
 std::mutex tapStateMutex;
 std::weak_ptr<CaptureState> tapState;
+std::mutex activeTapsMutex;
+std::vector<CaptureState::TapEntry> activeTaps;
+std::mutex terminalMutex;
+std::string terminalFailure;
+
+void latchTerminalFailure(const std::string& message) {
+  if (!terminalCaptureError(message)) return;
+  std::lock_guard<std::mutex> lock(terminalMutex);
+  if (terminalFailure.empty()) terminalFailure = message;
+}
+
+std::string latchedTerminalFailure() {
+  std::lock_guard<std::mutex> lock(terminalMutex);
+  return terminalFailure;
+}
+
+/** Explicit lifecycle state of one SharedCapture ScreenCaptureKit stream. */
+enum class CaptureStreamState : uint8_t { idle, running, retired, stopped };
 
 /** Shares one ScreenCaptureKit display stream across capture consumers. */
 class SharedCapture final : public std::enable_shared_from_this<SharedCapture> {
  public:
+  static std::weak_ptr<SharedCapture> current;
+  static std::recursive_mutex lifecycleMutex;
+
   static std::shared_ptr<SharedCapture> shared() {
-    static std::mutex mutex;
-    static std::weak_ptr<SharedCapture> current;
-    std::lock_guard<std::mutex> lock(mutex);
+    std::lock_guard<std::recursive_mutex> lock(lifecycleMutex);
     auto existing = current.lock();
-    if (!existing || existing->failed()) {
+    const std::string terminal = latchedTerminalFailure();
+    if (!terminal.empty()) throw std::runtime_error(terminal);
+    if (existing && existing->failed()) {
+      const std::string failure = existing->failure();
+      latchTerminalFailure(failure);
+      if (terminalCaptureError(failure)) throw std::runtime_error(failure);
+    }
+    if (!existing || existing->failed() || existing->retired()) {
       if (existing) existing->stop();
       existing = std::make_shared<SharedCapture>();
-      existing->start();
+      try {
+        existing->start();
+      } catch (const std::exception& error) {
+        latchTerminalFailure(error.what());
+        throw;
+      }
       current = existing;
     }
     return existing;
@@ -215,20 +256,40 @@ class SharedCapture final : public std::enable_shared_from_this<SharedCapture> {
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{ capture->restartWithoutAudio(); });
     });
     std::lock_guard<std::mutex> lock(stream_mutex);
+    if (stream_state == CaptureStreamState::stopped || stream_state == CaptureStreamState::retired) return;
     startStream(audioWanted());
+    stream_state = CaptureStreamState::running;
   }
-  /// Stops the current stream once any in-flight start or audio restart has finished.
+  /// Stops the current stream synchronously once any in-flight start or audio restart has finished.
   void stop() {
     std::lock_guard<std::mutex> lock(stream_mutex);
+    if (stream_state == CaptureStreamState::stopped) return;
+    stream_state = CaptureStreamState::stopped;
     stopStream();
   }
   bool failed() const {
     std::lock_guard<std::mutex> lock(state->mutex);
     return !state->failure.empty();
   }
+  std::string failure() const {
+    std::lock_guard<std::mutex> lock(state->mutex);
+    return state->failure;
+  }
+  /// Marks this capture as replaced so new consumers open a fresh stream even if another consumer still holds this one.
+  void retire() {
+    {
+      std::lock_guard<std::mutex> lock(stream_mutex);
+      if (stream_state != CaptureStreamState::stopped) stream_state = CaptureStreamState::retired;
+    }
+    if (auto currentState = state) currentState->retired = true;
+  }
+  bool retired() const {
+    std::lock_guard<std::mutex> lock(stream_mutex);
+    return stream_state == CaptureStreamState::retired || stream_state == CaptureStreamState::stopped;
+  }
   std::shared_ptr<CaptureState> state;
  private:
-  /// Builds the stream, and when desktop audio was requested, retries once screen-only after any startup failure.
+  /// Builds the stream, and when desktop audio was requested, retries once screen-only after a non-terminal failure.
   void startStream(bool audio) {
     if (!audio) {
       openStream(false);
@@ -238,6 +299,8 @@ class SharedCapture final : public std::enable_shared_from_this<SharedCapture> {
       openStream(true);
     } catch (const std::exception& error) {
       std::string reason = error.what();
+      latchTerminalFailure(reason);
+      if (terminalCaptureError(reason)) throw;
       stopStream();
       openStream(false);
       audioAvailability().disable(weak_from_this(), std::move(reason));
@@ -365,6 +428,7 @@ class SharedCapture final : public std::enable_shared_from_this<SharedCapture> {
     std::string message;
     {
       std::lock_guard<std::mutex> lock(stream_mutex);
+      if (stream_state != CaptureStreamState::running) return;
       audioAvailability().disable();
       stopStream();
       try {
@@ -380,7 +444,8 @@ class SharedCapture final : public std::enable_shared_from_this<SharedCapture> {
   dispatch_queue_t queue = nil;
   dispatch_queue_t audio_queue = nil;
   dispatch_source_t timer = nil;
-  std::mutex stream_mutex;
+  mutable std::mutex stream_mutex;
+  CaptureStreamState stream_state = CaptureStreamState::idle;
   bool started = false, outputAdded = false, audioOutputAdded = false;
 };
 
@@ -412,6 +477,7 @@ class MacCapture final : public CaptureSource {
   WaitHandle fd() const override { return ready.handle(); }
   std::pair<int, int> dimensions() const override { return {width, height}; }
   PixelFormat pixelFormat() const override { return PixelFormat::BGRA; }
+  bool stale() const override { return state->retired.load(); }
   bool drainDamage() override {
     std::lock_guard<std::mutex> lock(mutex);
     ready.consume();
@@ -518,6 +584,10 @@ bool dirtyRects(id value, int width, int height, std::vector<DamageRect>& rects)
 }
 }
 
+namespace {
+std::weak_ptr<SharedCapture> SharedCapture::current;
+std::recursive_mutex SharedCapture::lifecycleMutex;
+
 /** Captures desktop audio from the shared ScreenCaptureKit stream on macOS 13 and later. */
 class MacAudio final : public AudioBackend {
  public:
@@ -563,11 +633,38 @@ class MacAudio final : public AudioBackend {
   AudioBackendConfig config;
   std::shared_ptr<SharedCapture> shared;
 };
+}  // namespace
+
+std::unique_lock<std::recursive_mutex> holdCaptureLifecycle() {
+  return std::unique_lock<std::recursive_mutex>(SharedCapture::lifecycleMutex);
+}
+
+std::string captureFailure() {
+  const std::string terminal = latchedTerminalFailure();
+  if (!terminal.empty()) return terminal;
+  std::lock_guard<std::recursive_mutex> lock(SharedCapture::lifecycleMutex);
+  auto capture = SharedCapture::current.lock();
+  if (capture && capture->failed()) return capture->failure();
+  return {};
+}
+
+void resetCapture() {
+  std::lock_guard<std::recursive_mutex> lock(SharedCapture::lifecycleMutex);
+  std::shared_ptr<SharedCapture> capture = SharedCapture::current.lock();
+  SharedCapture::current.reset();
+  if (capture) {
+    capture->retire();
+    capture->stop();
+  }
+  std::lock_guard<std::mutex> tapLock(tapStateMutex);
+  tapState.reset();
+}
 
 void CaptureState::fail(const std::string& message) {
+  latchTerminalFailure(message);
   {
     std::lock_guard<std::mutex> lock(mutex);
-    if (!failure.empty()) return;
+    if (!failure.empty() && !terminalCaptureError(message)) return;
     failure = message;
     arrived.notify_all();
     for (auto* source : sources) source->damaged({}, true);
@@ -606,7 +703,18 @@ void CaptureState::frame(CMSampleBufferRef sample) {
   if (!attachments || CFArrayGetCount(attachments) == 0) return;
   NSDictionary* info = (__bridge NSDictionary*)CFArrayGetValueAtIndex(attachments, 0);
   NSNumber* status = info[SCStreamFrameInfoStatus];
-  if (!status || (status.integerValue != SCFrameStatusComplete && status.integerValue != SCFrameStatusStarted)) return;
+  if (!status) return;
+  const auto frameStatus = status.integerValue;
+  if (frameStatus == SCFrameStatusIdle) {
+    std::lock_guard<std::mutex> lock(telemetryMutex);
+    telemetry.idle(nowSeconds());
+    return;
+  }
+  if (frameStatus != SCFrameStatusComplete && frameStatus != SCFrameStatusStarted) return;
+  {
+    std::lock_guard<std::mutex> lock(telemetryMutex);
+    telemetry.complete(nowSeconds());
+  }
   CVPixelBufferRef buffer = CMSampleBufferGetImageBuffer(sample);
   if (!buffer || CVPixelBufferGetWidth(buffer) != size_t(display.width) ||
       CVPixelBufferGetHeight(buffer) != size_t(display.height) || CVPixelBufferGetPixelFormatType(buffer) != kCVPixelFormatType_32BGRA) {
@@ -632,7 +740,10 @@ void CaptureState::frame(CMSampleBufferRef sample) {
     haveFrame = true;
     arrived.notify_all();
     for (auto* source : sources) source->damaged(rects, full);
-    active = taps;
+  }
+  {
+    std::lock_guard<std::mutex> lock(activeTapsMutex);
+    active = activeTaps;
   }
   if (!active.empty()) {
     try {
@@ -745,7 +856,10 @@ int addFrameTap(TapRect rect, FrameTap tap) {
       return 0;
     static std::atomic<int> next{1};
     id = next++;
-    state->taps.push_back({id, rect, tap});
+    {
+      std::lock_guard<std::mutex> tapLock(activeTapsMutex);
+      activeTaps.push_back({id, rect, tap});
+    }
     if (state->latest_buffer) seed = CVPixelBufferRetain(state->latest_buffer);
   }
   if (seed) {
@@ -765,17 +879,33 @@ int addFrameTap(TapRect rect, FrameTap tap) {
   return id;
 }
 
-void removeFrameTap(int id) {
+CaptureTelemetry::WindowStats captureWindow(double seconds) {
   std::shared_ptr<CaptureState> state;
   {
     std::lock_guard<std::mutex> lock(tapStateMutex);
     state = tapState.lock();
   }
-  if (!state) return;
-  std::lock_guard<std::mutex> lock(state->mutex);
-  state->taps.erase(std::remove_if(state->taps.begin(), state->taps.end(),
-                                   [id](const CaptureState::TapEntry& entry) { return entry.id == id; }),
-                    state->taps.end());
+  if (!state) return {};
+  std::lock_guard<std::mutex> lock(state->telemetryMutex);
+  return state->telemetry.window(nowSeconds(), seconds);
+}
+
+TelemetrySnapshot captureTelemetry() {
+  std::shared_ptr<CaptureState> state;
+  {
+    std::lock_guard<std::mutex> lock(tapStateMutex);
+    state = tapState.lock();
+  }
+  if (!state) return {};
+  std::lock_guard<std::mutex> lock(state->telemetryMutex);
+  return state->telemetry.snapshot(nowSeconds());
+}
+
+void removeFrameTap(int id) {
+  std::lock_guard<std::mutex> lock(activeTapsMutex);
+  activeTaps.erase(std::remove_if(activeTaps.begin(), activeTaps.end(),
+                                  [id](const CaptureState::TapEntry& entry) { return entry.id == id; }),
+                   activeTaps.end());
 }
 
 std::unique_ptr<AudioBackend> makeAudioBackend(const AudioBackendConfig& config) {

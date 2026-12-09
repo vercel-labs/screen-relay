@@ -108,6 +108,12 @@ class StreamHub {
 
   /** Starts the single capture and encode worker; transitions stopped -> idle. */
   bool start(std::string& error);
+  /** Restarts the capture worker and reattaches desktop audio without dropping active subscribers. */
+  bool restart(std::string& error);
+  /** Configures whether recoverable capture errors defer viewer timeouts while external recovery runs. */
+  void setRecoveryMode(bool enabled, bool owned_virtual_display);
+  /** Marks recovery as exhausted so capture failures disconnect viewers immediately. */
+  void setRecoveryExhausted(bool exhausted);
   /** Stops the capture and encode worker and clears all subscribers; transitions to stopped. */
   void stop();
 
@@ -218,11 +224,15 @@ class StreamHub {
   /** Applies a VideoExit after the lock is released: endSession, or acknowledge plus setFlowControl. */
   void applyVideoExit(const VideoExit& exit);
 
+  bool recoverableFailureLocked(const std::string& error) const;
   CaptureSettings settings_;
   WakeCallback wake_;
   CaptureEncoder capture_;
   mutable std::mutex mutex_;
   HubState state_ = HubState::stopped;
+  bool recovery_enabled_ = false;
+  bool owned_virtual_display_ = false;
+  bool recovery_exhausted_ = false;
   uint32_t encoder_generation_ = 0;
   uint32_t last_encoder_seq_ = 0;
   uint64_t active_driver_id_ = 0;

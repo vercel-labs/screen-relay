@@ -1,10 +1,15 @@
 #include "server.hpp"
 #include "backend.hpp"
+#include "core/capture-errors.hpp"
 #include "core/capture-source.hpp"
 #include "core/clip-request.hpp"
 #include "core/screenshot-query.hpp"
+#ifdef RELAY_BACKEND_macos
+#include "backends/macos/health.hpp"
+#endif
 #include <algorithm>
 #include <cstddef>
+#include <cstdio>
 #include <cstring>
 #include <exception>
 #include <filesystem>
@@ -254,7 +259,6 @@ int Server::startStream(lws* wsi, const Target& target, const ConnectionPlan& pl
 }
 
 void Server::release() { if (input) input->releaseAll(); }
-
 void Server::endStream(lws* wsi, bool handoff) {
   auto* slot = slotFor(wsi);
   if (!slot) return;
@@ -695,6 +699,11 @@ int clipboardWrite(lws* wsi, HttpResponse* response, Server* s) {
   if (!s->clipboard.submit(wsi, std::move(text))) return errorResponse(wsi, response, HTTP_STATUS_SERVICE_UNAVAILABLE, "clipboard_busy");
   return 0;
 }
+std::string jsonDouble(double value) {
+  char text[32];
+  std::snprintf(text, sizeof(text), "%.2f", value);
+  return text;
+}
 /// Finishes a `POST /clips` body: resolves a window, validates the rectangle, and starts the recording.
 int clipsStart(lws* wsi, HttpResponse* response, Server* s, const Backend& backend) {
   if (!backend.clips) return errorResponse(wsi, response, HTTP_STATUS_BAD_REQUEST, "unsupported");
@@ -791,10 +800,69 @@ int metricsResponse(lws* wsi, HttpResponse* response, Server* server) {
   std::string json;
   const bool available = cgroupMetrics(json);
   if (!available) json = "{\"resources_available\":false,\"usage_usec\":null,\"memory_current\":null,\"inactive_file\":null}";
-  json.pop_back(); json += server->metrics() + "}";
+  json.pop_back(); json += server->metrics() + server->captureMetrics() + "}";
   return jsonResponse(wsi, response, HTTP_STATUS_OK, json);
 }
+const char* recoveryStatusName(RecoveryStatus status, bool reboot_recommended) {
+  if (reboot_recommended || status == RecoveryStatus::reboot_recommended) return "reboot_recommended";
+  switch (status) {
+    case RecoveryStatus::healthy: return "ok";
+    case RecoveryStatus::degraded:
+    case RecoveryStatus::recovering: return "degraded";
+    case RecoveryStatus::reboot_recommended: return "reboot_recommended";
+  }
+  return "ok";
+}
 }  // namespace
+std::string Server::captureMetrics() {
+#ifdef RELAY_BACKEND_macos
+  const TelemetrySnapshot capture = macos::captureTelemetry();
+  return ",\"capture_active_fps_5s\":" + (capture.active_fps_5s ? jsonDouble(*capture.active_fps_5s) : "null") +
+         ",\"capture_active_fps_60s\":" + (capture.active_fps_60s ? jsonDouble(*capture.active_fps_60s) : "null") +
+         ",\"capture_dt_p95_ms\":" + jsonDouble(capture.dt_p95_ms) +
+         ",\"capture_drops_gt25ms_60s\":" + std::to_string(capture.drops_gt25ms_60s) +
+         ",\"capture_screen_locked\":" + (macos::screenLocked() ? "true" : "false") +
+         ",\"display_refresh_hz\":60.0,\"recovery_tier\":" + std::to_string(recovery_tier) +
+         ",\"reboot_recommended\":" + (reboot_recommended ? "true" : "false");
+#else
+  return {};
+#endif
+}
+
+std::string Server::healthJson() {
+  const std::string status = recoveryStatusName(recovery_status, reboot_recommended);
+  const double scale_x = config.point_scale_x > 0 ? config.point_scale_x : 1.0;
+  const double scale_y = config.point_scale_y > 0 ? config.point_scale_y : 1.0;
+  std::string json = "{\"status\":\"" + status + "\",\"display\":{\"owned_virtual\":" +
+                     (owned_virtual_display ? "true" : "false") + ",\"width_px\":" + std::to_string(width) +
+                     ",\"height_px\":" + std::to_string(height) + ",\"width_pt\":" + jsonDouble(width / scale_x) +
+                     ",\"height_pt\":" + jsonDouble(height / scale_y) + ",\"scale\":" + jsonDouble(scale_x) +
+                     ",\"refresh_hz\":60.0},\"capture\":{";
+#ifdef RELAY_BACKEND_macos
+  const TelemetrySnapshot capture = macos::captureTelemetry();
+  json += "\"stream_uptime_s\":" + jsonDouble(capture.stream_uptime_s) +
+          ",\"screen_locked\":" + (macos::screenLocked() ? "true" : "false") +
+          ",\"active_samples_60s\":" + std::to_string(capture.active_samples_60s) +
+          ",\"active_fps_5s\":" + (capture.active_fps_5s ? jsonDouble(*capture.active_fps_5s) : "null") +
+          ",\"active_fps_60s\":" + (capture.active_fps_60s ? jsonDouble(*capture.active_fps_60s) : "null") +
+          ",\"dt_p50_ms\":" + jsonDouble(capture.dt_p50_ms) + ",\"dt_p95_ms\":" + jsonDouble(capture.dt_p95_ms) +
+          ",\"dt_p99_ms\":" + jsonDouble(capture.dt_p99_ms) + ",\"dt_max_ms\":" + jsonDouble(capture.dt_max_ms) +
+          ",\"drops_gt25ms_60s\":" + std::to_string(capture.drops_gt25ms_60s) +
+          ",\"idle_frames_60s\":" + std::to_string(capture.idle_frames_60s) +
+          ",\"total_complete_frames\":" + std::to_string(capture.total_complete) +
+          "},\"host\":{\"cpu_idle_pct\":" + jsonDouble(host_cpu_idle_pct) +
+          ",\"power_assertion_active\":" + (power_assertion_active ? "true" : "false") + "}";
+#else
+  json += "\"stream_uptime_s\":0},\"host\":{\"cpu_idle_pct\":100,\"power_assertion_active\":false}";
+#endif
+  json += ",\"recovery\":{\"state\":\"" + recovery_reason +
+          "\",\"tier\":" + std::to_string(recovery_tier) +
+          ",\"stream_recreates_total\":" + std::to_string(stream_recreates) +
+          ",\"display_recreates_total\":" + std::to_string(display_recreates) +
+          ",\"reboot_recommended\":" + (reboot_recommended ? "true" : "false") + "}}";
+  return json;
+}
+
 namespace {
 int serve(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t len) {
   auto* s = static_cast<Server*>(lws_context_user(lws_get_context(wsi)));
@@ -1054,13 +1122,16 @@ int serve(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t le
         s->expireGrants();
         return jsonResponse(wsi, response, HTTP_STATUS_OK, "{\"revoked\":true}");
       }
-      if (path == "/metrics" || path == "/capabilities" || path == "/screenshot.png" || path == "/windows") {
+      if (path == "/metrics" || path == "/capabilities" || path == "/screenshot.png" || path == "/windows" || path == "/health") {
         if (lws_hdr_total_length(wsi, WSI_TOKEN_GET_URI) <= 0) {
           return errorResponse(wsi, response, HTTP_STATUS_METHOD_NOT_ALLOWED, "method_not_allowed");
         }
         if (!localRequest(s->config, wsi)) return errorResponse(wsi, response, HTTP_STATUS_FORBIDDEN, "forbidden");
         if (!authenticated(s->config, wsi)) return errorResponse(wsi, response, HTTP_STATUS_UNAUTHORIZED, "unauthorized");
         if (path == "/metrics") return metricsResponse(wsi, response, s);
+        if (path == "/health")
+          return jsonResponse(wsi, response, s->reboot_recommended ? HTTP_STATUS_SERVICE_UNAVAILABLE : HTTP_STATUS_OK,
+                              s->healthJson());
         if (path == "/windows") {
           if (!backend.windows) return errorResponse(wsi, response, HTTP_STATUS_BAD_REQUEST, "unsupported");
           std::string json;
@@ -1121,7 +1192,7 @@ int serve(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t le
             "\"screenshot\":\"/screenshot.png\",\"screenshot_region\":true" +
             (backend.windows ? ",\"windows\":\"/windows\"" : "") +
             (backend.clips ? ",\"clips\":\"/clips\"" : "") +
-            ",\"control\":\"/control\",\"wayland\":" +
+            ",\"health\":\"/health\",\"control\":\"/control\",\"wayland\":" +
             (backend_name == "wayland" ? "true" : "false") +
             ",\"max_input_pending\":32,\"cursor\":" + (stats.cursor_supported ? "true" : "false") +
             ",\"encoder\":" + jsonString(stats.encoder) +
