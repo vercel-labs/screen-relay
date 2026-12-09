@@ -6,6 +6,7 @@
 #include "core/input.hpp"
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <map>
 #include <string>
 #include <vector>
@@ -51,20 +52,24 @@ constexpr uint8_t message_audio_state = 10;
 constexpr uint8_t message_track_mask = 11;
 constexpr uint8_t message_auth = 12;
 constexpr size_t auth_frame_size = 52;
-/** Bounded pending-auth WebSocket queue with reserved loopback slots and per-peer caps. */
+/** Returns true when ip is an IPv4/IPv6 loopback address. */
+bool isLoopbackPeer(const std::string& ip);
+/** Bounded pending-auth WebSocket queue separating trusted local listeners from proxied/remote traffic. */
 class PreauthQueue {
  public:
-  /** Returns true if peer is within pending-auth limits. */
-  bool canAdmit(const std::string& peer, bool proxy) const;
-  /** Reserves a slot for key/peer; returns false if limits are reached. */
-  bool admit(void* key, const std::string& peer, bool proxy);
+  /** Returns true if a handshake from peer on this listener class may proceed to auth. */
+  bool canAdmit(const std::string& peer, bool local_listener, bool proxy) const;
+  /** Reserves a slot; when external capacity is full, evicts the oldest silent external key via evicted. */
+  bool admit(void* key, const std::string& peer, bool local_listener, bool proxy, void*& evicted);
   /** Releases key's slot and returns true if it was queued. */
   bool release(void* key);
   size_t size() const { return entries_.size(); }
  private:
-  std::map<void*, std::string> entries_;
+  struct Entry { std::string peer; bool local = false; };
+  std::map<void*, Entry> entries_;
+  std::deque<void*> external_order_;
   std::map<std::string, size_t> by_peer_;
-  size_t loopback_ = 0;
+  size_t local_ = 0;
 };
 /** Parses a 52-byte NSL1 type 12 AUTH frame into a 64-character lowercase hex token. */
 bool parseAuthToken(const uint8_t* data, size_t size, std::string& hex_token);
