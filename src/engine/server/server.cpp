@@ -282,7 +282,8 @@ int Server::admitConnection(lws* wsi, const HttpResponse* response) {
   if (!plan.open) {
     const auto outcome = openOutcome(target, false, holdsInput());
     if (outcome == OpenOutcome::busy) { evict(wsi, close_busy, "busy"); return 0; }
-    return -1;
+    evict(wsi, close_full, "full");
+    return 0;
   }
   if (target.socket == Socket::control) {
     control = wsi; control_generation = ++nextGeneration; control_received.clear();
