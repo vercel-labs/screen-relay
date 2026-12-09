@@ -6,6 +6,7 @@
 #include "core/input.hpp"
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -48,6 +49,25 @@ constexpr uint8_t message_audio = 8;
 constexpr uint8_t message_mic = 9;
 constexpr uint8_t message_audio_state = 10;
 constexpr uint8_t message_track_mask = 11;
+constexpr uint8_t message_auth = 12;
+constexpr size_t auth_frame_size = 52;
+/** Bounded pending-auth WebSocket queue with reserved loopback slots and per-peer caps. */
+class PreauthQueue {
+ public:
+  /** Returns true if peer is within pending-auth limits. */
+  bool canAdmit(const std::string& peer, bool proxy) const;
+  /** Reserves a slot for key/peer; returns false if limits are reached. */
+  bool admit(void* key, const std::string& peer, bool proxy);
+  /** Releases key's slot and returns true if it was queued. */
+  bool release(void* key);
+  size_t size() const { return entries_.size(); }
+ private:
+  std::map<void*, std::string> entries_;
+  std::map<std::string, size_t> by_peer_;
+  size_t loopback_ = 0;
+};
+/** Parses a 52-byte NSL1 type 12 AUTH frame into a 64-character lowercase hex token. */
+bool parseAuthToken(const uint8_t* data, size_t size, std::string& hex_token);
 constexpr uint16_t audio_flag_pcm = 1;
 constexpr uint8_t track_video = 1;
 constexpr uint8_t track_audio = 2;
@@ -68,7 +88,7 @@ bool trackMask(uint8_t byte, TrackMask& out);
 size_t inboundLimit(AudioFormat audio);
 /** What an opening WebSocket does once its connection plan is known. */
 enum class OpenOutcome : uint8_t { accept, busy, reject };
-/** Accepts an open plan; a refused /control, or a refused audio-opted-in plain /stream while input is held, closes with close_busy; anything else refused is rejected. */
+/** Accepts an open plan; a refused /control, or a refused plain /stream while input is held, closes with close_busy; anything else refused is rejected. */
 OpenOutcome openOutcome(const Target& target, bool planOpen, bool inputHeld);
 /** Plans a connection without changing the current input owner or any active stream. */
 ConnectionPlan connectionPlan(Socket socket, size_t viewerCount, bool streamOwnsInput, bool controlOpen,

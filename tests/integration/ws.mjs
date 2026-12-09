@@ -23,8 +23,19 @@ function ack(generation, sequence) {
   return binaryFrame(message);
 }
 
+/** Builds the 52-byte NSL1 type 12 authentication message, wrapped in a masked WebSocket binary frame. */
+function encodeAuth(hex) {
+  const message = Buffer.alloc(52);
+  message.write('NSL1', 0, 'ascii');
+  message[4] = 1;
+  message[5] = 12;
+  message.writeUInt32BE(32, 16);
+  Buffer.from(hex, 'hex').copy(message, 20);
+  return binaryFrame(message);
+}
+
 /**
- * Returns connect(path, credential, origin) for the engine at address and port; it resolves null when the engine refuses the upgrade.
+ * Returns connect(path, credential, origin) for the engine at address and port; it resolves null when the engine refuses the upgrade or closes before its first message.
  * Type 1 frames are acknowledged so only the engine's own decision closes a connection, `next()` yields queued NSL1 messages unless `retain` is false, and `done` settles when the socket closes.
  */
 export function createWebSocketClient(address, port, { retain = true } = {}) {
@@ -33,23 +44,31 @@ export function createWebSocketClient(address, port, { retain = true } = {}) {
     return new Promise((resolve) => {
       const req = http.request({ path, host: address, port, headers: {
         Host: host, Connection: 'Upgrade', Upgrade: 'websocket', 'Sec-WebSocket-Version': '13',
-        'Sec-WebSocket-Key': randomBytes(16).toString('base64'), 'Sec-WebSocket-Protocol': `nsl1, bearer.${credential}`,
+        'Sec-WebSocket-Key': randomBytes(16).toString('base64'), 'Sec-WebSocket-Protocol': 'nsl1',
         ...(origin ? { Origin: origin } : {}),
       } });
       req.on('upgrade', (response, socket, head) => {
         if (response.statusCode !== 101 || response.headers['sec-websocket-protocol'] !== 'nsl1') { socket.destroy(); resolve(null); return; }
         const received = [];
         let notify = () => {};
+        let settled = false;
+        const settle = (value) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve(value);
+        };
+        const timer = setTimeout(() => { socket.destroy(); settle(null); }, 3000);
         const connection = {
           closed: false,
           closeCode: 0,
           received,
           send: (payload) => socket.write(binaryFrame(payload)),
           next: (ms) => new Promise((done) => {
-            const timer = setTimeout(() => { notify = () => {}; done(null); }, ms);
+            const timeout = setTimeout(() => { notify = () => {}; done(null); }, ms);
             notify = () => {
               if (!received.length) return;
-              clearTimeout(timer);
+              clearTimeout(timeout);
               notify = () => {};
               done(received.shift());
             };
@@ -58,7 +77,7 @@ export function createWebSocketClient(address, port, { retain = true } = {}) {
           close: () => socket.destroy(),
         };
         connection.done = new Promise((finish) => {
-          const end = () => { connection.closed = true; finish(); };
+          const end = () => { connection.closed = true; settle(null); finish(); };
           let buffer = Buffer.alloc(0);
           const read = (chunk) => {
             buffer = Buffer.concat([buffer, chunk]);
@@ -77,6 +96,7 @@ export function createWebSocketClient(address, port, { retain = true } = {}) {
               if (opcode === 2 && payload.length >= 20 && payload.toString('ascii', 0, 4) === 'NSL1') {
                 if (payload[5] === 1) socket.write(ack(payload.readUInt32BE(8), payload.readUInt32BE(12)));
                 if (retain) { received.push(payload); notify(); }
+                settle(connection);
               }
               buffer = buffer.subarray(offset + length);
             }
@@ -86,7 +106,7 @@ export function createWebSocketClient(address, port, { retain = true } = {}) {
           socket.on('error', end);
           read(head);
         });
-        resolve(connection);
+        if (credential) socket.write(encodeAuth(credential));
       });
       req.on('response', (response) => { response.resume(); resolve(null); });
       req.on('error', () => resolve(null));
