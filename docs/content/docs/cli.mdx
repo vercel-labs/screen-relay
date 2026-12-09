@@ -557,18 +557,15 @@ Each `next` entry has `command` and `argv`. `data` can contain `component`, `log
 
 | Reason | Meaning and action |
 | --- | --- |
-| `invalid_input` | Invalid value, URL, token, or event. Correct the input. |
+| `invalid_input` | Invalid value, URL, token, grant TTL/label, or event. Correct the input. |
 | `invalid_option`, `unknown_command`, `missing_input` | Unknown option, command, or missing input. Check help. When `up` needs setup and there is no terminal, run `screen-relay install --yes` or pass `--yes` to `up`. |
 | `missing_command` | `run` needs an app; place it after `--`. |
 | `unauthorized` | Token missing or wrong. Check `--token-file`. An expired grant or redemption ticket also returns this reason. |
 | `forbidden` | Host or Origin rejected. Use the `--public` origin or a loopback page whose origin matches the address it connects to, or list a browser page's origin in `--allow-origin`. |
-| `invalid_ttl` | Grant lifetime out of range. Use 1s to 1h for `watch` and `control`, or 1s to 12h for `owner`. |
-| `invalid_label` | Grant label invalid. Use 1 to 32 letters, digits, `.`, `_`, or `-`. |
-| `grant_limit` | Too many active grants. Revoke one with `screen-relay revoke`, then retry. |
 | `unsupported_input` | Backend cannot produce the input. Change input or keyboard layout. |
 | `clipboard_unavailable` | The desktop has no clipboard the engine can use, or the app that owns it did not answer. Check `capabilities.clipboard` in `screen-relay status --json`. |
 | `audio_unavailable` | The session has no desktop audio output or microphone. Check `capabilities.audio_info` in `screen-relay status --json`. |
-| `busy` | Input is owned, the queue is full, or a screenshot is in progress. Release control or retry. |
+| `busy` | Input is owned, the queue or 32-grant table is full, or a screenshot is in progress. Release control, revoke a grant, or retry. |
 | `control_taken` | A viewer took control and ended the SDK control session. Connect again after the viewer releases control. |
 | `unreachable` | Connection, DNS, or TLS failed. Check URL and certificate. |
 | `timeout` | Startup or request timed out. Check logs or raise `--timeout`. |
