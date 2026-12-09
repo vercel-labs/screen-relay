@@ -3,8 +3,19 @@ import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { createContext, runInContext } from 'node:vm';
 
-function viewer({ devicePixelRatio = 1, storage, decode = true, deferDecode = false, fetch = async () => ({ ok: false, status: 401 }), navigator, hash = '', rtc, audio } = {}) {
-  const listeners = {}, windowListeners = {}, elements = {}, sockets = [], trace = [], animationFrames = new Map(), timers = [], intervals = new Map();
+function memoryStorage(initial = {}) {
+  const items = new Map(Object.entries(initial));
+  return {
+    items,
+    getItem: (key) => items.has(key) ? items.get(key) : null,
+    setItem: (key, value) => { items.set(key, String(value)); },
+    removeItem: (key) => { items.delete(key); },
+  };
+}
+
+function viewer({ devicePixelRatio = 1, storage, sessionStorage, embed, decode = true, deferDecode = false, fetch = async () => ({ ok: false, status: 401 }), navigator, hash = '', rtc, audio } = {}) {
+  const listeners = {}, windowListeners = {}, elements = {}, sockets = [], trace = [], historyCalls = [], animationFrames = new Map(), timers = [], intervals = new Map();
+  const session = sessionStorage === undefined ? memoryStorage() : sessionStorage;
   const decodeQueue = [];
   let now = 0, nextAnimationFrame = 1, nextInterval = 1;
   const element = () => {
@@ -76,9 +87,10 @@ function viewer({ devicePixelRatio = 1, storage, decode = true, deferDecode = fa
   };
   document.activeElement = document.body;
   const context = createContext({
-    document, window: { devicePixelRatio, VideoDecoder: Decoder, EncodedVideoChunk: true, addEventListener: (name, callback) => { windowListeners[name] = callback; } },
+    document, window: { devicePixelRatio, VideoDecoder: Decoder, EncodedVideoChunk: true, __RELAY_EMBED__: embed, addEventListener: (name, callback) => { windowListeners[name] = callback; } },
     location: { protocol: 'http:', hostname: 'localhost', host: 'localhost', href: 'http://localhost/', hash, pathname: '/', search: '' },
-    history: { replaceState() {} },
+    history: { replaceState: (state, title, url) => { historyCalls.push(url); } },
+    sessionStorage: session,
     URL, URLSearchParams, AbortSignal, AbortController, WebSocket: Socket, VideoDecoder: Decoder,
     EncodedVideoChunk: class { constructor(options) { Object.assign(this, options); } },
     ImageData: class { constructor(pixels, width, height) { this.pixels = pixels; this.width = width; this.height = height; } },
@@ -121,7 +133,7 @@ function viewer({ devicePixelRatio = 1, storage, decode = true, deferDecode = fa
     callback?.();
   };
   const timersAfter = (mark) => { const end = timers.length; for (let index = mark; index < end; index++) runTimer(index); };
-  return { context, document, listeners, windowListeners, sockets, trace, frame, tick, refresh, hudTick: async () => { for (const callback of [...intervals.values()]) await callback(); }, intervalCount: () => intervals.size, timerCount: () => timers.length, timersAfter, runTimer, setTime: (time) => { now = time; }, decodeAll: () => { while (decodeQueue.length) decodeQueue.shift()(); } };
+  return { context, document, listeners, windowListeners, sockets, trace, historyCalls, sessionStorage: session, frame, tick, refresh, hudTick: async () => { for (const callback of [...intervals.values()]) await callback(); }, intervalCount: () => intervals.size, timerCount: () => timers.length, timersAfter, runTimer, setTime: (time) => { now = time; }, decodeAll: () => { while (decodeQueue.length) decodeQueue.shift()(); } };
 }
 
 const traced = (app, type) => app.trace.filter((event) => event[0] === type).map((event) => event[1]);
@@ -1250,65 +1262,107 @@ test('a viewer that loses input to a takeover reconnects view-only', () => {
   assert.equal(app.document.querySelector('#status').textContent, 'Live · view only');
 });
 
-function linkedViewer(fragment) {
+function linkedViewer() {
   const requests = [];
-  const app = viewer({ hash: `#token=${'a'.repeat(64)}${fragment}`, fetch: async (path, options) => { requests.push([path, options.headers.Authorization]); return { ok: false, status: 401 }; } });
+  const app = viewer({ hash: `#token=${'a'.repeat(64)}`, fetch: async (path, options) => { requests.push([path, options.headers.Authorization]); return { ok: false, status: 401 }; } });
   const action = (name) => app.document.querySelector('#toolbar-actions').querySelector(`[data-action="${name}"]`);
   return { app, requests, action };
 }
 
-test('a token link without a scope opens the owner stream and reads capabilities with the token', () => {
-  const { app, requests, action } = linkedViewer('');
+const SESSION_KEY = 'relay.session';
+const authFrame = (token) => '4e534c31010c0000000000000000000000000020'.concat(Buffer.from(token, 'hex').toString('hex'));
+
+function redeemFetch(scope, { token = 'b'.repeat(64), requests = [], status = 200 } = {}) {
+  return async (path, options = {}) => {
+    requests.push([path, options.method ?? 'GET', options.headers?.Authorization]);
+    if (path !== '/redeem') return { ok: false, status: 401 };
+    if (status !== 200) return { ok: false, status, json: async () => ({ error: 'unauthorized' }) };
+    return { ok: true, status: 200, json: async () => ({ token, scope, expires_in: 3600 }) };
+  };
+}
+
+function joinViewer({ scope = 'control', token = 'b'.repeat(64), ticket = 'c'.repeat(64), sessionStorage, embed, viewerOptions = {}, status = 200 } = {}) {
+  const requests = [];
+  const app = viewer({ hash: `#join=${ticket}`, sessionStorage, embed, ...viewerOptions, fetch: redeemFetch(scope, { token, requests, status }) });
+  const action = (name) => app.document.querySelector('#toolbar-actions').querySelector(`[data-action="${name}"]`);
+  return { app, requests, action, sessionStorage: app.sessionStorage, token, ticket };
+}
+
+test('a token link opens the owner stream, reads capabilities with the token, and saves the session', () => {
+  const { app, requests, action } = linkedViewer();
   assert.equal(app.sockets[0].url, 'ws://localhost/stream?clipboard=1');
   assert.deepEqual(app.sockets[0].protocols, ['nsl1']);
   assert.deepEqual(requests, [['/capabilities', `Bearer ${'a'.repeat(64)}`]]);
   assert.equal(action('control').hidden, false);
+  assert.deepEqual(JSON.parse(app.sessionStorage.getItem(SESSION_KEY)), { token: 'a'.repeat(64), scope: 'owner' });
   assert.deepEqual(app.sockets[0].auth, []);
   app.sockets[0].onopen();
-  assert.deepEqual(app.sockets[0].auth, ['4e534c31010c0000000000000000000000000020'.concat('aa'.repeat(32))]);
+  assert.deepEqual(app.sockets[0].auth, [authFrame('a'.repeat(64))]);
 });
 
-test('a watch link only opens the view-only stream, sends no HTTP request, and cannot take control', () => {
-  const { app, requests, action } = linkedViewer('&scope=watch');
+test('a #join link scrubs the hash, redeems the ticket, saves the session, and connects with the returned scope', async () => {
+  const { app, requests, action, token, ticket } = joinViewer({ scope: 'owner', token: 'b'.repeat(64) });
+  assert.deepEqual(app.historyCalls, ['/']);
+  await settle();
+  await settle();
+  assert.deepEqual(requests.filter(([path]) => path === '/redeem'), [['/redeem', 'POST', `Bearer ${ticket}`]]);
+  assert.equal(app.sockets.length, 1);
+  assert.equal(app.sockets[0].url, 'ws://localhost/stream?clipboard=1');
+  assert.deepEqual(JSON.parse(app.sessionStorage.getItem(SESSION_KEY)), { token, scope: 'owner' });
+  assert.equal(action('control').hidden, false);
+  app.sockets[0].onopen();
+  assert.deepEqual(app.sockets[0].auth, [authFrame(token)]);
+});
+
+test('a watch grant link only opens the view-only stream, sends no HTTP request beyond redemption, and cannot take control', async () => {
+  const { app, requests, action, ticket } = joinViewer({ scope: 'watch' });
+  await settle();
+  await settle();
+  assert.deepEqual(requests, [['/redeem', 'POST', `Bearer ${ticket}`]]);
   assert.equal(app.sockets[0].url, 'ws://localhost/stream?view=1');
   assert.deepEqual(app.sockets[0].protocols, ['nsl1']);
   assert.equal(action('control').hidden, true);
   runInContext('relayViewer.setViewOnly(false)', app.context);
   assert.equal(app.sockets.length, 1);
   app.sockets[0].onopen();
-  assert.deepEqual(app.sockets[0].auth, ['4e534c31010c0000000000000000000000000020'.concat('aa'.repeat(32))]);
+  assert.deepEqual(app.sockets[0].auth, [authFrame('b'.repeat(64))]);
   app.frame(1);
   key(app, 'keydown', 'KeyA');
   assert.deepEqual(app.sockets[0].inputs, []);
   app.sockets[0].onclose({ code: 1006 });
   runInContext('relayViewer.connect()', app.context);
   assert.equal(app.sockets.at(-1).url, 'ws://localhost/stream?view=1');
-  assert.deepEqual(requests, []);
+  assert.deepEqual(requests, [['/redeem', 'POST', `Bearer ${ticket}`]]);
 });
 
-test('a control link claims, releases, and takes input without clipboard paths or HTTP requests', () => {
-  const { app, requests, action } = linkedViewer('&scope=control');
+test('a control grant link claims, releases, and takes input without clipboard paths or HTTP requests', async () => {
+  const { app, requests, action, ticket } = joinViewer({ scope: 'control' });
+  await settle();
+  await settle();
+  assert.deepEqual(requests, [['/redeem', 'POST', `Bearer ${ticket}`]]);
   assert.equal(app.sockets[0].url, 'ws://localhost/stream');
   assert.deepEqual(app.sockets[0].protocols, ['nsl1']);
   assert.equal(action('control').hidden, false);
   app.sockets[0].onopen();
-  assert.deepEqual(app.sockets[0].auth, ['4e534c31010c0000000000000000000000000020'.concat('aa'.repeat(32))]);
+  assert.deepEqual(app.sockets[0].auth, [authFrame('b'.repeat(64))]);
   app.frame(1);
   runInContext('relayViewer.setViewOnly(true)', app.context);
   assert.equal(app.sockets.at(-1).url, 'ws://localhost/stream?view=1');
   runInContext('relayViewer.setViewOnly(false)', app.context);
   assert.equal(app.sockets.at(-1).url, 'ws://localhost/stream?take=1');
   app.sockets.at(-1).onclose({ code: 1006 });
-  assert.deepEqual(requests, []);
+  assert.deepEqual(requests, [['/redeem', 'POST', `Bearer ${ticket}`]]);
 });
 
-
-test('an ended grant stays disconnected until a new credential is supplied', () => {
-  const { app, action } = linkedViewer('&scope=watch');
+test('an ended grant clears the session and stays disconnected until a new credential is supplied', async () => {
+  const { app, action } = joinViewer({ scope: 'watch', token: 'd'.repeat(64) });
+  await settle();
+  await settle();
   const stream = app.sockets[0];
   stream.onopen();
   app.frame(1);
   stream.onclose({ code: 1008, reason: 'grant ended' });
+  assert.equal(app.sessionStorage.getItem(SESSION_KEY), null);
   const status = app.document.querySelector('#status');
   assert.equal(status.textContent, 'Viewer link expired or was revoked');
   app.document.hidden = true;
@@ -1318,14 +1372,16 @@ test('an ended grant stays disconnected until a new credential is supplied', () 
   runInContext('relayViewer.connect()', app.context);
   assert.equal(app.sockets.length, 1);
   assert.equal(status.textContent, 'Viewer link expired or was revoked');
-  app.document.querySelector('#access-token').value = 'b'.repeat(64);
+  const input = app.document.querySelector('#access-token');
+  input.value = 'b'.repeat(64);
   app.document.querySelector('#connection-panel').handlers.submit({ preventDefault() {} });
+  assert.equal(input.value, '');
   assert.equal(app.sockets.at(-1).url, 'ws://localhost/stream?clipboard=1');
   assert.equal(action('control').hidden, false);
 });
 
 test('an owner connection rejected by policy stops retrying and reopens the connection panel', () => {
-  const { app } = linkedViewer('');
+  const { app } = linkedViewer();
   const stream = app.sockets[0];
   stream.onopen();
   app.frame(1);
@@ -1345,6 +1401,91 @@ test('a forbidden viewer connection reports the origin or scope instead of retry
   assert.equal(app.document.querySelector('#status').textContent, 'Origin or scope forbidden');
   runInContext('relayViewer.connect()', app.context);
   assert.equal(app.sockets.length, 1);
+});
+
+test('reloading with an empty hash restores the saved session and its exact scope', () => {
+  const watch = viewer({ sessionStorage: memoryStorage({ [SESSION_KEY]: JSON.stringify({ token: '1'.repeat(64), scope: 'watch' }) }) });
+  assert.equal(watch.sockets[0].url, 'ws://localhost/stream?view=1');
+  assert.equal(watch.document.querySelector('#toolbar-actions').querySelector('[data-action="control"]').attributes['aria-pressed'], 'false');
+  watch.sockets[0].onopen();
+  assert.deepEqual(watch.sockets[0].auth, [authFrame('1'.repeat(64))]);
+  const control = viewer({ sessionStorage: memoryStorage({ [SESSION_KEY]: JSON.stringify({ token: '2'.repeat(64), scope: 'control' }) }) });
+  assert.equal(control.sockets[0].url, 'ws://localhost/stream');
+  assert.equal(control.document.querySelector('#toolbar-actions').querySelector('[data-action="control"]').attributes['aria-pressed'], 'true');
+});
+
+test('a spent join link clears the saved session, opens the connection panel, and opens no socket', async () => {
+  const storage = memoryStorage({ [SESSION_KEY]: JSON.stringify({ token: 'a'.repeat(64), scope: 'owner' }) });
+  const app = viewer({ hash: `#join=${'c'.repeat(64)}`, sessionStorage: storage, fetch: redeemFetch('watch', { status: 401 }) });
+  await settle();
+  await settle();
+  assert.equal(app.sockets.length, 0);
+  assert.equal(storage.getItem(SESSION_KEY), null);
+  assert.equal(app.document.querySelector('#connection-panel').hidden, false);
+  assert.equal(app.document.querySelector('#status').textContent, 'Viewer link expired or already used');
+});
+
+test('pasting a full join URL clears the input, redeems the ticket, and connects with its scope', async () => {
+  const requests = [];
+  const app = viewer({ fetch: redeemFetch('control', { token: 'e'.repeat(64), requests }) });
+  const input = app.document.querySelector('#access-token');
+  input.value = `https://example.test/#join=${'c'.repeat(64)}`;
+  app.document.querySelector('#connection-panel').handlers.submit({ preventDefault() {} });
+  assert.equal(input.value, '');
+  await settle();
+  await settle();
+  assert.deepEqual(requests.filter(([path]) => path === '/redeem'), [['/redeem', 'POST', `Bearer ${'c'.repeat(64)}`]]);
+  assert.equal(app.sockets.at(-1).url, 'ws://localhost/stream');
+  assert.deepEqual(JSON.parse(app.sessionStorage.getItem(SESSION_KEY)), { token: 'e'.repeat(64), scope: 'control' });
+});
+
+test('a 1008 policy close clears the saved session and stops retrying', () => {
+  for (const reason of ['grant ended', 'token rotated', 'unauthorized']) {
+    const storage = memoryStorage({ [SESSION_KEY]: JSON.stringify({ token: 'f'.repeat(64), scope: 'owner' }) });
+    const app = viewer({ sessionStorage: storage });
+    app.sockets[0].onopen();
+    app.frame(1);
+    app.sockets[0].onclose({ code: 1008, reason });
+    assert.equal(storage.getItem(SESSION_KEY), null, reason);
+    runInContext('relayViewer.connect()', app.context);
+    assert.equal(app.sockets.length, 1, reason);
+  }
+});
+
+test('a restricted or throwing sessionStorage still redeems a join link and connects in memory', async () => {
+  const throwing = { getItem() { throw new Error('denied'); }, setItem() { throw new Error('denied'); }, removeItem() { throw new Error('denied'); } };
+  for (const sessionStorage of [null, throwing]) {
+    const requests = [];
+    const app = viewer({ hash: `#join=${'c'.repeat(64)}`, sessionStorage, fetch: redeemFetch('watch', { token: '9'.repeat(64), requests }) });
+    await settle();
+    await settle();
+    assert.equal(app.sockets.length, 1);
+    assert.equal(app.sockets[0].url, 'ws://localhost/stream?view=1');
+    assert.deepEqual(requests, [['/redeem', 'POST', `Bearer ${'c'.repeat(64)}`]]);
+  }
+});
+
+test('an embedded viewer uses __RELAY_EMBED__ scope and token without touching sessionStorage', () => {
+  const storage = memoryStorage();
+  const app = viewer({
+    embed: { url: 'https://desktop.example.test', token: '3'.repeat(64), scope: 'control' }, sessionStorage: storage,
+    fetch: async () => { throw new Error('unexpected fetch'); },
+  });
+  assert.equal(app.sockets[0].url, 'wss://desktop.example.test/stream');
+  assert.deepEqual(app.sockets[0].protocols, ['nsl1']);
+  assert.equal(app.document.querySelector('#toolbar-actions').querySelector('[data-action="control"]').attributes['aria-pressed'], 'true');
+  app.sockets[0].onopen();
+  assert.deepEqual(app.sockets[0].auth, [authFrame('3'.repeat(64))]);
+  assert.equal(storage.getItem(SESSION_KEY), null);
+});
+
+test('the MCP direct viewer embeds the built viewer without source replacements', async () => {
+  const { directViewer } = await import(new URL('../../examples/mcp-app/direct-viewer.ts', import.meta.url).href);
+  const html = await directViewer('https://desktop.example.test');
+  assert.match(html, /window\.__RELAY_EMBED__/);
+  assert.match(html, /relayOrigin = "https:\/\/desktop\.example\.test"/);
+  assert.match(html, /Access link or token/);
+  assert.ok(!html.includes('replaceOnce'));
 });
 
 test('a WebRTC link falls back to the WebSocket stream when the engine does not offer WebRTC', async () => {
@@ -1859,9 +2000,13 @@ test('a loopback page starts muted when the host mixes its own audio and unmutes
   assert.equal(pill.hidden, true);
 });
 
-test('a watch link asks for PCM audio with view=1 when WebCodecs cannot decode Opus', async () => {
-  const { app } = await audioViewer({ hash: '#scope=watch', media: { opus: false } });
+test('a watch grant link asks for PCM audio with view=1 when WebCodecs cannot decode Opus', async () => {
+  const requests = [];
+  const { app } = await audioViewer({
+    hash: `#join=${'c'.repeat(64)}`, fetch: redeemFetch('watch', { requests, token: 'b'.repeat(64) }), media: { opus: false },
+  });
   assert.equal(app.sockets[0].url, 'ws://localhost/stream?view=1&audio=pcm');
+  assert.deepEqual(requests, [['/redeem', 'POST', `Bearer ${'c'.repeat(64)}`]]);
 });
 
 test('reconnects while probing audio open one socket with the latest control request', async () => {
