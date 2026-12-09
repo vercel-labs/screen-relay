@@ -230,7 +230,16 @@ if [ -z "$backend" ]; then
   "$relay" up -d --name "$name-g" --port "$grant_port" --bind 127.0.0.2 --public https://Desktop.Example.test:443 --allow-origin "https://app.example.test,http://localhost:8081" --json > "$work/up-g.json" 2> "$work/stderr" ||
     fail "grant session up: $(cat "$work/stderr")"
   "$relay" status --name "$name-g" --show-token --json > "$work/status-g.json" 2> "$work/stderr" || fail 'grant session status'
-  node "$(dirname "$0")/integration/grants.mjs" "$grant_port" "$(field "$work/status-g.json" session.token)" ||
+  grant_logs=$(field "$work/status-g.json" session.logs)
+  grant_admin_port=$(node -e '
+    const fs = require("node:fs");
+    for (const line of fs.readFileSync(process.argv[1], "utf8").split(/\r?\n/)) {
+      if (!line.startsWith("{")) continue;
+      try { const msg = JSON.parse(line); if (msg.ready && msg.admin_port > 0) { console.log(msg.admin_port); process.exit(0); } } catch {}
+    }
+    process.exit(1);
+  ' "$grant_logs/engine.log") || fail 'grant session admin_port'
+  node "$(dirname "$0")/integration/grants.mjs" "$grant_port" "$(field "$work/status-g.json" session.token)" 127.0.0.2 "$grant_admin_port" "$(field "$work/status-g.json" session.tokenFile)" ||
     { "$relay" logs --name "$name-g" >&2 2>/dev/null; "$relay" down --name "$name-g" >/dev/null 2>&1; fail 'scoped grants'; }
   node "$(dirname "$0")/integration/origins.mjs" "$grant_port" "$(field "$work/status-g.json" session.token)" ||
     { "$relay" down --name "$name-g" >/dev/null 2>&1; fail 'browser origins'; }

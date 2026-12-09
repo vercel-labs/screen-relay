@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict';
+import { randomBytes } from 'node:crypto';
+import { writeFileSync } from 'node:fs';
 import http from 'node:http';
 import { createWebSocketClient } from './ws.mjs';
 
-const [port, token, address = '127.0.0.2', adminPortText] = [process.argv[2], process.argv[3], process.argv[4], process.argv[5]];
+const [port, token, address = '127.0.0.2', adminPortText, tokenFile] = [process.argv[2], process.argv[3], process.argv[4], process.argv[5], process.argv[6]];
 const portNumber = Number(port);
-const adminPort = adminPortText ? Number(adminPortText) : 0;
-assert.ok(portNumber > 0 && /^[0-9a-f]{64}$/.test(token ?? ''), 'usage: grants.mjs PORT OWNER_TOKEN [ADDRESS] [ADMIN_PORT]');
+const adminPort = Number(adminPortText);
+assert.ok(portNumber > 0 && adminPort > 0 && /^[0-9a-f]{64}$/.test(token ?? ''), 'usage: grants.mjs PORT OWNER_TOKEN ADDRESS ADMIN_PORT [TOKEN_FILE]');
 const host = `127.0.0.1:${portNumber}`;
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const connect = createWebSocketClient(address, portNumber, { retain: false });
@@ -185,13 +187,23 @@ assert.ok(JSON.parse(clearRes.body).revoked >= 1);
 assert.ok(await closesWithin(ownerSession, 2000), 'DELETE /grants did not close active grant');
 assert.equal(JSON.parse((await request('GET', '/grants', token)).body).grants.length, 0);
 
-if (adminPort > 0) {
-  const adminHost = `127.0.0.1:${adminPort}`;
-  assert.equal((await request('GET', '/grants', token, adminPort, '127.0.0.1', adminHost)).status, 200);
-  assert.equal((await request('GET', '/screenshot.png', token, adminPort, '127.0.0.1', adminHost)).status, 404);
+const adminHost = `127.0.0.1:${adminPort}`;
+assert.equal((await request('GET', '/grants', token, adminPort, '127.0.0.1', adminHost)).status, 200);
+assert.equal((await request('GET', '/screenshot.png', token, adminPort, '127.0.0.1', adminHost)).status, 404);
+assert.equal((await request('POST', '/token', token)).status, 404);
+if (tokenFile) {
+  const rotatedToken = randomBytes(32).toString('hex');
+  writeFileSync(tokenFile, `${rotatedToken}\n`, { mode: 0o600 });
+  const rotRes = await request('POST', '/token', token, adminPort, '127.0.0.1', adminHost);
+  assert.equal(rotRes.status, 200, rotRes.body);
+  assert.equal((await request('GET', '/capabilities', token)).status, 401);
+  assert.equal((await request('GET', '/capabilities', rotatedToken)).status, 200);
+  writeFileSync(tokenFile, `${token}\n`, { mode: 0o600 });
+  const restoreRes = await request('POST', '/token', rotatedToken, adminPort, '127.0.0.1', adminHost);
+  assert.equal(restoreRes.status, 200, restoreRes.body);
 }
 
 assert.equal((await request('GET', '/capabilities', token)).status, 200);
 owner.close();
-console.log('Grants: scopes, tickets, owner sessions, list, revoke-all, origin isolation, and admin vhost verified');
+console.log('Grants: scopes, tickets, owner sessions, list, revoke-all, origin isolation, and admin vhost rotation verified');
 process.exit(0);
