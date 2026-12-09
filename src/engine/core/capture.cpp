@@ -246,6 +246,14 @@ struct CaptureEncoder::Impl {
   int stream_width = 0, stream_height = 0;
   CaptureStats counters;
   void wake() { wake_event.signal(); }
+  void stopWorker() {
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      stopping = true;
+      wake();
+    }
+    if (worker.joinable()) worker.join();
+  }
   void run() {
     try {
       auto source = source_factory();
@@ -494,12 +502,7 @@ CaptureEncoder::CaptureEncoder(Publish publish, CaptureSettings settings, Captur
 CaptureEncoder::~CaptureEncoder() { stop(); }
 bool CaptureEncoder::restart(std::string& error) {
   auto& i = *impl_;
-  {
-    std::lock_guard<std::mutex> lock(i.mutex);
-    i.stopping = true;
-    i.wake();
-  }
-  if (i.worker.joinable()) i.worker.join();
+  i.stopWorker();
   struct Session {
     uint32_t generation = 0, sequence = 0, acknowledged = 0;
     unsigned window = 1;
@@ -543,7 +546,7 @@ bool CaptureEncoder::start(std::string& error) {
   error = i.startup_error.empty() ? i.fatal_error : i.startup_error;
   const bool success = i.running;
   lock.unlock();
-  if (!success) stop();
+  if (!success) i.stopWorker();
   return success;
 }
 void CaptureEncoder::beginSession(uint32_t generation) {
@@ -601,12 +604,7 @@ std::string CaptureEncoder::error() const {
 }
 void CaptureEncoder::stop() {
   auto& i = *impl_;
-  {
-    std::lock_guard<std::mutex> lock(i.mutex);
-    i.stopping = true;
-    i.wake();
-  }
-  if (i.worker.joinable()) i.worker.join();
+  i.stopWorker();
   std::lock_guard<std::mutex> lock(i.mutex);
   i.generation = 0;
   i.active = false;

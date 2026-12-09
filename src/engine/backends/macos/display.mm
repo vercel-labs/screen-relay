@@ -14,6 +14,7 @@
 namespace relay {
 namespace macos {
 namespace {
+std::mutex displayMutex;
 std::string chosen;
 unsigned target_fps = 60;
 // The display the user consented to share. Pinned on the first lookup so a change of the main display
@@ -22,6 +23,7 @@ bool pinned = false;
 CGDirectDisplayID pinned_id = 0;
 }
 Display findDisplay() {
+  std::lock_guard<std::mutex> lock(displayMutex);
   uint32_t count = 0;
   if (CGGetOnlineDisplayList(0, nullptr, &count) != kCGErrorSuccess)
     throw std::runtime_error("Cannot list online displays");
@@ -68,14 +70,18 @@ Display findDisplay() {
                            "; online displays: " + names);
 }
 void selectDisplay(uint32_t id) {
+  std::lock_guard<std::mutex> lock(displayMutex);
   chosen = std::to_string(id);
   pinned = true;
   pinned_id = id;
 }
 /// Checks screen capture and event posting permissions, requests each missing one once, and validates --output.
 bool initializeNativeBackend(NativeOptions& options) {
-  chosen = options.output;
-  target_fps = options.fps ? options.fps : 60u;
+  {
+    std::lock_guard<std::mutex> lock(displayMutex);
+    chosen = options.output;
+    target_fps = options.fps ? options.fps : 60u;
+  }
   const bool screen = CGPreflightScreenCaptureAccess();
   const bool input = CGPreflightPostEventAccess();
   if (!screen) {
@@ -95,7 +101,10 @@ bool initializeNativeBackend(NativeOptions& options) {
     std::string error;
     const uint32_t id = createVirtualDisplay(options.virtual_spec, error);
     if (!id) { std::cerr << error << '\n'; return false; }
-    chosen = std::to_string(id);
+    {
+      std::lock_guard<std::mutex> lock(displayMutex);
+      chosen = std::to_string(id);
+    }
     std::cerr << "Owned virtual display " << id << " (" << options.virtual_spec.width << 'x' << options.virtual_spec.height
               << " points at " << options.virtual_spec.scale << "x, 60 Hz)\n";
   }

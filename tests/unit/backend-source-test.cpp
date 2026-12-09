@@ -310,6 +310,35 @@ static void restartKeepsSession() {
           "restart must keep the viewer's generation and sequence and resume with a keyframe");
   encoder.stop();
 }
+static void restartAfterFailedStartKeepsSession() {
+  auto state = std::make_shared<SourceState>(); Frames frames;
+  std::atomic<int> starts{0};
+  relay::CaptureEncoder encoder([&](relay::EncodedFrame&& f) { return frames.publish(std::move(f)); },
+      capture_settings, [state, &starts]() -> std::unique_ptr<relay::CaptureSource> {
+        if (starts++ == 1) return nullptr;
+        return std::make_unique<CpuSource>(state);
+      });
+  std::string error;
+  require(encoder.start(error), error.c_str());
+  encoder.beginSession(24);
+  const auto first = frames.at(0);
+  require(first.generation == 24 && first.sequence == 1, "failed restart test initial frame");
+  encoder.acknowledge(24, 1);
+  state->red = true; state->damage();
+  const auto second = frames.at(1);
+  require(second.generation == 24 && second.sequence == 2, "failed restart test second frame");
+  encoder.acknowledge(24, 2);
+  require(!encoder.restart(error) && !error.empty(), "failing source restart reported success");
+  require(encoder.error().find("capture source factory returned null") != std::string::npos,
+          "failing source restart lost its error");
+  error.clear();
+  require(encoder.restart(error), error.c_str());
+  state->damage();
+  const auto third = frames.at(2);
+  require(third.generation == 24 && third.sequence == 3 && third.keyframe,
+          "restart after a failed start must keep the session and resume the sequence");
+  encoder.stop();
+}
 int main() {
   try {
     healthySource(); runtimeSize(1920, 1080); runtimeSize(1366, 768); runtimeSize(3840, 2160);
@@ -318,6 +347,7 @@ int main() {
     scaledSurfaceFitsLevel52(3008, 1692, 120);
     fullScreenDamage(1920, 1080); fullScreenDamage(1366, 768);
     identicalDamageRefines(); invalidSource(1); invalidSource(2); restartKeepsSession();
+    restartAfterFailedStartKeepsSession();
     std::puts("backend source: decoded fresh IDRs, damage, refinement, idle, shutdown and invalid frames passed");
     return 0;
   } catch (const std::exception& error) {
