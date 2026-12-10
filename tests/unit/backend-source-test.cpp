@@ -349,6 +349,63 @@ static void dynamicResizeRebindsSource() {
   decodedPixel(after, false, 960, 540);
   encoder.stop();
 }
+class RacingResizeSource final : public relay::CaptureSource {
+  std::shared_ptr<SourceState> state;
+  std::vector<uint8_t> pixels;
+  bool resized = false;
+  bool threw_once = false;
+ public:
+  RacingResizeSource(std::shared_ptr<SourceState> s, int max_width, int max_height)
+      : state(std::move(s)), pixels(size_t(max_width) * size_t(max_height) * 4, 128) {}
+  relay::WaitHandle fd() const override { return state->wake.handle(); }
+  std::pair<int, int> dimensions() const override {
+    return resized ? std::make_pair(640, 360) : std::make_pair(960, 540);
+  }
+  bool drainDamage() override { return state->wake.consume(); }
+  relay::PixelFormat pixelFormat() const override { return relay::PixelFormat::BGRA; }
+  relay::SourceChange pollChange() override {
+    if (threw_once && !resized) {
+      resized = true;
+      return relay::SourceChange::rebind;
+    }
+    return relay::SourceChange::none;
+  }
+  relay::FrameView capture() override {
+    if (state->larger.load() && !resized) {
+      threw_once = true;
+      throw std::runtime_error("Display resized during capture");
+    }
+    return resized ? relay::FrameView{pixels.data(), 640 * 4, 640, 360, relay::PixelFormat::BGRA}
+                   : relay::FrameView{pixels.data(), 960 * 4, 960, 540, relay::PixelFormat::BGRA};
+  }
+};
+static void resizeRaceDuringCaptureRebindsImmediately() {
+  auto state = std::make_shared<SourceState>(); Frames frames;
+  relay::CaptureEncoder* live = nullptr;
+  relay::CaptureEncoder encoder(
+      [&](std::shared_ptr<const relay::EncodedFrame> f) { return frames.publish(std::move(f)); },
+      capture_settings, [state] { return std::make_unique<RacingResizeSource>(state, 960, 540); },
+      {}, {},
+      [&](int, int) { if (live) live->beginSession(2); });
+  live = &encoder;
+  std::string error; require(encoder.start(error), error.c_str());
+  encoder.beginSession(1);
+  const auto initial = frames.at(0);
+  require(initial.width == 960 && initial.height == 540, "race test initial size mismatch");
+  encoder.acknowledge(1, 1);
+  state->larger = true;
+  state->damage();
+  size_t index = 1;
+  relay::EncodedFrame after;
+  while (true) {
+    after = frames.at(index++);
+    if (after.generation == 2) break;
+    require(index < 8, "race resize did not produce generation 2");
+  }
+  require(after.keyframe && after.sequence == 1 && after.width == 640 && after.height == 360,
+          "race resize must rebind to the smaller size");
+  encoder.stop();
+}
 #ifdef __APPLE__
 class NativeGraySource final : public relay::CaptureSource {
   std::shared_ptr<SourceState> state;
@@ -822,6 +879,7 @@ int main() {
     scaledSurfaceFitsLevel52(3008, 1692, 120);
     fullScreenDamage(1920, 1080); fullScreenDamage(1366, 768);
     dynamicResizeRebindsSource();
+    resizeRaceDuringCaptureRebindsImmediately();
     identicalDamageRefines(); invalidSource(1); invalidSource(2);
     restartKeepsSession(); restartAfterFailedStartKeepsSession(); beginSessionWhileFailedThenRestartResumes();
     bufferedDamageDrainedWithoutWake();

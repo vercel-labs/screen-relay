@@ -595,16 +595,21 @@ class MacCapture final : public CaptureSource {
     PixelLock pixelsLock(buffer);
     const auto* pixels = static_cast<const uint8_t*>(CVPixelBufferGetBaseAddress(buffer));
     const size_t stride = CVPixelBufferGetBytesPerRow(buffer);
-    if (!pixels || stride < size_t(width) * 4)
+    if (!pixels || CVPixelBufferGetWidth(buffer) != size_t(width) ||
+        CVPixelBufferGetHeight(buffer) != size_t(height) || stride < size_t(width) * 4)
       throw std::runtime_error("Screen capture returned an invalid image stride");
     if (lastFull) {
       for (int y = 0; y < height; ++y)
         std::memcpy(front.data() + size_t(y) * size_t(width) * 4, pixels + size_t(y) * stride, size_t(width) * 4);
     } else {
-      for (const auto& rect : rects)
+      for (const auto& rect : rects) {
+        if (rect.x < 0 || rect.y < 0 || rect.width <= 0 || rect.height <= 0 ||
+            rect.x > width - rect.width || rect.y > height - rect.height)
+          throw std::runtime_error("Screen capture returned an out-of-bounds damage rect");
         for (int y = rect.y; y < rect.y + rect.height; ++y)
           std::memcpy(front.data() + (size_t(y) * width + rect.x) * 4,
                       pixels + size_t(y) * stride + size_t(rect.x) * 4, size_t(rect.width) * 4);
+      }
     }
     pixelsLock.unlock();
     return {front.data(), width * 4, width, height, PixelFormat::BGRA, 0, 0, nullptr};
@@ -626,7 +631,11 @@ class MacCapture final : public CaptureSource {
   CVPixelBufferRef acquireLatestBuffer() {
     std::lock_guard<std::mutex> lock(state->mutex);
     if (!state->failure.empty()) throw std::runtime_error(state->failure);
+    if (state->resize_epoch != seen_epoch) throw std::runtime_error("Display resized during capture");
     if (!state->latest_buffer) throw std::runtime_error("Screen capture has no frame");
+    if (CVPixelBufferGetWidth(state->latest_buffer) != size_t(width) ||
+        CVPixelBufferGetHeight(state->latest_buffer) != size_t(height))
+      throw std::runtime_error("Display buffer size mismatch during capture");
     return CVPixelBufferRetain(state->latest_buffer);
   }
   std::shared_ptr<SharedCapture> shared;

@@ -476,26 +476,30 @@ struct CaptureEncoder::Impl {
         }
       };
 
+      auto apply_source_change = [&](SourceChange change) {
+        std::vector<EncodeResult> discarded;
+        p->controller.active().flush(discarded);
+        pending_jobs.clear();
+        open_pipeline(change == SourceChange::replace);
+        syncEncoderStats(p->controller);
+        {
+          std::lock_guard<std::mutex> lock(mutex);
+          stream_width = width;
+          stream_height = height;
+          counters.cursor_supported = source->cursorSupported();
+        }
+        dirty = true;
+        force_idr = true;
+        reset_refinement();
+        consecutive_capture_failures = 0;
+        retry_after = Clock::time_point{};
+        if (on_resize) on_resize(width, height);
+      };
+
       while (true) {
         const SourceChange change = source->pollChange();
         if (change != SourceChange::none) {
-          std::vector<EncodeResult> discarded;
-          p->controller.active().flush(discarded);
-          pending_jobs.clear();
-          open_pipeline(change == SourceChange::replace);
-          syncEncoderStats(p->controller);
-          {
-            std::lock_guard<std::mutex> lock(mutex);
-            stream_width = width;
-            stream_height = height;
-            counters.cursor_supported = source->cursorSupported();
-          }
-          dirty = true;
-          force_idr = true;
-          reset_refinement();
-          consecutive_capture_failures = 0;
-          retry_after = Clock::time_point{};
-          if (on_resize) on_resize(width, height);
+          apply_source_change(change);
           continue;
         }
         if (source->drainDamage()) dirty = true;
@@ -679,6 +683,11 @@ struct CaptureEncoder::Impl {
             bucket.spend(int64_t(ns(Clock::now().time_since_epoch())));
             drain_results(false);
           } catch (const std::exception& error) {
+            const SourceChange change = source->pollChange();
+            if (change != SourceChange::none) {
+              apply_source_change(change);
+              continue;
+            }
             std::fprintf(stderr, "capture: %s; retrying with IDR\n", error.what());
             dirty = true;
             force_idr = true;
