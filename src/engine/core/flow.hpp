@@ -309,7 +309,7 @@ struct FlowControl {
         ? sample_last_ack_us - std::min(sample_last_ack_us, sample_first_ack_us) + frameIntervalUs()
         : 0;
     const uint64_t delivery_span = std::max(send_span, ack_span);
-    const uint64_t wall_span = sample_first_ack_us ? now - std::min(now, sample_first_ack_us) : 0;
+    const uint64_t idle_span = sample_last_ack_us ? now - std::min(now, sample_last_ack_us) : 0;
     if (busy && delivery_span >= 500000) goodput_bps = double(sample_bytes) * 8000000.0 / double(delivery_span);
     const Pressure state = networkPressure(now);
     if (frames.size() >= 2 && bytes >= std::min<uint64_t>(target_bitrate / 80, 65536) &&
@@ -332,7 +332,7 @@ struct FlowControl {
       }
       last_increase_us = now;
     }
-    if (delivery_span >= 1000000 || wall_span >= 1000000) {
+    if (delivery_span >= 1000000 || idle_span >= 1000000) {
       sample_start_us = sample_first_ack_us = sample_last_ack_us = sample_bytes = sample_acks = 0;
       sample_app_limited = false;
     }
