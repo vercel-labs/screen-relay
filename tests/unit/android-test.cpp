@@ -18,6 +18,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -28,6 +29,14 @@ namespace {
 void require(bool ok, const char* message) {
   if (!ok) throw std::runtime_error(message);
 }
+
+/// Requires the captured first pixel to be exactly r, g, b, a; a blank capture passes 0, 0, 0, 0.
+void requirePixel(const relay::FrameView& frame, uint8_t r, uint8_t g, uint8_t b, uint8_t a, const char* what) {
+  const uint8_t* d = frame.data;
+  require(d != nullptr && d[0] == b && d[1] == g && d[2] == r && d[3] == a, what);
+}
+
+bool truncateTo(int fd, size_t size) { return ::ftruncate(fd, static_cast<off_t>(size)) == 0; }
 
 struct ScopedEnv {
   std::string name;
@@ -103,6 +112,29 @@ void fillMemfd(int fd, size_t size, uint8_t r, uint8_t g, uint8_t b, uint8_t a) 
   ::munmap(ptr, size);
 }
 
+bool pwriteFill(int fd, size_t size, uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
+  const uint8_t px[4] = {r, g, b, a};
+  std::vector<uint8_t> chunk(65536);
+  for (size_t i = 0; i < chunk.size(); i += 4) std::memcpy(&chunk[i], px, 4);
+  for (size_t off = 0; off < size;) {
+    const ssize_t n = ::pwrite(fd, chunk.data(), size - off < chunk.size() ? size - off : chunk.size(),
+                               static_cast<off_t>(off));
+    if (n < 0 && errno == EINTR) continue;
+    if (n <= 0) return false;
+    off += static_cast<size_t>(n);
+  }
+  return true;
+}
+
+int makeSealableMemfd(size_t size, uint8_t r, uint8_t g, uint8_t b, uint8_t a, int seals) {
+  const int fd = ::memfd_create("android-test-frame", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+  require(fd >= 0, "memfd_create sealable failed");
+  require(::ftruncate(fd, static_cast<off_t>(size)) == 0, "ftruncate sealable failed");
+  fillMemfd(fd, size, r, g, b, a);
+  if (seals != 0) require(::fcntl(fd, F_ADD_SEALS, seals) == 0, "F_ADD_SEALS failed");
+  return fd;
+}
+
 void sendFds(int client, const std::vector<int>& fds) {
   char byte = 'F';
   iovec iov{&byte, 1};
@@ -138,6 +170,42 @@ int listenUnix(const std::string& path) {
   require(::listen(s, 4) == 0, "listen failed");
   return s;
 }
+
+struct CaptureHarness {
+  TempDir root;
+  ScopedEnv size_env{"RELAY_ANDROID_SIZE", "320x240"};
+  std::string sock_path = root.path + "/hwcomposer.sock";
+  ScopedEnv sock_env{"RELAY_ANDROID_SOCK", sock_path};
+  int srv = listenUnix(sock_path);
+  size_t raw_sz = 320u * 240u * 4u;
+  std::unique_ptr<relay::CaptureSource> source;
+  int client = -1;
+
+  CaptureHarness() {
+    relay::NativeOptions options;
+    require(relay::android::initializeNativeBackend(options), "init failed");
+    source = relay::android::makeCaptureSource();
+    pollfd apfd{srv, POLLIN, 0};
+    require(::poll(&apfd, 1, 2000) > 0, "capture source did not connect");
+    client = ::accept(srv, nullptr, nullptr);
+    require(client >= 0, "accept failed");
+  }
+
+  ~CaptureHarness() {
+    source.reset();
+    ::close(client);
+    ::close(srv);
+  }
+
+  void present(int fd) { sendFds(client, {fd}); require(waitAck(client), "no ack for a presented frame"); }
+
+  /// Presents fd, waits delay_ms for the worker copy or the settle path, and returns the captured frame.
+  relay::FrameView presentAndCapture(int fd, int delay_ms) {
+    present(fd);
+    std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms));
+    return source->capture();
+  }
+};
 
 void testConfiguredSize() {
   {
@@ -725,6 +793,89 @@ void testCaptureRoundtripExtraFdsAndReusedMemfd() {
   ::close(srv);
 }
 
+void testTruncatedFrameBeforeSettle() {
+  for (const double kept : {0.0, 0.5}) {
+    CaptureHarness h;
+    const int mfd = makeMemfd(h.raw_sz, 0x11, 0x22, 0x33, 0xFF);
+    h.present(mfd);
+    require(truncateTo(mfd, static_cast<size_t>(h.raw_sz * kept)), "truncating the frame failed");
+    requirePixel(h.source->capture(), 0, 0, 0, 0, "a truncated frame must not publish producer bytes");
+    requirePixel(h.presentAndCapture(mfd, 0), 0, 0, 0, 0, "a re-presented truncated frame must not publish bytes");
+    require(truncateTo(mfd, h.raw_sz), "regrowing the frame failed");
+    fillMemfd(mfd, h.raw_sz, 0x40, 0x50, 0x60, 0xFF);
+    requirePixel(h.presentAndCapture(mfd, 50), 0x40, 0x50, 0x60, 0xFF, "capture must resume once the frame is evicted");
+    ::close(mfd);
+  }
+}
+
+void testUnsealedBuffers() {
+  CaptureHarness h;
+  const int a = makeMemfd(h.raw_sz, 0x11, 0x22, 0x33, 0xFF);
+  const int b = makeMemfd(h.raw_sz, 0xAA, 0xBB, 0xCC, 0xFF);
+  h.present(a);
+  requirePixel(h.presentAndCapture(b, 0), 0x11, 0x22, 0x33, 0xFF, "distinct buffers must publish the previous frame");
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  requirePixel(h.source->capture(), 0xAA, 0xBB, 0xCC, 0xFF, "the newest unsealed buffer must settle on its own");
+  h.present(a);
+  require(truncateTo(a, 0), "truncating the previous buffer failed");
+  requirePixel(h.presentAndCapture(b, 50), 0xAA, 0xBB, 0xCC, 0xFF, "serve the newest frame after a truncated prev buffer");
+  fillMemfd(b, h.raw_sz, 0x01, 0x02, 0x03, 0xFF);
+  requirePixel(h.presentAndCapture(b, 50), 0x01, 0x02, 0x03, 0xFF, "the same-buffer path after a truncated buffer");
+  ::close(a);
+  ::close(b);
+}
+
+void testConcurrentTruncationSurvives() {
+  CaptureHarness h;
+  const int mfd = makeMemfd(h.raw_sz, 0x10, 0x20, 0x30, 0xFF);
+  h.presentAndCapture(mfd, 0);
+  std::atomic<bool> stop{false};
+  std::thread truncator([&] {
+    while (!stop.load()) {
+      (void)truncateTo(mfd, 0);
+      (void)truncateTo(mfd, h.raw_sz);
+    }
+  });
+  for (int i = 0; i < 30; ++i) {
+    (void)pwriteFill(mfd, h.raw_sz, static_cast<uint8_t>(i * 3), 0x40, 0x80, 0xFF);
+    require(h.presentAndCapture(mfd, 0).data != nullptr, "capture must stay alive while the producer truncates");
+  }
+  stop.store(true);
+  truncator.join();
+  require(truncateTo(mfd, h.raw_sz), "restoring the memfd size failed");
+  fillMemfd(mfd, h.raw_sz, 0x21, 0x43, 0x65, 0xFF);
+  requirePixel(h.presentAndCapture(mfd, 50), 0x21, 0x43, 0x65, 0xFF, "capture must resume once truncation stops");
+  ::close(mfd);
+}
+
+void testSealedMemfds() {
+  {
+    CaptureHarness h;
+    const int mfd = makeSealableMemfd(h.raw_sz, 0x12, 0x34, 0x56, 0xFF, F_SEAL_SHRINK);
+    require(!truncateTo(mfd, 0), "F_SEAL_SHRINK must refuse truncation");
+    h.present(mfd);
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    require(h.source->drainDamage(), "a shrink-sealed present must report damage");
+    const auto frame = h.source->capture();
+    requirePixel(frame, 0x12, 0x34, 0x56, 0xFF, "shrink-sealed frame first pixel mismatch");
+    require(std::memcmp(frame.data + h.raw_sz - 4, "\x56\x34\x12\xFF", 4) == 0, "shrink-sealed last pixel mismatch");
+    fillMemfd(mfd, h.raw_sz, 0x98, 0x76, 0x54, 0xFF);
+    requirePixel(h.presentAndCapture(mfd, 50), 0x98, 0x76, 0x54, 0xFF, "the mapped shrink-sealed frame must track writes");
+    ::close(mfd);
+  }
+  {
+    CaptureHarness h;
+    const int mfd = makeSealableMemfd(h.raw_sz, 0x11, 0x22, 0x33, 0xFF, F_SEAL_GROW);
+    h.present(mfd);
+    require(truncateTo(mfd, 0), "a grow-only sealed memfd must still be truncatable");
+    requirePixel(h.source->capture(), 0, 0, 0, 0, "a grow-only sealed truncated frame must not publish bytes");
+    const int fresh = makeMemfd(h.raw_sz, 0x0A, 0x0B, 0x0C, 0xFF);
+    requirePixel(h.presentAndCapture(fresh, 50), 0x0A, 0x0B, 0x0C, 0xFF, "capture must resume after a grow-only truncation");
+    ::close(mfd);
+    ::close(fresh);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -736,6 +887,10 @@ int main() {
   testCaptureNoProducerAndFps();
   testCaptureSocketSecurity();
   testCaptureRoundtripExtraFdsAndReusedMemfd();
+  testTruncatedFrameBeforeSettle();
+  testUnsealedBuffers();
+  testConcurrentTruncationSurvives();
+  testSealedMemfds();
   std::puts("android-test ok");
   return 0;
 }
