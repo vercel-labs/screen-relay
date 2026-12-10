@@ -38,6 +38,7 @@ int main(int argc, char** argv) {
   relay::NativeOptions native;
   native.output = config.output;
   native.fps = config.fps;
+  native.stream_scale = config.stream_scale;
   native.virtual_display = config.virtual_display;
   native.virtual_spec.width = int(config.virtual_width);
   native.virtual_spec.height = int(config.virtual_height);

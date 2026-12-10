@@ -11,6 +11,7 @@ namespace windows {
 namespace {
 std::string chosen;
 unsigned target_fps = 60;
+double target_scale = 1.0;
 std::string narrow(const wchar_t* text) {
   std::string out;
   for (; *text; ++text) out += *text < 128 ? char(*text) : '?';
@@ -18,7 +19,9 @@ std::string narrow(const wchar_t* text) {
 }
 }
 int Output::level() const {
-  const SurfacePlan plan = planSurface(width(), height(), SurfaceBudget::forFps(target_fps), SurfaceScaleMode::power_of_two);
+  const SurfacePlan plan = planSurface(width(), height(), SurfaceBudget::forFps(target_fps),
+                                       SurfaceScaleMode::power_of_two, target_scale);
+  if (!plan.ok() && target_scale < 1.0) throw std::runtime_error(surfacePlanError(width(), height(), target_fps, target_scale));
   return plan.ok() ? int(plan.shift) : 0;
 }
 void check(HRESULT result, const char* action) {
@@ -59,6 +62,7 @@ bool initializeNativeBackend(NativeOptions& options) {
   std::call_once(once, [&] {
     chosen = options.output;
     target_fps = options.fps ? options.fps : 60u;
+    target_scale = options.stream_scale;
     initialized = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) ||
                   GetLastError() == ERROR_ACCESS_DENIED;
   });

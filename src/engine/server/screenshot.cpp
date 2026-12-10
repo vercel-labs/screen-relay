@@ -21,8 +21,8 @@ struct Resources {
   std::unique_ptr<CaptureSource> source;
   int width = 0, height = 0;
 
-  void init(const Backend& backend, unsigned fps) {
-    source = fitCaptureSourceToBudget(backend.capture(), fps);
+  void init(const Backend& backend, unsigned fps, double stream_scale) {
+    source = fitCaptureSourceToBudget(backend.capture(), fps, stream_scale);
     const auto dimensions = source->dimensions();
     width = dimensions.first;
     height = dimensions.second;
@@ -96,6 +96,7 @@ void Screenshot::run(lws_context* context) {
   auto* server = static_cast<Server*>(lws_context_user(context));
   const auto& backend = backendFor(server->config.backend);
   const unsigned fps = server->config.fps;
+  const double stream_scale = server->config.stream_scale;
   std::unique_ptr<Resources> resources;
   for (;;) {
     CropRect rect;
@@ -112,7 +113,7 @@ void Screenshot::run(lws_context* context) {
       if (resources && resources->stale()) resources.reset();
       if (!resources) {
         resources = std::make_unique<Resources>();
-        resources->init(backend, fps);
+        resources->init(backend, fps, stream_scale);
       }
       result = resources->capture(rect);
     } catch (const std::exception& failure) {

@@ -3,6 +3,8 @@
 #include "core/virtual-display-spec.hpp"
 #include <algorithm>
 #include <charconv>
+#include <cmath>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -425,6 +427,14 @@ bool parseConfig(int argc, char** argv, Config& config) {
       throw std::runtime_error("Bitrate must be an integer from 250000 to 100000000 bits per second");
     return value;
   };
+  const auto scale = [](const std::string& text) {
+    const char* begin = text.c_str();
+    char* end = nullptr;
+    const double value = std::strtod(begin, &end);
+    if (end == begin || *end != '\0' || !std::isfinite(value) || value < 0.1 || value > 1.0)
+      throw std::runtime_error("Stream scale must be a number from 0.1 to 1.0");
+    return value;
+  };
   const auto choice = [](const std::string& option, const std::string& value, const char* enabled, const char* disabled) {
     if (value == enabled) return true;
     if (value == disabled) return false;
@@ -441,12 +451,15 @@ bool parseConfig(int argc, char** argv, Config& config) {
                    "  [--audio-background continue|pause] [--echo-cancellation on|off]\n"
                    "  [--noise-suppression on|off] [--auto-gain-control on|off]\n"
                    "  [--fps N] [--bitrate-min BPS] [--bitrate-start BPS] [--bitrate-max BPS]\n"
+                   "  [--stream-scale FACTOR]\n"
                    "  [--token-file FILE [--public-origin https://HOST[:PORT]]\n"
                    "    [--allow-origin ORIGIN[,...]]]\n"
                    "  [--tls-cert FILE --tls-key FILE | --behind-tls-proxy]\n"
                    "  [--insecure-local: unauthenticated, isolated development network only]\n"
                    "FPS is 10 to 240; bitrates are 250000 to 100000000 bits per second with\n"
-                   "min <= start <= max. Non-loopback --bind needs --token-file;\n"
+                   "min <= start <= max. STREAM-SCALE is 0.1 to 1.0 and shrinks the streamed\n"
+                   "surface inside the H.264 level 5.2 budget.\n"
+                   "Non-loopback --bind needs --token-file;\n"
                    "--public-origin also needs TLS or --behind-tls-proxy.\n"
                    "A browser request must come from the public origin, or from a loopback origin\n"
                    "when there is none, unless --allow-origin lists its exact origin. Each allowed\n"
@@ -460,7 +473,7 @@ bool parseConfig(int argc, char** argv, Config& config) {
                    "suppression and auto gain control on; --audio-attached marks a session attached to an\n"
                    "existing desktop.\n"
                    "Attach to DISPLAY using the caller's XAUTHORITY. Defaults: 127.0.0.1:8080, 60 fps,\n"
-                   "encoder auto, 1000000/8000000/40000000 bps.\n"
+                   "encoder auto, 1000000/8000000/40000000 bps, stream scale 1.\n"
                    << "Compiled backends: " << backendNames() << '\n';
       return false;
     }
@@ -522,7 +535,8 @@ bool parseConfig(int argc, char** argv, Config& config) {
       if (!unsignedNumber(value, fps) || fps < min_fps || fps > max_fps)
         throw std::runtime_error("FPS must be an integer from 10 to 240");
       config.fps = unsigned(fps);
-    } else if (option == "--bitrate-min") config.bitrate_min = bitrate(value);
+    } else if (option == "--stream-scale") config.stream_scale = scale(value);
+    else if (option == "--bitrate-min") config.bitrate_min = bitrate(value);
     else if (option == "--bitrate-start") config.bitrate_start = bitrate(value);
     else if (option == "--bitrate-max") config.bitrate_max = bitrate(value);
     else if (option == "--viewer-dir") config.viewer = value;

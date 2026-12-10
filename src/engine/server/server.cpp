@@ -74,7 +74,8 @@ std::optional<FlowControl::TransportSample> streamTransportSample(lws* wsi, size
 }  // namespace
 Server::Server(Config settings)
     : config(std::move(settings)),
-      hub(CaptureSettings{config.fps, config.bitrate_min, config.bitrate_start, config.bitrate_max, config.encoder},
+      hub(CaptureSettings{config.fps, config.bitrate_min, config.bitrate_start, config.bitrate_max, config.encoder,
+                          config.stream_scale},
           backendFor(config.backend).capture,
           [w = wake] { w->cancel(); }) {
   hub.setAudioPolicy(config.audio_policy);
