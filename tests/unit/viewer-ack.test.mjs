@@ -1219,8 +1219,8 @@ test('a copy after window blur can sync the same remote text again', async () =>
 
 const clipboardLinks = [
   ['a view-only owner', {}, true],
-  ['a watch link', { hash: '#scope=watch' }, false],
-  ['a control link', { hash: '#scope=control' }, false],
+  ['a watch link', { hash: `#token=${'a'.repeat(64)}&scope=watch` }, false],
+  ['a control link', { hash: `#token=${'b'.repeat(64)}&scope=control` }, false],
 ];
 for (const [link, options, viewing] of clipboardLinks) {
   test(`${link} ignores clipboard notices and never touches the host clipboard`, async () => {
