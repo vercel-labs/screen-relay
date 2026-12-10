@@ -25,13 +25,15 @@ namespace relay {
 
 struct HttpResponse {
   unsigned char body[4096], input[max_input_batch * 16];
-  size_t length, input_length, input_expected;
+  uint8_t auth_buf[auth_frame_size];
+  char peer_ip[64];
+  size_t length, input_length, input_expected, auth_len;
   std::vector<uint8_t>* image;
   std::string* upload;
   size_t offset;
   Target target;
   uint64_t upload_expected, grant_id, auth_epoch, rtc_session_id;
-  bool image_headers, input_reply, input_headers, clip_request, closing, rtc_offer, guest;
+  bool image_headers, input_reply, input_headers, clip_request, closing, rtc_offer, guest, awaiting_auth, origin_allowed, local_preauth, admin_only, saw_first_message;
   unsigned reply_status, image_status;
   const char* image_type;
 };
@@ -75,6 +77,7 @@ struct Server {
   lws* control = nullptr;
   /** Sockets scheduled to close with a status code on their next timer callback. */
   std::set<lws*> closing;
+  PreauthQueue preauth;
   Screenshot screenshot;
   lws* screenshot_client = nullptr;
   ClipboardWorker clipboard;
@@ -145,6 +148,8 @@ struct Server {
   void assignRtcInput();
 #endif
   int startStream(lws* wsi, const Target& target, const ConnectionPlan& plan);
+  /** Admits an authenticated WebSocket to /control or a stream slot. */
+  int admitConnection(lws* wsi, const HttpResponse* response);
   /** Whether sub currently owns the desktop input. */
   bool ownsInput(const std::shared_ptr<StreamHub::Subscriber>& sub) const;
   /** The id of the subscriber that owns input right now, 0 when none does. */

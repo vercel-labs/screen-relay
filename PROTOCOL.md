@@ -61,9 +61,9 @@ The engine admits up to four `/stream` connections, with one input owner at a ti
 | `/stream?view=1&audio=pcm&video=0` | Opens if a viewer slot is available. No change to input ownership. |
 | `/control` | Opens and owns input if input has no owner. Otherwise it opens and closes with code 4003 and reason `busy`. |
 
-Adding `clipboard=1` to a supported stream URL does not change these rules. A refused `/stream` connection fails its WebSocket handshake, except an audio-control socket, which opens and closes with code 4003 and reason `busy` when input has another owner. A refused `/control` connection also opens and closes with code 4003 and reason `busy`, so a client can tell it apart from an unreachable engine. Held keys and buttons are released when a connection loses input. A browser that loses input to a takeover reconnects with `?view=1`.
+Adding `clipboard=1` to a supported stream URL does not change these rules. A claiming `/stream` (including `/stream?audio=pcm&video=0`) refused because input has another owner opens and closes with code 4003 and reason `busy`. A `/stream` refused because all viewer slots are occupied fails its WebSocket handshake on a tokenless session, and closes after authentication with code 1013 and reason `full` on a token-protected session. A refused `/control` connection opens and closes with code 4003 and reason `busy`, so a client can tell it apart from an unreachable engine. Held keys and buttons are released when a connection loses input. A browser that loses input to a takeover reconnects with `?view=1`.
 
-When the session has a token, offer both `nsl1` and `bearer.TOKEN` as subprotocols; the server selects `nsl1`. Do not put the token in a request URL.
+When the session or a grant supplies a token, open the WebSocket with the `nsl1` subprotocol only, then send a type 12 authentication message as the first binary message. Do not put the token in a request URL or in a subprotocol. A connection that needs a token and does not send a valid one closes with code `1008`; the reason is `unauthorized` when the engine rejects the token, `forbidden` when the origin or scope is not allowed, and `grant ended` or `token rotated` when the credential stops being valid.
 
 ### Grants
 
@@ -91,7 +91,7 @@ Manage active grants with the host token:
 
 The engine keeps at most 32 active grants in memory and returns HTTP 503 `grant_limit` when full, HTTP 400 `invalid_ttl` when `ttl` is out of range, HTTP 400 `invalid_label` for an invalid label, or HTTP 400 `invalid_query` for an unknown or oversized query parameter. A live WebSocket closed because its grant ended receives close code `1008` with reason `grant ended`.
 
-When a session has a token, the engine also listens on a loopback-only `127.0.0.1` admin port (printed as `admin_port` in startup JSON) that serves `/token`, `/grants`, `/grants/*`, `/health`, and `/capabilities` and refuses WebSocket upgrades. Send `POST /token` (with optional `?revoke_grants=1`) on that loopback admin port with the current host token after atomically replacing `--token-file` to rotate the host token live, revoke `owner` (or all) grants, and close existing master-token connections with close code `1008` and reason `token rotated`.
+When a session has a token, the engine also listens on a loopback-only `127.0.0.1` admin port (printed as `admin_port` in startup JSON) that serves `/token`, `/grants`, `/grants/*`, `/health`, and `/capabilities`, and accepts host-token WebSocket upgrades with reserved local pre-auth capacity (rejecting grant WebSockets and other HTTP endpoints). Send `POST /token` (with optional `?revoke_grants=1`) on that loopback admin port with the current host token after atomically replacing `--token-file` to rotate the host token live, revoke `owner` (or all) grants, and close existing master-token connections with close code `1008` and reason `token rotated`.
 
 ### Messages
 
@@ -103,7 +103,7 @@ Every message starts with this 20-byte header.
 | 4 | 1 byte | Version: `1`. |
 | 5 | 1 byte | Message type from the table below. |
 | 6 | 2 bytes | Flags: zero except bit 0, which marks a keyframe on a video frame and PCM16 on an audio message. |
-| 8 | 4 bytes | Nonzero generation, incremented for each connection. |
+| 8 | 4 bytes | Nonzero generation, incremented for each connection. Zero on the type 12 authentication message. |
 | 12 | 4 bytes | Sequence; meaning depends on message type. |
 | 16 | 4 bytes | Payload length in bytes. |
 
@@ -120,6 +120,7 @@ Every message starts with this 20-byte header.
 | 9 | An audio `/stream` to server | Microphone audio. Sequence starts at 1 and increases; the server accepts any value. Payload is one mono Opus packet or mono 48 kHz s16le PCM, at most 3840 bytes (40 ms of PCM). Header flags bit 0 set means PCM16, and clear means Opus. The server drops it unless the socket owns input, and closes the socket when the payload is larger than 3840 bytes or a PCM payload has an odd length. |
 | 10 | Server to an audio `/stream` | Audio state. Flags and sequence are zero. Payload is 3 bytes: one byte of state bits, then a 2-byte unsigned big-endian revision. The revision is one counter for the whole session, shared with WebRTC viewers; it starts at 1, increases when the state changes, and skips 0 when it wraps. Every message carries the complete state. The server sends it first on every audio socket. |
 | 11 | An audio `/stream` to server | Track mask. Flags and sequence are zero. Payload is 1 byte. |
+| 12 | Client to server, first binary message on an authenticated WebSocket | Authentication. Flags, generation, and sequence are zero. Payload is the 32 raw bytes decoded from the 64 lowercase hexadecimal characters of the session or grant token. Send it once, before any other message. |
 
 Types 8 through 11 exist only on `/stream` sockets opened with `audio=1` or `audio=pcm`. A `/stream` socket without `audio=` and every `/control` socket never receive them, and their inbound messages stay limited to 36 bytes. An audio socket accepts inbound messages up to 3860 bytes, the header plus the largest microphone payload. A client waits for type 10 before it sends type 9 or type 11.
 

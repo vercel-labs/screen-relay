@@ -200,7 +200,7 @@ size_t inboundLimit(AudioFormat audio) {
 OpenOutcome openOutcome(const Target& target, bool planOpen, bool inputHeld) {
   if (planOpen) return OpenOutcome::accept;
   if (target.socket == Socket::control) return OpenOutcome::busy;
-  if (target.socket == Socket::stream && target.audio != AudioFormat::none && inputHeld) return OpenOutcome::busy;
+  if (target.socket == Socket::stream && inputHeld) return OpenOutcome::busy;
   return OpenOutcome::reject;
 }
 bool trackMask(uint8_t byte, TrackMask& out) {
@@ -209,6 +209,69 @@ bool trackMask(uint8_t byte, TrackMask& out) {
   out.video = (byte & track_video) != 0;
   out.audio = (byte & track_audio) != 0;
   out.release_input = (byte & track_release_input) != 0;
+  return true;
+}
+namespace {
+constexpr size_t max_pending_auth = 64;
+constexpr size_t max_pending_auth_per_peer = 4;
+constexpr size_t max_pending_auth_local = 16;
+}
+bool PreauthQueue::canAdmit(const std::string& peer, bool local_listener, bool proxy) const {
+  if (local_listener) return local_ < max_pending_auth_local;
+  if (!proxy) {
+    const auto it = by_peer_.find(peer);
+    if (it != by_peer_.end() && it->second >= max_pending_auth_per_peer) return false;
+  }
+  return true;
+}
+bool PreauthQueue::admit(void* key, const std::string& peer, bool local_listener, bool proxy, void*& evicted) {
+  evicted = nullptr;
+  if (!canAdmit(peer, local_listener, proxy)) return false;
+  if (!local_listener && external_order_.size() >= max_pending_auth) {
+    void* oldest = external_order_.front();
+    release(oldest);
+    evicted = oldest;
+  }
+  entries_[key] = Entry{peer, local_listener};
+  if (local_listener) {
+    ++local_;
+  } else {
+    external_order_.push_back(key);
+    ++by_peer_[peer];
+  }
+  return true;
+}
+bool PreauthQueue::release(void* key) {
+  const auto it = entries_.find(key);
+  if (it == entries_.end()) return false;
+  const Entry entry = std::move(it->second);
+  entries_.erase(it);
+  if (entry.local) {
+    if (local_) --local_;
+  } else {
+    const auto order = std::find(external_order_.begin(), external_order_.end(), key);
+    if (order != external_order_.end()) external_order_.erase(order);
+    const auto count = by_peer_.find(entry.peer);
+    if (count != by_peer_.end()) {
+      if (count->second <= 1) by_peer_.erase(count);
+      else --count->second;
+    }
+  }
+  return true;
+}
+bool parseAuthToken(const uint8_t* data, size_t size, std::string& hex_token) {
+  if (!data || size != auth_frame_size || std::memcmp(data, "NSL1", 4) ||
+      data[4] != 1 || data[5] != message_auth || u16(data + 6) != 0 ||
+      u32(data + 8) != 0 || u32(data + 12) != 0 || u32(data + 16) != 32) {
+    return false;
+  }
+  static const char digits[] = "0123456789abcdef";
+  hex_token.clear();
+  hex_token.reserve(64);
+  for (size_t i = 0; i < 32; ++i) {
+    hex_token += digits[data[20 + i] >> 4];
+    hex_token += digits[data[20 + i] & 15];
+  }
   return true;
 }
 bool audioMessage(std::vector<uint8_t>& out, size_t pre, uint32_t generation, uint32_t sequence, AudioFormat format,

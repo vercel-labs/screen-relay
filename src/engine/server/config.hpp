@@ -33,7 +33,7 @@ bool parseIceServer(const std::string& spec, IceServer& out);
 bool parseConfig(int argc, char** argv, Config& config);
 bool secretEqual(const std::string& a, const std::string& b);
 std::string header(lws* wsi, lws_token_indexes token);
-bool authenticated(const Config& config, lws* wsi, bool websocket = false);
+bool authenticated(const Config& config, lws* wsi);
 /** Validates permissions and reads a 64-character lowercase hex token from path. */
 bool readTokenFile(const std::string& path, std::string& token, std::string* error = nullptr);
 /** True for an optional grant label up to 32 safe ASCII characters. */
@@ -91,7 +91,6 @@ class Grants {
 
 /** Fills out with bytes from the OS CSPRNG rather than lws_get_random. */
 bool secureRandom(unsigned char* out, size_t size);
-std::string websocketBearer(lws* wsi);
 bool loopbackOrigin(const std::string& origin);
 /** Whether the Host names this session: a loopback host, or the --public authority. */
 bool localHost(const Config& config, lws* wsi);
