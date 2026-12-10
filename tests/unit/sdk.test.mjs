@@ -23,6 +23,77 @@ test('HTTP status paths request engine metrics', async () => {
   }
 });
 
+test('SDK grants create, list, and revoke call the documented endpoints', async () => {
+  const requests = [];
+  const ticket = 'ab'.repeat(32);
+  const server = createServer(async (request, response) => {
+    for await (const chunk of request);
+    requests.push({ method: request.method, url: request.url, authorization: request.headers.authorization });
+    response.setHeader('content-type', 'application/json');
+    const parsed = new URL(request.url, 'http://relay.test');
+    if (request.method === 'POST' && parsed.pathname.startsWith('/grants/')) {
+      const scope = parsed.pathname.split('/').pop();
+      const label = parsed.searchParams.get('label');
+      if (label === 'full') {
+        response.statusCode = 503;
+        return response.end(JSON.stringify({ error: 'grant_limit' }));
+      }
+      return response.end(JSON.stringify({ id: scope === 'owner' ? '3' : scope === 'control' ? '2' : '1', scope, ticket,
+        ticket_expires_in: 600, expires_in: scope === 'owner' ? 43200 : 3600, ...(label ? { label } : {}) }));
+    }
+    if (request.method === 'GET' && parsed.pathname === '/grants') {
+      return response.end(JSON.stringify({ grants: [{ id: '1', scope: 'watch', expires_in: 600, redeemed: false, label: 'alice' }] }));
+    }
+    if (request.method === 'DELETE' && parsed.pathname === '/grants') return response.end(JSON.stringify({ revoked: 4 }));
+    if (request.method === 'DELETE' && parsed.pathname.startsWith('/grants/')) return response.end(JSON.stringify({ revoked: 1 }));
+    response.statusCode = 404;
+    response.end('{}');
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  try {
+    const token = 'cd'.repeat(32);
+    const client = createClient({ url: `http://127.0.0.1:${server.address().port}`, token });
+    assert.deepEqual(await client.grants.create('watch', { ttl: 600, label: 'alice' }), {
+      id: '1', scope: 'watch', ticket, ticket_expires_in: 600, expires_in: 3600, label: 'alice',
+    });
+    assert.equal((await client.grants.create('control')).scope, 'control');
+    assert.equal((await client.grants.create('owner')).expires_in, 43200);
+    await assert.rejects(() => client.grants.create('watch', { label: 'full' }), {
+      reason: 'busy',
+      message: 'The engine already has the maximum number of active grants.',
+    });
+    assert.deepEqual(await client.grants.list(), [{ id: '1', scope: 'watch', expires_in: 600, redeemed: false, label: 'alice' }]);
+    await client.grants.revoke('2');
+    assert.equal(await client.grants.revokeAll(), 4);
+    assert.deepEqual(requests.map(({ method, url, authorization }) => [method, url, authorization]), [
+      ['POST', '/grants/watch?ttl=600&label=alice', `Bearer ${token}`],
+      ['POST', '/grants/control', `Bearer ${token}`],
+      ['POST', '/grants/owner', `Bearer ${token}`],
+      ['POST', '/grants/watch?label=full', `Bearer ${token}`],
+      ['GET', '/grants', `Bearer ${token}`],
+      ['DELETE', '/grants/2', `Bearer ${token}`],
+      ['DELETE', '/grants', `Bearer ${token}`],
+    ]);
+  } finally {
+    server.closeAllConnections();
+    server.close();
+    await once(server, 'close');
+  }
+});
+
+test('SDK grants validate scope, ttl, label, and grant id before sending', async () => {
+  const client = createClient({ url: 'http://127.0.0.1:1', token: 'ef'.repeat(32) });
+  await assert.rejects(client.grants.create('admin'), { code: 'INVALID_ARGUMENT', reason: 'invalid_input' });
+  for (const [scope, ttl] of [['watch', 0], ['watch', 3601], ['control', 3601], ['owner', 43201]]) {
+    await assert.rejects(client.grants.create(scope, { ttl }), { code: 'INVALID_ARGUMENT', reason: 'invalid_input' });
+  }
+  for (const label of ['bad/name', 'a'.repeat(33), '']) {
+    await assert.rejects(client.grants.create('watch', { label }), { code: 'INVALID_ARGUMENT', reason: 'invalid_input' });
+  }
+  for (const id of ['0', 'abc', '01', '']) await assert.rejects(client.grants.revoke(id), { code: 'INVALID_ARGUMENT', reason: 'invalid_input' });
+});
+
 test('HTTP input batches events and validates before sending', async () => {
   const received = [];
   const server = createServer(async (request, response) => {

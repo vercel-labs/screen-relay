@@ -483,9 +483,17 @@ export class Session {
     await this.waitReady(engineChild.pid!, { url: localUrl, token, certificate: this.data.tlsCert, connect: connectHost(bind) }, desktop);
     this.save({ state: 'ready', ready: Date.now() / 1000 });
     const url = this.data.url as string;
+    let viewerUrl = url;
+    if (token && !this.args['no-link']) {
+      const client = createClient({
+        url: localUrl, token, certificate: this.data.tlsCert ?? undefined, connect: connectHost(bind) ?? undefined, timeout: 5000, signal: this.args.signal,
+      });
+      const issued = await client.grants.create('owner');
+      viewerUrl = `${url}/#join=${issued.ticket}`;
+    }
     return {
-      ready: true, name: this.args.name, url, viewer: token ? `${url}/#token=${token}` : url,
-      token, display: this.env.DISPLAY, ...(backend === 'wayland' ? { waylandDisplay: this.env.WAYLAND_DISPLAY } : {}), xauthority: this.env.XAUTHORITY ?? null, logs: this.dir,
+      ready: true, name: this.args.name, url, viewer: viewerUrl,
+      display: this.env.DISPLAY, ...(backend === 'wayland' ? { waylandDisplay: this.env.WAYLAND_DISPLAY } : {}), xauthority: this.env.XAUTHORITY ?? null, logs: this.dir,
       pid: process.pid, enginePid: engineChild.pid, bind, port: this.args.port, public: Boolean(this.args.public),
       resolution: this.data.resolution, fps: this.args.fps,
     };
@@ -497,6 +505,9 @@ export class Session {
       try {
         const message = JSON.parse(line);
         if (message.ready === true && message.pid === pid) {
+          if (typeof message.admin_port === 'number' && message.admin_port > 0) {
+            this.save({ adminPort: message.admin_port });
+          }
           const client = createClient({
             url: where.url, token: where.token ?? undefined, certificate: where.certificate ?? undefined, connect: where.connect ?? undefined, timeout: 3000, signal: this.args.signal,
           });

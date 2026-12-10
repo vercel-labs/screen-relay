@@ -1,7 +1,7 @@
-import { cmdAudio, cmdClick, cmdClipboard, cmdInput, cmdKey, cmdMove, cmdScreenshot, cmdScroll, cmdType, parseDuration } from './client.js';
+import { cmdAudio, cmdClick, cmdClipboard, cmdGrants, cmdInput, cmdKey, cmdLink, cmdMove, cmdRevoke, cmdScreenshot, cmdScroll, cmdShare, cmdType, parseDuration, parseTtl } from './client.js';
 import { BACKENDS, allowedOrigins, encoderName, iceServerHasCredentials, iceServerSpec } from './config.js';
 import { cmdDoctor } from './host/doctor.js';
-import { cmdDown, cmdLogs, cmdRun, cmdStatus, cmdUp, COMPONENTS } from './host/session_commands.js';
+import { cmdDown, cmdLogs, cmdRotate, cmdRun, cmdStatus, cmdUp, COMPONENTS } from './host/session_commands.js';
 import { cmdInstall } from './host/setup.js';
 import { Failure } from './output.js';
 import { cmdSkills, unknownAction } from './skills.js';
@@ -95,6 +95,7 @@ export const commands: Record<string, Command> = {
       { name: 'tls-cert', type: 'string', valueHint: '<FILE>', summary: 'Serve TLS with this certificate', environment: 'SCREEN_RELAY_TLS_CERT' },
       { name: 'tls-key', type: 'string', valueHint: '<FILE>', summary: 'Read the TLS private key', environment: 'SCREEN_RELAY_TLS_KEY' },
       { name: 'bind', type: 'string', valueHint: '<ADDRESS>', summary: 'Listen on this address', environment: 'SCREEN_RELAY_BIND', default: '127.0.0.1', deferredDefault: true },
+      { name: 'no-link', type: 'boolean', summary: 'Do not mint a one-time viewer link on startup', default: false },
       { ...timeout, default: 30 },
       yes,
     ],
@@ -120,6 +121,74 @@ export const commands: Record<string, Command> = {
   },
   down: { summary: 'Stop a session', group: 'Session', runsOn: 'vm', arguments: [], options: [], examples: example('Stop the default session', 'screen-relay down'), notes: ['Safe to repeat.'], resultSchema: { session: 'object', outcome: ['stopped', 'unchanged'] }, run: cmdDown },
   status: { summary: 'Show the session or remote engine state', group: 'Session', runsOn: 'client', arguments: [], options: [...client, { name: 'show-token', type: 'boolean', summary: 'Include the session token' }], examples: example('Inspect the default session', 'screen-relay status'), notes: [], resultSchema: { session: 'object' }, run: cmdStatus },
+  link: {
+    summary: 'Mint a one-time owner viewer link', group: 'Session', runsOn: 'client', arguments: [],
+    options: [
+      ...client,
+      { name: 'ttl', type: 'string', valueHint: '<DURATION>', summary: 'Session lifetime, up to 12h (default 12h)', validate: (value) => parseTtl(value, 43200) !== undefined },
+      { name: 'label', type: 'string', valueHint: '<NAME>', summary: 'Label for this link in grant listings', validate: (value) => /^[A-Za-z0-9._-]{1,32}$/.test(String(value)) },
+    ],
+    examples: [
+      { description: 'Mint a fresh owner link', command: 'screen-relay link' },
+      { description: 'Mint a 1-hour owner link', command: 'screen-relay link --ttl 1h' },
+    ],
+    notes: ['The #join= ticket can be redeemed once within 10 minutes (or the session TTL if shorter).', 'Owner viewer links allow viewing, control, and clipboard sync, but cannot manage grants or rotate the host token.'],
+    resultSchema: { grant: { id: 'string', scope: 'string', viewer: 'string', ticket_expires_in: 'number', expires_in: 'number' }, outcome: 'created' },
+    run: cmdLink,
+  },
+  share: {
+    summary: 'Mint a one-time guest viewer link (read-only by default)', group: 'Session', runsOn: 'client', arguments: [],
+    options: [
+      ...client,
+      { name: 'control', type: 'boolean', summary: 'Allow keyboard, pointer, and microphone control', default: false },
+      { name: 'ttl', type: 'string', valueHint: '<DURATION>', summary: 'Session lifetime, up to 1h (default 10m)', validate: (value) => parseTtl(value, 3600) !== undefined },
+      { name: 'label', type: 'string', valueHint: '<NAME>', summary: 'Label for this link in grant listings', validate: (value) => /^[A-Za-z0-9._-]{1,32}$/.test(String(value)) },
+    ],
+    examples: [
+      { description: 'Mint a read-only link', command: 'screen-relay share --label alice' },
+      { description: 'Mint a 15-minute control link', command: 'screen-relay share --control --ttl 15m --label bob' },
+    ],
+    notes: ['Defaults to watch scope (view-only, no clipboard sync). Pass --control to allow input.', 'The #join= ticket can be redeemed once within 10 minutes (or the session TTL if shorter).'],
+    resultSchema: { grant: { id: 'string', scope: 'string', viewer: 'string', ticket_expires_in: 'number', expires_in: 'number' }, outcome: 'created' },
+    run: cmdShare,
+  },
+  grants: {
+    summary: 'List active viewer grants without exposing secrets', group: 'Session', runsOn: 'client', arguments: [],
+    options: client,
+    examples: example('List active grants', 'screen-relay grants'),
+    notes: [],
+    resultSchema: { grants: 'array' },
+    run: cmdGrants,
+  },
+  revoke: {
+    summary: 'Revoke one or all active viewer grants', group: 'Session', runsOn: 'client',
+    arguments: [{ name: 'id', type: 'string', valueHint: '[id]', brackets: false, summary: 'Grant id to revoke' }],
+    options: [...client, { name: 'all', type: 'boolean', summary: 'Revoke every active grant', default: false }],
+    examples: [
+      { description: 'Revoke grant #2', command: 'screen-relay revoke 2' },
+      { description: 'Revoke all active grants', command: 'screen-relay revoke --all' },
+    ],
+    notes: ['Revoking closes active WebSocket and WebRTC connections for that grant immediately.'],
+    resultSchema: { outcome: 'revoked' },
+    validate: (args) => {
+      const hasId = args.id !== undefined && String(args.id).length > 0;
+      if (Boolean(args.all) === hasId) return 'Give a grant id or --all, not both or neither';
+      if (hasId && !/^[1-9]\d*$/.test(String(args.id))) return 'Grant id must be a positive integer';
+      return undefined;
+    },
+    run: cmdRevoke,
+  },
+  rotate: {
+    summary: 'Rotate the host session token without stopping the desktop', group: 'Session', runsOn: 'vm', arguments: [],
+    options: [{ name: 'revoke-all', type: 'boolean', summary: 'Also revoke guest watch and control grants', default: false }],
+    examples: [
+      { description: 'Rotate the host token and end owner viewer sessions', command: 'screen-relay rotate' },
+      { description: 'Rotate the host token and revoke every guest grant too', command: 'screen-relay rotate --revoke-all' },
+    ],
+    notes: ['Writes a new owner-only token file and reloads it over the private loopback admin listener.', 'Owner viewer sessions and master-token sockets are closed immediately while desktop apps stay running.'],
+    resultSchema: { rotated: 'boolean', revoked_grants: 'number', outcome: 'rotated' },
+    run: cmdRotate,
+  },
   logs: { summary: 'Print component logs', group: 'Session', runsOn: 'vm', arguments: [{ name: 'component', type: 'string', valueHint: 'component', summary: 'Select a component log', acceptedValues: COMPONENTS }], options: [{ name: 'follow', short: 'f', type: 'boolean', summary: 'Keep printing new lines' }], examples: example('Follow engine logs', 'screen-relay logs engine --follow'), notes: ['Prints the last 200 lines. --follow cannot be combined with --json.', 'Keys inside logs are the names of the available component logs.'], resultSchema: { logs: { '[component]': 'string' } }, validate: (args) => args.follow && args.json ? '--follow cannot be combined with --json' : undefined, run: cmdLogs },
   run: {
     summary: 'Start an app on the session desktop', group: 'Session', runsOn: 'vm', separator: '--',

@@ -279,3 +279,24 @@ export function windowsStartTime(pid: number): string | null {
 export function killTree(pid: number): void {
   run([systemTool('taskkill.exe'), '/PID', String(pid), '/T', '/F'], { timeout: 10000 });
 }
+
+/** Restricts a Windows file's DACL to the current user with inheritance removed before writing secrets. */
+export function restrictWindowsPrivateFile(path: string): void {
+  if (process.platform !== 'win32') return;
+  const literal = `'${path.replaceAll("'", "''")}'`;
+  const script = [
+    "$ErrorActionPreference = 'Stop'",
+    `$path = ${literal}`,
+    '$sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User',
+    '$acl = New-Object System.Security.AccessControl.FileSecurity',
+    '$acl.SetOwner($sid)',
+    '$acl.SetAccessRuleProtection($true, $false)',
+    '$rule = New-Object System.Security.AccessControl.FileSystemAccessRule($sid, [System.Security.AccessControl.FileSystemRights]::FullControl, [System.Security.AccessControl.AccessControlType]::Allow)',
+    '$acl.AddAccessRule($rule)',
+    '[System.IO.File]::SetAccessControl($path, $acl)',
+  ].join('\n');
+  const result = run([systemTool('WindowsPowerShell', 'v1.0', 'powershell.exe'), '-NoProfile', '-NonInteractive', '-Command', script], { timeout: 15000 });
+  if (result.status !== 0) {
+    throw new Failure('io_error', `Cannot restrict permissions on ${path}`, 'Check the session state directory permissions.');
+  }
+}

@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { chmodSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -7,9 +8,9 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { createClient } from '../../sdk/index.js';
 import { clientFailure, cmdRemoteStatus } from '../client.js';
 import { applyTo, loadConfig } from '../config.js';
-import { emit, Failure, formatReady, formatStarted, formatStatus, formatStopped, nextStep, printNext, printWarning, sessionCommand } from '../output.js';
+import { count, emit, Failure, formatReady, formatStarted, formatStatus, formatStopped, nextStep, printNext, printWarning, receipt, row, sessionCommand } from '../output.js';
 import { COMPONENTS, HostArgs, requireHost, spawnCleared, which } from './common.js';
-import { alive, cleanupAudioDir, cleanupWaylandRuntime, lock, readSession, reap, stateDir, tail, writePrivateFile, writeSession } from './state.js';
+import { alive, cleanupAudioDir, cleanupWaylandRuntime, lock, readSession, reap, stateDir, swapPrivateFile, tail, writePrivateFile, writeSession } from './state.js';
 import { ensureSetup } from './setup.js';
 import { attaches, compiledBackends, connectHost, desktopEnv, Session } from './supervisor.js';
 import { startWatcher } from './watcher.js';
@@ -366,4 +367,85 @@ export async function cmdRun(args: Args): Promise<number> {
   emit(args, { app: { pid, command }, outcome: 'started' },
     formatStarted(command[0], pid, session.backend === 'macos' ? 'macOS' : session.backend === 'windows' ? 'Windows' : session.display, path, args) + '\n' + nextStep('Read app output', sessionCommand('logs apps', args.name), args), { identifier: String(pid) });
   return 0;
+}
+
+export async function cmdRotate(args: Args): Promise<number> {
+  requireHost();
+  args.signal?.throwIfAborted();
+  const directory = stateDir(args.name);
+  const session = readSession(args.name);
+  if (!session || session.state !== 'ready' || !alive(session.supervisor)) {
+    throw new Failure('not_running', `No running session named "${args.name}"`, `Start one with \`${sessionCommand('up -d', args.name)}\`.`);
+  }
+  const tokenFile = typeof session.tokenFile === 'string' ? session.tokenFile : '';
+  const adminPort = typeof session.adminPort === 'number' && session.adminPort > 0 ? session.adminPort : 0;
+  if (!tokenFile || !adminPort) {
+    throw new Failure('invalid_option', `Session "${args.name}" has no rotatable token`, 'Token rotation applies only to token-protected sessions.');
+  }
+  const held = await lock(args.name, directory, 'rotate.lock');
+  try {
+    const oldToken = readFileSync(tokenFile, 'utf8').trim();
+    const nextToken = randomBytes(32).toString('hex');
+    const revokeAll = Boolean(args['revoke-all']);
+    const localOptions = (token: string) => ({
+      url: String(session.localUrl), token, certificate: session.tlsCert ?? undefined,
+      connect: connectHost(session.bind) ?? undefined, timeout: 3000,
+    });
+    let beforeGrants: number | undefined;
+    if (typeof session.localUrl === 'string' && session.localUrl) {
+      try { beforeGrants = (await createClient(localOptions(oldToken)).grants.list()).length; } catch {}
+    }
+    swapPrivateFile(tokenFile, `${nextToken}\n`);
+    const requestSignal = args.signal
+      ? AbortSignal.any([args.signal, AbortSignal.timeout(10000)])
+      : AbortSignal.timeout(10000);
+    const reportRotated = (revoked: number) => {
+      const lines = [
+        receipt('Rotated', `session token for "${args.name}"`, args),
+        row('Revoked grants', count(revoked, 'grant'), args),
+        nextStep('Mint a fresh owner link', sessionCommand('link', args.name), args),
+      ];
+      emit(args, { rotated: true, revoked_grants: revoked, outcome: 'rotated' }, lines.join('\n'), {});
+      return 0;
+    };
+    try {
+      const query = revokeAll ? '?revoke_grants=1' : '';
+      const response = await fetch(`http://127.0.0.1:${adminPort}/token${query}`, {
+        method: 'POST',
+        redirect: 'error',
+        headers: { Authorization: `Bearer ${oldToken}` },
+        signal: requestSignal,
+      });
+      if (!response.ok) {
+        let detail = `HTTP ${response.status}`;
+        try {
+          const body = await response.json() as { error?: string };
+          if (body?.error) detail = body.error;
+        } catch {}
+        throw new Failure('component_failed', `Token rotation failed (${detail})`, 'Check `screen-relay logs engine`.');
+      }
+      const result = await response.json() as { rotated?: boolean; revoked_grants?: number };
+      return reportRotated(typeof result.revoked_grants === 'number' ? result.revoked_grants : 0);
+    } catch (error) {
+      let committed = false;
+      let afterGrants: number | undefined;
+      if (typeof session.localUrl === 'string' && session.localUrl) {
+        try {
+          const probe = createClient(localOptions(nextToken));
+          await probe.capabilities();
+          committed = true;
+          try { afterGrants = (await probe.grants.list()).length; } catch {}
+        } catch {}
+      }
+      if (committed) {
+        const revoked = beforeGrants !== undefined && afterGrants !== undefined ? Math.max(0, beforeGrants - afterGrants) : 0;
+        return reportRotated(revoked);
+      }
+      try { swapPrivateFile(tokenFile, `${oldToken}\n`); } catch {}
+      if (error instanceof Failure) throw error;
+      throw new Failure('component_failed', `Token rotation failed: ${error instanceof Error ? error.message : String(error)}`, 'Check `screen-relay logs engine`.');
+    }
+  } finally {
+    await held.close();
+  }
 }
