@@ -191,8 +191,6 @@ class MacInput final : public InputBackend {
                             ? std::clamp((position.y - previous.origin.y) / previous.size.height, 0.0, 1.0)
                             : 0.5;
       position = CGPointMake(bounds.origin.x + rx * bounds.size.width, bounds.origin.y + ry * bounds.size.height);
-      width.store(uint16_t(display.width), std::memory_order_release);
-      height.store(uint16_t(display.height), std::memory_order_release);
       display_epoch = latest;
     } catch (...) {
     }
