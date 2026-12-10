@@ -9,6 +9,7 @@ import { screenResolution } from '../format.js';
 import { Failure, nextFor, sessionCommand } from '../output.js';
 import { engineDirectory, HostArgs, isLinux, LAUNCHER_DIR, run, spawnCleared, which } from './common.js';
 import { cleanupAudioDir, cleanupWaylandRuntime, identity, SessionData, sweep, tail, writePrivateFile, writeSession } from './state.js';
+import { brandedViewer } from './viewer.js';
 import { engineEnvironment, engineWorkingDirectory } from './windows.js';
 
 export const BACKEND_PROGRAMS = {
@@ -53,6 +54,8 @@ export type SessionArgs = HostArgs & {
   'echo-cancellation'?: boolean | 'on' | 'off';
   'noise-suppression'?: boolean | 'on' | 'off';
   'auto-gain-control'?: boolean | 'on' | 'off';
+  viewerTitle?: string;
+  viewerIcon?: string;
 };
 
 type EngineTarget = { url: string; token?: string | null; certificate?: string | null; connect?: string | null };
@@ -454,7 +457,11 @@ export class Session {
     if (this.args['ice-server']?.length || this.args['ice-servers-file']) engineCommand.push('--ice-servers-file', iceServersFile);
     else rmSync(iceServersFile, { force: true });
     const viewer = join(LAUNCHER_DIR, '..', 'viewer');
-    if (!existsSync(join(dirname(engine), 'viewer')) && existsSync(join(viewer, 'viewer.js'))) engineCommand.push('--viewer-dir', viewer);
+    const engineViewer = join(dirname(engine), 'viewer');
+    if (this.args.viewerTitle || this.args.viewerIcon) {
+      const source = existsSync(join(engineViewer, 'viewer.js')) ? engineViewer : viewer;
+      engineCommand.push('--viewer-dir', brandedViewer(source, this.dir, this.args.viewerTitle, this.args.viewerIcon));
+    } else if (!existsSync(engineViewer) && existsSync(join(viewer, 'viewer.js'))) engineCommand.push('--viewer-dir', viewer);
     if (this.args.output) engineCommand.push('--output', this.args.output);
     for (const flag of ['audio-output', 'mic', 'audio-background', 'echo-cancellation', 'noise-suppression', 'auto-gain-control'] as const) {
       const value = this.args[flag];
