@@ -28,7 +28,7 @@ struct Resources {
     height = dimensions.second;
   }
 
-  bool stale() const { return source && source->stale(); }
+  bool changed() const { return source && source->pollChange() != SourceChange::none; }
 
   std::vector<uint8_t> capture(const CropRect& rect) {
     source->drainDamage();
@@ -110,7 +110,7 @@ void Screenshot::run(lws_context* context) {
     std::vector<uint8_t> result;
     std::string error;
     try {
-      if (resources && resources->stale()) resources.reset();
+      if (resources && resources->changed()) resources.reset();
       if (!resources) {
         resources = std::make_unique<Resources>();
         resources->init(backend, fps, stream_scale);

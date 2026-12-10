@@ -25,5 +25,7 @@ Display findDisplay();
 void selectDisplay(uint32_t id);
 /** Monotonic generation incremented whenever selectDisplay() retargets the active display. */
 uint64_t displayEpoch();
+/** Signals input and other display consumers that the active display changed size or bounds. */
+void notifyDisplayChanged();
 }
 }

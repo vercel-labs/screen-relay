@@ -5,6 +5,7 @@
 #include "core/clip-request.hpp"
 #include "core/screenshot-query.hpp"
 #ifdef RELAY_BACKEND_macos
+#include "backends/macos/display.hpp"
 #include "backends/macos/health.hpp"
 #endif
 #include <algorithm>
@@ -251,12 +252,30 @@ int Server::startStream(lws* wsi, const Target& target, const ConnectionPlan& pl
   *slot = ViewerSlot{};
   slot->viewer = wsi;
   slot->sub = std::move(sub);
+  syncDimensions();
   slot->width = width;
   slot->height = height;
   syncInputOwner();
   updateSlotFlow(*slot);
   if (target.audio != AudioFormat::none) lws_callback_on_writable(wsi);
   return 0;
+}
+
+void Server::syncDimensions() {
+  const auto dims = hub.dimensions();
+  width = uint16_t(dims.first);
+  height = uint16_t(dims.second);
+  if (width == calibrated_width && height == calibrated_height) return;
+  calibrated_width = width;
+  calibrated_height = height;
+#ifdef RELAY_BACKEND_macos
+  try {
+    const macos::Display display = macos::findDisplay();
+    if (display.bounds.size.width > 0) config.point_scale_x = double(display.width) / display.bounds.size.width;
+    if (display.bounds.size.height > 0) config.point_scale_y = double(display.height) / display.bounds.size.height;
+  } catch (const std::exception&) {
+  }
+#endif
 }
 
 void Server::release() { if (input) input->releaseAll(); }
@@ -373,7 +392,7 @@ bool Server::streamMessage(ViewerSlot& slot) {
     return true;
   }
   if (b[5] == 3) {
-    if (b.size() != 36 || seq || flags || gen != slot.sub->generation) return false;
+    if (b.size() != 36 || seq || flags || !hub.acceptsGeneration(slot.sub, gen)) return false;
     if (!ownsInput(slot.sub)) return true;
     const InputEvent event = inputEvent(b.data() + 20);
     if (input->apply(event) != InputStatus::invalid) return true;
@@ -383,14 +402,17 @@ bool Server::streamMessage(ViewerSlot& slot) {
   if (b[5] == message_mic) {
     if (slot.sub->audio_format == AudioFormat::none) return false;
     const size_t size = b.size() - 20;
-    if (gen != slot.sub->generation || flags > audio_flag_pcm || !size || size > max_mic_bytes ||
-        (flags == audio_flag_pcm && size % 2)) return false;
+    if (!hub.acceptsGeneration(slot.sub, gen)) return false;
+    if (gen != hub.generationFor(slot.sub)) return true;
+    if (flags > audio_flag_pcm || !size || size > max_mic_bytes || (flags == audio_flag_pcm && size % 2)) return false;
     (void)hub.writeMic(slot.sub, flags ? AudioFormat::pcm : AudioFormat::opus, b.data() + 20, size);
     return true;
   }
   if (b[5] == message_track_mask) {
     if (slot.sub->audio_format == AudioFormat::none) return false;
-    if (b.size() != 21 || seq || flags || gen != slot.sub->generation) return false;
+    if (!hub.acceptsGeneration(slot.sub, gen)) return false;
+    if (gen != hub.generationFor(slot.sub)) return true;
+    if (b.size() != 21 || seq || flags) return false;
     return trackMessage(slot, b[20]);
   }
   return false;
@@ -475,6 +497,7 @@ std::string Server::rtcConfigJson() const {
 }
 int Server::writeControl(lws* wsi) {
   if (!control_ready && (replies.empty() || !replies.front()->ready.load(std::memory_order_acquire))) return 0;
+  syncDimensions();
   std::vector<uint8_t> wire;
   if (control_ready) controlReady(wire, LWS_PRE, control_generation, width, height);
   else inputReply(wire, LWS_PRE, control_generation, replies.front()->seq, replies.front()->status);
@@ -536,20 +559,20 @@ int Server::writeSlot(ViewerSlot& slot) {
   if (slot.sub->audio_format != AudioFormat::none) {
     const auto status = hub.audioStatus(slot.sub);
     if (status.revision != slot.audio_status.revision || status.flags != slot.audio_status.flags) {
-      audioStateMessage(wire, LWS_PRE, slot.sub->generation, status.flags, status.revision);
+      audioStateMessage(wire, LWS_PRE, hub.generationFor(slot.sub), status.flags, status.revision);
       if (!writeBinary(wsi, wire)) return -1;
       slot.audio_status = status;
       lws_callback_on_writable(wsi);
       return 0;
     }
   }
-  const bool generation_sent = slot.sub->last_sent_sequence != 0 || slot.audio_status.revision != 0;
+  const bool generation_sent = slot.last_sent_sequence != 0 || slot.audio_status.revision != 0;
   if (generation_sent && slot.sub->clipboard_pending) {
     if (lws_partial_buffered(wsi)) {
       lws_callback_on_writable(wsi);
       return 0;
     }
-    clipboardNotice(wire, LWS_PRE, slot.sub->generation);
+    clipboardNotice(wire, LWS_PRE, hub.generationFor(slot.sub));
     if (!writeBinary(wsi, wire)) return -1;
     slot.sub->clipboard_pending = false;
     lws_callback_on_writable(wsi);
@@ -560,7 +583,7 @@ int Server::writeSlot(ViewerSlot& slot) {
     bool more = false;
     if (hub.popAudio(slot.sub, steadyMicros(), packet, more)) {
       if (packet.frame &&
-          audioMessage(wire, LWS_PRE, slot.sub->generation, packet.sequence, slot.sub->audio_format, *packet.frame)) {
+          audioMessage(wire, LWS_PRE, hub.generationFor(slot.sub), packet.sequence, slot.sub->audio_format, *packet.frame)) {
         if (!writeBinary(wsi, wire)) return -1;
       }
       lws_callback_on_writable(wsi);
@@ -574,7 +597,7 @@ int Server::writeSlot(ViewerSlot& slot) {
     return failed ? -1 : 0;
   }
   if (cursor) {
-    if (!cursorMessage(wire, LWS_PRE, slot.sub->generation, *cursor)) return -1;
+    if (!cursorMessage(wire, LWS_PRE, hub.generationFor(slot.sub), *cursor)) return -1;
     if (!writeBinary(wsi, wire)) return -1;
     slot.sub->buffered_bytes = lws_partial_buffered(wsi) ? wire.size() - LWS_PRE : 0;
     updateSlotFlow(slot);
@@ -582,13 +605,18 @@ int Server::writeSlot(ViewerSlot& slot) {
     return 0;
   }
   const auto& f = *packet->frame;
-  if (!frameMessage(wire, LWS_PRE, slot.sub->generation, slot.sub->last_sent_sequence,
-                    packet->sequence, f, slot.width, slot.height)) return -1;
+  const uint32_t frame_gen = packet->generation ? packet->generation : hub.generationFor(slot.sub);
+  if (frame_gen != slot.sent_generation) {
+    slot.sent_generation = frame_gen;
+    slot.last_sent_sequence = 0;
+    slot.width = f.width;
+    slot.height = f.height;
+  }
+  if (!frameMessage(wire, LWS_PRE, frame_gen, slot.last_sent_sequence, packet->sequence, f, slot.width,
+                    slot.height)) return -1;
   if (!writeBinary(wsi, wire)) return -1;
   slot.sub->buffered_bytes = lws_partial_buffered(wsi) ? wire.size() - LWS_PRE : 0;
-  slot.width = f.width;
-  slot.height = f.height;
-  slot.sub->last_sent_sequence = packet->sequence;
+  slot.last_sent_sequence = packet->sequence;
   if (!hub.markSent(slot.sub, packet->sequence, steadyMicros())) return -1;
   updateSlotFlow(slot);
   if (more_pending || slot.sub->clipboard_pending) lws_callback_on_writable(wsi);
@@ -1018,6 +1046,7 @@ int serve(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t le
       }
       if (path == "/clips" || path.rfind("/clips/", 0) == 0) {
         if (!response) return -1;
+        s->syncDimensions();
         if (!localRequest(s->config, wsi)) return errorResponse(wsi, response, HTTP_STATUS_FORBIDDEN, "forbidden");
         if (!authenticated(s->config, wsi)) return errorResponse(wsi, response, HTTP_STATUS_UNAUTHORIZED, "unauthorized");
         if (!backend.clips) return errorResponse(wsi, response, HTTP_STATUS_BAD_REQUEST, "unsupported");
@@ -1137,6 +1166,7 @@ int serve(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t le
         if (lws_hdr_total_length(wsi, WSI_TOKEN_GET_URI) <= 0) {
           return errorResponse(wsi, response, HTTP_STATUS_METHOD_NOT_ALLOWED, "method_not_allowed");
         }
+        s->syncDimensions();
         if (!localRequest(s->config, wsi)) return errorResponse(wsi, response, HTTP_STATUS_FORBIDDEN, "forbidden");
         if (!authenticated(s->config, wsi)) return errorResponse(wsi, response, HTTP_STATUS_UNAUTHORIZED, "unauthorized");
         if (path == "/metrics") return metricsResponse(wsi, response, s);
@@ -1396,6 +1426,7 @@ int serve(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t le
       return s->control == wsi ? s->writeControl(wsi) : -1;
     }
     case LWS_CALLBACK_EVENT_WAIT_CANCELLED: {
+      s->syncDimensions();
       if (s->clipboard_changed.exchange(false)) {
         s->hub.notifyClipboard();
       }

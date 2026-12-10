@@ -33,10 +33,11 @@ const char* viewerStateName(ViewerState state);
 /** Role of a subscriber attached to StreamHub. */
 enum class SubscriberRole : uint8_t { controller, watch, rtc };
 
-/** Queued frame paired with the subscriber's own monotonic wire sequence number. */
+/** Queued frame paired with the subscriber's wire sequence number and its delivery generation. */
 struct ViewerPacket {
   uint32_t sequence = 0;
   std::shared_ptr<const EncodedFrame> frame;
+  uint32_t generation = 0;
 };
 
 /** Queued audio frame paired with the subscriber's own monotonic audio sequence number. */
@@ -76,6 +77,7 @@ class StreamHub {
     SubscriberRole role = SubscriberRole::watch;
     ViewerState state = ViewerState::disconnected;
     uint32_t generation = 0;
+    uint32_t previous_generation = 0;
     uint32_t wire_sequence = 0;
     uint32_t last_sent_sequence = 0;
     uint64_t attached_us = 0;
@@ -131,6 +133,11 @@ class StreamHub {
   /** Records a viewer ACK for sequence; advances encoder admission when this subscriber drives flow control. */
   bool acknowledge(const std::shared_ptr<Subscriber>& sub, uint32_t viewer_generation, uint32_t sequence,
                    uint64_t now_us, uint64_t wait_us);
+
+  /** Returns the subscriber's current delivery generation, 0 when it is gone. */
+  uint32_t generationFor(const std::shared_ptr<Subscriber>& sub) const;
+  /** Whether gen is the subscriber's current generation or the one it is leaving during a resize. */
+  bool acceptsGeneration(const std::shared_ptr<Subscriber>& sub, uint32_t gen) const;
 
   /** Moves a subscriber to suspended, dropping its unsent video and ending the capture session when no video subscriber remains. */
   void suspendVideo(const std::shared_ptr<Subscriber>& sub);
@@ -203,6 +210,8 @@ class StreamHub {
   void resumeVideoAt(const std::shared_ptr<Subscriber>& sub, uint64_t now);
   bool onFrame(std::shared_ptr<const EncodedFrame> frame);
   void onCursor(uint32_t encoder_gen, CursorImage&& cursor);
+  /** Starts a fresh encoder generation and makes every video subscriber wait for a new IDR after the surface resized. */
+  void onResize(int width, int height);
   void resetVideoLocked(Subscriber& sub);
   /** Records the input owner and its mic consequences; returns true when the mic decoder must be reset. */
   bool assignInputOwnerLocked(uint64_t subscriber_id);

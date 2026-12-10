@@ -7,6 +7,7 @@
 #include "backends/macos/frame-tap.hpp"
 #include "backends/macos/health.hpp"
 #include "core/capture-telemetry.hpp"
+#include "core/image-scale.hpp"
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 #import <CoreMedia/CoreMedia.h>
 #import <CoreVideo/CoreVideo.h>
@@ -182,6 +183,12 @@ struct CaptureState {
   AudioSink sink;
   std::mutex restart_mutex;
   std::function<void()> audio_restart;
+  /// Counts completed display changes so each capture source rebinds once per change.
+  uint64_t resize_epoch = 0;
+  /// Stream size from before the latest change, so late frames that still carry it are dropped.
+  int stale_width = 0, stale_height = 0;
+  std::mutex reconfigure_mutex;
+  std::function<bool(const Display&, bool)> reconfigure_hook;
 
   void fail(const std::string& message);
   void audioStopped(const std::string& message);
@@ -189,6 +196,9 @@ struct CaptureState {
   void frame(CMSampleBufferRef sample);
   void audio(CMSampleBufferRef sample);
   void setAudioRestart(std::function<void()> hook);
+  void setReconfigure(std::function<bool(const Display&, bool)> hook);
+  /// Builds an IOSurface-backed BGRA frame of the new size by scaling the previous frame, or dark gray without one.
+  CVPixelBufferRef makePlaceholderBuffer(CVPixelBufferRef previous, int new_w, int new_h);
 };
 
 namespace {
@@ -248,16 +258,21 @@ class SharedCapture final : public std::enable_shared_from_this<SharedCapture> {
     tapState = state;
   }
   ~SharedCapture() { stop(); }
-  /// Installs the audio restart hook and starts a stream with desktop audio when it is available.
+  /// Installs the audio restart and display reconfigure hooks, then starts a stream with desktop audio when it is available.
   void start() {
     std::weak_ptr<SharedCapture> weak = weak_from_this();
     state->setAudioRestart([weak] {
       if (auto capture = weak.lock())
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{ capture->restartWithoutAudio(); });
     });
+    state->setReconfigure([weak](const Display& display, bool contentChanged) {
+      if (auto capture = weak.lock()) return capture->reconfigure(display, contentChanged);
+      return false;
+    });
+    const Display target = currentDisplay();
     std::lock_guard<std::mutex> lock(stream_mutex);
     if (stream_state == CaptureStreamState::stopped || stream_state == CaptureStreamState::retired) return;
-    startStream(audioWanted());
+    startStream(audioWanted(), target);
     stream_state = CaptureStreamState::running;
   }
   /// Stops the current stream synchronously once any in-flight start or audio restart has finished.
@@ -289,61 +304,72 @@ class SharedCapture final : public std::enable_shared_from_this<SharedCapture> {
   }
   std::shared_ptr<CaptureState> state;
  private:
+  /// Copies the display that streams should target without reading it outside the state lock.
+  Display currentDisplay() const {
+    std::lock_guard<std::mutex> lock(state->mutex);
+    return state->display;
+  }
+  /// Builds a content filter for one display, throwing when that display is no longer shareable.
+  SCContentFilter* displayFilter(CGDirectDisplayID id) {
+    auto contentResult = std::make_shared<ContentResult>();
+    [SCShareableContent getShareableContentExcludingDesktopWindows:NO onScreenWindowsOnly:YES
+      completionHandler:^(SCShareableContent* content, NSError* error) {
+        std::lock_guard<std::mutex> lock(contentResult->mutex);
+        contentResult->content = content;
+        contentResult->error = error;
+        contentResult->done = true;
+        contentResult->ready.notify_one();
+      }];
+    std::unique_lock<std::mutex> lock(contentResult->mutex);
+    if (!contentResult->ready.wait_for(lock, std::chrono::seconds(10), [&] { return contentResult->done; }))
+      throw std::runtime_error("Timed out listing displays for screen capture");
+    if (contentResult->error) throw std::runtime_error(errorMessage(contentResult->error, "Listing displays for screen capture"));
+    for (SCDisplay* candidate in contentResult->content.displays)
+      if (candidate.displayID == id) return [[SCContentFilter alloc] initWithDisplay:candidate excludingWindows:@[]];
+    throw std::runtime_error("The selected display is not available for screen capture");
+  }
+  /// Builds a stream configuration for one display size, requesting desktop audio only when asked.
+  SCStreamConfiguration* streamConfiguration(const Display& target, bool audio) {
+    SCStreamConfiguration* config = [[SCStreamConfiguration alloc] init];
+    config.width = target.width;
+    config.height = target.height;
+    config.pixelFormat = kCVPixelFormatType_32BGRA;
+    config.colorSpaceName = kCGColorSpaceSRGB;
+    config.showsCursor = NO;
+    config.queueDepth = 4;
+    config.minimumFrameInterval = kCMTimeZero;
+    if (@available(macOS 13.0, *)) {
+      if (audio) {
+        config.capturesAudio = YES;
+        config.sampleRate = 48000;
+        config.channelCount = 2;
+        config.excludesCurrentProcessAudio = YES;
+      }
+    }
+    return config;
+  }
   /// Builds the stream, and when desktop audio was requested, retries once screen-only after a non-terminal failure.
-  void startStream(bool audio) {
+  void startStream(bool audio, const Display& target) {
     if (!audio) {
-      openStream(false);
+      openStream(false, target);
       return;
     }
     try {
-      openStream(true);
+      openStream(true, target);
     } catch (const std::exception& error) {
       std::string reason = error.what();
       latchTerminalFailure(reason);
       if (terminalCaptureError(reason)) throw;
       stopStream();
-      openStream(false);
+      openStream(false, target);
       audioAvailability().disable(weak_from_this(), std::move(reason));
     }
   }
   /// Creates and starts one stream, with desktop audio only when requested, and throws on any failure.
-  void openStream(bool audio) {
+  void openStream(bool audio, const Display& target) {
     @autoreleasepool {
-      auto contentResult = std::make_shared<ContentResult>();
-      [SCShareableContent getShareableContentExcludingDesktopWindows:NO onScreenWindowsOnly:YES
-        completionHandler:^(SCShareableContent* content, NSError* error) {
-          std::lock_guard<std::mutex> lock(contentResult->mutex);
-          contentResult->content = content;
-          contentResult->error = error;
-          contentResult->done = true;
-          contentResult->ready.notify_one();
-        }];
-      std::unique_lock<std::mutex> lock(contentResult->mutex);
-      if (!contentResult->ready.wait_for(lock, std::chrono::seconds(10), [&] { return contentResult->done; }))
-        throw std::runtime_error("Timed out listing displays for screen capture");
-      if (contentResult->error) throw std::runtime_error(errorMessage(contentResult->error, "Listing displays for screen capture"));
-      SCDisplay* selected = nil;
-      for (SCDisplay* candidate in contentResult->content.displays)
-        if (candidate.displayID == state->display.id) { selected = candidate; break; }
-      if (!selected) throw std::runtime_error("The selected display is not available for screen capture");
-      lock.unlock();
-      SCContentFilter* filter = [[SCContentFilter alloc] initWithDisplay:selected excludingWindows:@[]];
-      SCStreamConfiguration* config = [[SCStreamConfiguration alloc] init];
-      config.width = state->display.width;
-      config.height = state->display.height;
-      config.pixelFormat = kCVPixelFormatType_32BGRA;
-      config.colorSpaceName = kCGColorSpaceSRGB;
-      config.showsCursor = NO;
-      config.queueDepth = 4;
-      config.minimumFrameInterval = kCMTimeZero;
-      if (@available(macOS 13.0, *)) {
-        if (audio) {
-          config.capturesAudio = YES;
-          config.sampleRate = 48000;
-          config.channelCount = 2;
-          config.excludesCurrentProcessAudio = YES;
-        }
-      }
+      SCContentFilter* filter = displayFilter(target.id);
+      SCStreamConfiguration* config = streamConfiguration(target, audio);
       output = [[RelayCaptureOutput alloc] init];
       output->state = state;
       queue = dispatch_queue_create("relay.macos.capture", DISPATCH_QUEUE_SERIAL);
@@ -422,9 +448,45 @@ class SharedCapture final : public std::enable_shared_from_this<SharedCapture> {
       audio_queue = nil;
     }
   }
+  /// Sends a new filter, when given, and a new configuration to the running stream and waits up to ten seconds for each.
+  void updateStream(SCContentFilter* filter, SCStreamConfiguration* config) {
+    if (filter) {
+      dispatch_semaphore_t completed = dispatch_semaphore_create(0);
+      __block NSError* updateError = nil;
+      [stream updateContentFilter:filter completionHandler:^(NSError* error) {
+        updateError = error;
+        dispatch_semaphore_signal(completed);
+      }];
+      if (dispatch_semaphore_wait(completed, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC)) != 0)
+        throw std::runtime_error("Timed out updating the screen capture filter");
+      if (updateError) throw std::runtime_error(errorMessage(updateError, "Updating the screen capture filter"));
+    }
+    {
+      dispatch_semaphore_t completed = dispatch_semaphore_create(0);
+      __block NSError* updateError = nil;
+      [stream updateConfiguration:config completionHandler:^(NSError* error) {
+        updateError = error;
+        dispatch_semaphore_signal(completed);
+      }];
+      if (dispatch_semaphore_wait(completed, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC)) != 0)
+        throw std::runtime_error("Timed out updating the screen capture configuration");
+      if (updateError) throw std::runtime_error(errorMessage(updateError, "Updating the screen capture configuration"));
+    }
+  }
+  /// Applies a new display identity or size to the running stream; returns false if the stream is stopping or restarting.
+  bool reconfigure(const Display& target, bool contentChanged) {
+    @autoreleasepool {
+      std::unique_lock<std::mutex> lock(stream_mutex, std::try_to_lock);
+      if (!lock.owns_lock() || stream_state != CaptureStreamState::running || !stream || !started) return false;
+      SCContentFilter* filter = contentChanged ? displayFilter(target.id) : nil;
+      updateStream(filter, streamConfiguration(target, audioOutputAdded));
+      return true;
+    }
+  }
   /// Replaces the stream with a video-only one on the same CaptureState, failing video only if that restart fails.
   void restartWithoutAudio() {
     if (!audioWanted()) return;
+    const Display target = currentDisplay();
     std::string message;
     {
       std::lock_guard<std::mutex> lock(stream_mutex);
@@ -432,7 +494,7 @@ class SharedCapture final : public std::enable_shared_from_this<SharedCapture> {
       audioAvailability().disable();
       stopStream();
       try {
-        startStream(false);
+        startStream(false, target);
       } catch (const std::exception& error) {
         message = error.what();
       }
@@ -452,12 +514,14 @@ class SharedCapture final : public std::enable_shared_from_this<SharedCapture> {
 /** Provides zero-copy CVPixelBufferRef handles for GPU encoding and lazy CPU BGRA frames for software paths. */
 class MacCapture final : public CaptureSource {
  public:
-  MacCapture() : shared(SharedCapture::shared()), state(shared->state),
-                 width(state->display.width), height(state->display.height) {
+  MacCapture() : shared(SharedCapture::shared()), state(shared->state) {
     if (!ready.valid()) throw std::runtime_error("Creating the capture pipe failed");
     ready.signal();
     std::unique_lock<std::mutex> lock(state->mutex);
     state->sources.push_back(this);
+    width = state->display.width;
+    height = state->display.height;
+    seen_epoch = state->resize_epoch;
     if (!state->arrived.wait_for(lock, std::chrono::seconds(2), [&] { return state->haveFrame || !state->failure.empty(); })) {
       state->sources.erase(std::remove(state->sources.begin(), state->sources.end(), this), state->sources.end());
       throw std::runtime_error("Timed out waiting for the first screen capture frame");
@@ -478,7 +542,20 @@ class MacCapture final : public CaptureSource {
   std::pair<int, int> dimensions() const override { return {width, height}; }
   bool handlesStreamScale() const override { return true; }
   PixelFormat pixelFormat() const override { return PixelFormat::BGRA; }
-  bool stale() const override { return state->retired.load(); }
+  SourceChange pollChange() override {
+    if (state->retired.load()) return SourceChange::replace;
+    std::lock_guard<std::mutex> stateLock(state->mutex);
+    if (state->resize_epoch == seen_epoch) return SourceChange::none;
+    seen_epoch = state->resize_epoch;
+    width = state->display.width;
+    height = state->display.height;
+    std::lock_guard<std::mutex> lock(mutex);
+    front.clear();
+    pendingFull = true;
+    pending.clear();
+    last.clear();
+    return SourceChange::rebind;
+  }
   bool drainDamage() override {
     std::lock_guard<std::mutex> lock(mutex);
     ready.consume();
@@ -554,7 +631,8 @@ class MacCapture final : public CaptureSource {
   }
   std::shared_ptr<SharedCapture> shared;
   std::shared_ptr<CaptureState> state;
-  int width, height;
+  int width = 0, height = 0;
+  uint64_t seen_epoch = 0;
   Wake ready;
   std::mutex mutex;
   std::vector<uint8_t> front;
@@ -688,15 +766,134 @@ void CaptureState::setAudioRestart(std::function<void()> hook) {
   audio_restart = std::move(hook);
 }
 
+void CaptureState::setReconfigure(std::function<bool(const Display&, bool)> hook) {
+  std::lock_guard<std::mutex> lock(reconfigure_mutex);
+  reconfigure_hook = std::move(hook);
+}
+
+CVPixelBufferRef CaptureState::makePlaceholderBuffer(CVPixelBufferRef previous, int new_w, int new_h) {
+  CVPixelBufferRef placeholder = nullptr;
+  @autoreleasepool {
+    NSDictionary* attributes = @{
+      (__bridge NSString*)kCVPixelBufferIOSurfacePropertiesKey : @{},
+      (__bridge NSString*)kCVPixelBufferPixelFormatTypeKey : @(kCVPixelFormatType_32BGRA),
+      (__bridge NSString*)kCVPixelBufferWidthKey : @(new_w),
+      (__bridge NSString*)kCVPixelBufferHeightKey : @(new_h),
+    };
+    if (CVPixelBufferCreate(kCFAllocatorDefault, size_t(new_w), size_t(new_h), kCVPixelFormatType_32BGRA,
+                            (__bridge CFDictionaryRef)attributes, &placeholder) != kCVReturnSuccess)
+      return nullptr;
+  }
+  if (CVPixelBufferLockBaseAddress(placeholder, 0) != kCVReturnSuccess) {
+    CVPixelBufferRelease(placeholder);
+    return nullptr;
+  }
+  auto* destination = static_cast<uint8_t*>(CVPixelBufferGetBaseAddress(placeholder));
+  const size_t stride = CVPixelBufferGetBytesPerRow(placeholder);
+  bool scaled = false;
+  if (previous && destination && stride >= size_t(new_w) * 4 &&
+      CVPixelBufferGetPixelFormatType(previous) == kCVPixelFormatType_32BGRA) {
+    const int previous_w = int(CVPixelBufferGetWidth(previous));
+    const int previous_h = int(CVPixelBufferGetHeight(previous));
+    if (previous_w > 0 && previous_h > 0 &&
+        CVPixelBufferLockBaseAddress(previous, kCVPixelBufferLock_ReadOnly) == kCVReturnSuccess) {
+      const auto* source = static_cast<const uint8_t*>(CVPixelBufferGetBaseAddress(previous));
+      const size_t source_stride = CVPixelBufferGetBytesPerRow(previous);
+      if (source && source_stride >= size_t(previous_w) * 4) {
+        RgbaScaleTable table;
+        table.build(previous_w, previous_h, new_w, new_h);
+        scaleRgbaRect(source, int(source_stride), table, destination, int(stride), {0, 0, new_w, new_h});
+        scaled = true;
+      }
+      CVPixelBufferUnlockBaseAddress(previous, kCVPixelBufferLock_ReadOnly);
+    }
+  }
+  if (!scaled && destination)
+    for (int y = 0; y < new_h; ++y)
+      std::fill_n(reinterpret_cast<uint32_t*>(destination + size_t(y) * stride), size_t(new_w), 0xff202020u);
+  CVPixelBufferUnlockBaseAddress(placeholder, 0);
+  return placeholder;
+}
+
 void CaptureState::checkDisplay() {
+  if (retired.load()) return;
+  Display previous{};
+  {
+    std::lock_guard<std::mutex> lock(mutex);
+    if (!failure.empty()) return;
+    previous = display;
+  }
+  Display now{};
   try {
-    const auto now = findDisplay();
-    if (now.id != display.id || now.native_width != display.native_width || now.native_height != display.native_height ||
-        now.width != display.width || now.height != display.height ||
-        !CGRectEqualToRect(now.bounds, display.bounds))
-      fail("The display changed from " + std::to_string(display.width) + "x" + std::to_string(display.height) + " to " +
-           std::to_string(now.width) + "x" + std::to_string(now.height) + " or moved; restart relay to stream it");
-  } catch (const std::exception& error) { fail(error.what()); }
+    now = findDisplay();
+  } catch (const std::exception& error) {
+    fail(error.what());
+    return;
+  }
+  const bool sameSize = now.width == previous.width && now.height == previous.height &&
+                        now.native_width == previous.native_width && now.native_height == previous.native_height;
+  if (now.id == previous.id && sameSize) {
+    if (CGRectEqualToRect(now.bounds, previous.bounds)) return;
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      display = now;
+    }
+    notifyDisplayChanged();
+    return;
+  }
+  std::function<bool(const Display&, bool)> hook;
+  {
+    std::lock_guard<std::mutex> lock(reconfigure_mutex);
+    hook = reconfigure_hook;
+  }
+  if (!hook) {
+    fail("Screen capture is not ready for a display change");
+    return;
+  }
+  try {
+    if (!hook(now, now.id != previous.id)) return;
+  } catch (const std::exception& error) {
+    fail(error.what());
+    return;
+  }
+  CVPixelBufferRef placeholder = nullptr;
+  {
+    CVPixelBufferRef previousBuffer = nullptr;
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      previousBuffer = latest_buffer ? CVPixelBufferRetain(latest_buffer) : nullptr;
+    }
+    BufferRelease previousGuard{previousBuffer};
+    placeholder = makePlaceholderBuffer(previousBuffer, now.width, now.height);
+  }
+  if (!placeholder) {
+    fail("Allocating a frame for the new display size failed");
+    return;
+  }
+  BufferRelease placeholderGuard{placeholder};
+  {
+    std::lock_guard<std::mutex> lock(mutex);
+    if (!failure.empty()) return;
+    CVPixelBufferRef replaced = latest_buffer;
+    latest_buffer = placeholder;
+    placeholderGuard.buf = nullptr;
+    if (replaced) CVPixelBufferRelease(replaced);
+    stale_width = previous.width;
+    stale_height = previous.height;
+    display = now;
+    haveFrame = true;
+    ++resize_epoch;
+    arrived.notify_all();
+    for (auto* source : sources) source->damaged({}, true);
+  }
+  notifyDisplayChanged();
+}
+
+namespace {
+/// Reports whether a delivered frame still carries the stream size from before a resize.
+bool staleFrame(int width, int height, int stale_w, int stale_h, int cur_w, int cur_h) {
+  return width == stale_w && height == stale_h && (stale_w != cur_w || stale_h != cur_h);
+}
 }
 
 void CaptureState::frame(CMSampleBufferRef sample) {
@@ -717,15 +914,40 @@ void CaptureState::frame(CMSampleBufferRef sample) {
     telemetry.complete(nowSeconds());
   }
   CVPixelBufferRef buffer = CMSampleBufferGetImageBuffer(sample);
-  if (!buffer || CVPixelBufferGetWidth(buffer) != size_t(display.width) ||
-      CVPixelBufferGetHeight(buffer) != size_t(display.height) || CVPixelBufferGetPixelFormatType(buffer) != kCVPixelFormatType_32BGRA) {
+  if (!buffer || CVPixelBufferGetPixelFormatType(buffer) != kCVPixelFormatType_32BGRA) {
     checkDisplay();
     throw std::runtime_error("Screen capture returned an invalid image");
   }
+  const int buffer_width = int(CVPixelBufferGetWidth(buffer));
+  const int buffer_height = int(CVPixelBufferGetHeight(buffer));
+  int current_width = 0, current_height = 0, withdrawn_width = 0, withdrawn_height = 0;
+  {
+    std::lock_guard<std::mutex> lock(mutex);
+    current_width = display.width;
+    current_height = display.height;
+    withdrawn_width = stale_width;
+    withdrawn_height = stale_height;
+  }
+  if (buffer_width != current_width || buffer_height != current_height) {
+    if (staleFrame(buffer_width, buffer_height, withdrawn_width, withdrawn_height, current_width, current_height)) return;
+    checkDisplay();
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      if (!failure.empty()) return;
+      current_width = display.width;
+      current_height = display.height;
+      withdrawn_width = stale_width;
+      withdrawn_height = stale_height;
+    }
+    if (buffer_width != current_width || buffer_height != current_height) {
+      if (staleFrame(buffer_width, buffer_height, withdrawn_width, withdrawn_height, current_width, current_height)) return;
+      throw std::runtime_error("Screen capture returned an invalid image");
+    }
+  }
   std::vector<DamageRect> rects;
-  bool full = !dirtyRects(info[SCStreamFrameInfoDirtyRects], display.width, display.height, rects);
+  bool full = !dirtyRects(info[SCStreamFrameInfoDirtyRects], current_width, current_height, rects);
   for (const auto& rect : rects)
-    if (rect.x == 0 && rect.y == 0 && rect.width == display.width && rect.height == display.height) full = true;
+    if (rect.x == 0 && rect.y == 0 && rect.width == current_width && rect.height == current_height) full = true;
   CVPixelBufferRetain(buffer);
   BufferRelease frameGuard{buffer};
   BufferRelease previousGuard;
@@ -733,11 +955,13 @@ void CaptureState::frame(CMSampleBufferRef sample) {
   {
     std::lock_guard<std::mutex> lock(mutex);
     if (!failure.empty()) return;
+    stale_width = 0;
+    stale_height = 0;
     previousGuard.buf = latest_buffer;
     latest_buffer = buffer;
     frameGuard.buf = nullptr;
     full = full || !haveFrame;
-    if (full) rects = {{0, 0, display.width, display.height}};
+    if (full) rects = {{0, 0, current_width, current_height}};
     haveFrame = true;
     arrived.notify_all();
     for (auto* source : sources) source->damaged(rects, full);
@@ -751,12 +975,12 @@ void CaptureState::frame(CMSampleBufferRef sample) {
       PixelLock pixelsLock(buffer);
       const auto* pixels = static_cast<const uint8_t*>(CVPixelBufferGetBaseAddress(buffer));
       const size_t stride = CVPixelBufferGetBytesPerRow(buffer);
-      if (pixels && stride >= size_t(display.width) * 4) {
+      if (pixels && stride >= size_t(current_width) * 4) {
         const CMTime pts = CMSampleBufferGetPresentationTimeStamp(sample);
         for (const auto& tap : active) {
           const TapRect& rect = tap.rect;
-          if (rect.x < 0 || rect.y < 0 || rect.width <= 0 || rect.height <= 0 || rect.x + rect.width > display.width ||
-              rect.y + rect.height > display.height)
+          if (rect.x < 0 || rect.y < 0 || rect.width <= 0 || rect.height <= 0 || rect.x + rect.width > current_width ||
+              rect.y + rect.height > current_height)
             continue;
           try {
             tap.callback(pixels + size_t(rect.y) * stride + size_t(rect.x) * 4, int(stride), rect.width, rect.height, pts);

@@ -79,6 +79,7 @@ void selectDisplay(uint32_t id) {
   epoch.fetch_add(1, std::memory_order_release);
 }
 uint64_t displayEpoch() { return epoch.load(std::memory_order_acquire); }
+void notifyDisplayChanged() { epoch.fetch_add(1, std::memory_order_release); }
 /// Checks screen capture and event posting permissions, requests each missing one once, and validates --output.
 bool initializeNativeBackend(NativeOptions& options) {
   {
