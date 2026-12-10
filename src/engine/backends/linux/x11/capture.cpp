@@ -5,26 +5,51 @@
 #include <X11/extensions/Xdamage.h>
 #include <X11/extensions/XShm.h>
 #include <X11/extensions/Xfixes.h>
+#include <X11/extensions/Xrandr.h>
 #include <sys/shm.h>
 #include <atomic>
 #include <stdexcept>
 #include <mutex>
 #include <algorithm>
 #include <memory>
+#include <utility>
 #include <vector>
 namespace relay {
 namespace {
 void require(bool ok, const char* message) { if (!ok) throw std::runtime_error(message); }
-// Xlib's handler is process-wide; the attach probe is limited to this Display.
 std::atomic<Display*> probe_display{nullptr};
 std::atomic<bool> probe_error{false};
 std::atomic<XErrorHandler> previous_handler{nullptr};
-std::mutex attach_mutex;
-int attachError(Display* display, XErrorEvent* event) {
+std::mutex probe_mutex;
+int trapError(Display* display, XErrorEvent* event) {
   if (display == probe_display.load()) { probe_error = true; return 0; }
   const auto previous = previous_handler.load();
   return previous ? previous(display, event) : 0;
 }
+/** Traps X protocol errors for one Display, since Xlib's handler is process-wide, and reports them on scope exit. */
+class XErrorGuard {
+ public:
+  XErrorGuard(Display* display, bool& failed, bool sync = true)
+      : display_(display), failed_(failed), sync_(sync), lock_(probe_mutex) {
+    if (sync_) XSync(display_, False);
+    probe_display = display_;
+    probe_error = false;
+    previous_handler = XSetErrorHandler(trapError);
+  }
+  ~XErrorGuard() {
+    if (sync_) XSync(display_, False);
+    XSetErrorHandler(previous_handler.load());
+    probe_display = nullptr;
+    failed_ = probe_error.load();
+  }
+  XErrorGuard(const XErrorGuard&) = delete;
+  XErrorGuard& operator=(const XErrorGuard&) = delete;
+ private:
+  Display* display_;
+  bool& failed_;
+  bool sync_;
+  std::unique_lock<std::mutex> lock_;
+};
 class X11CaptureSource final : public CaptureSource {
   Display* display = nullptr;
   Damage damage = 0;
@@ -36,33 +61,26 @@ class X11CaptureSource final : public CaptureSource {
   bool attached = false;
   int damage_event = 0;
   int cursor_event = 0;
+  int randr_event = 0;
+  bool randr_available = false;
+  bool resized = false;
+  bool pending_damage = false;
   int width = 0, height = 0;
   bool cursor_dirty = true;
  public:
   X11CaptureSource() { shm.shmid = -1; shm.shmaddr = reinterpret_cast<char*>(-1); }
   ~X11CaptureSource() override {
-    if (attached) { XShmDetach(display, &shm); XSync(display, False); }
-    if (image) { image->data = nullptr; XDestroyImage(image); }
-    if (shm.shmaddr != reinterpret_cast<char*>(-1)) shmdt(shm.shmaddr);
-    if (shm.shmid >= 0) shmctl(shm.shmid, IPC_RMID, nullptr);
+    releaseShm();
     if (parts) XFixesDestroyRegion(display, parts);
     if (damage) XDamageDestroy(display, damage);
     if (display) XCloseDisplay(display);
   }
-  void init() {
-    display = XOpenDisplay(nullptr);
-    require(display, "opening X display failed");
-    int ignored;
-    require(XDamageQueryExtension(display, &damage_event, &ignored), "XDamage unavailable");
-    int major = 1, minor = 0;
-    require(XFixesQueryExtension(display, &cursor_event, &ignored) &&
-            XFixesQueryVersion(display, &major, &minor) && major >= 1, "XFixes cursor tracking unavailable");
-    require(XShmQueryExtension(display), "MIT-SHM unavailable");
+  /** Creates the shared image and attaches it to the X server for the given root size. */
+  void allocateShm(int target_width, int target_height) {
     const int screen = DefaultScreen(display);
-    width = DisplayWidth(display, screen); height = DisplayHeight(display, screen);
     image = XShmCreateImage(display, DefaultVisual(display, screen), DefaultDepth(display, screen),
-                            ZPixmap, nullptr, &shm, width, height);
-    require(image && image->bytes_per_line >= width * 4 && image->bytes_per_line <= width * 8 &&
+                            ZPixmap, nullptr, &shm, target_width, target_height);
+    require(image && image->bytes_per_line >= target_width * 4 && image->bytes_per_line <= target_width * 8 &&
             image->bits_per_pixel == 32 && image->red_mask == 0xff0000 &&
             image->green_mask == 0xff00 && image->blue_mask == 0xff,
             "unsupported X image masks, depth, or stride");
@@ -74,33 +92,79 @@ class X11CaptureSource final : public CaptureSource {
     shm.shmaddr = static_cast<char*>(shmat(shm.shmid, nullptr, 0));
     require(shm.shmaddr != reinterpret_cast<char*>(-1), "shmat failed");
     image->data = shm.shmaddr; shm.readOnly = False;
-    std::lock_guard<std::mutex> lock(attach_mutex);
-    XSync(display, False);
-    probe_display = display; probe_error = false;
-    previous_handler = XSetErrorHandler(attachError);
-    const bool requested = XShmAttach(display, &shm);
-    XSync(display, False);
-    XSetErrorHandler(previous_handler.load()); probe_display = nullptr;
-    attached = requested && !probe_error;
+    bool requested = false, failed = false;
+    {
+      XErrorGuard guard(display, failed);
+      requested = XShmAttach(display, &shm);
+    }
+    attached = requested && !failed;
     require(attached, "XShmAttach failed");
     require(shmctl(shm.shmid, IPC_RMID, nullptr) == 0, "marking shared memory for removal failed");
     shm.shmid = -1;
+    width = target_width; height = target_height;
+  }
+  /** Detaches and frees the shared image, leaving the source ready for another allocation. */
+  void releaseShm() {
+    if (attached) { XShmDetach(display, &shm); XSync(display, False); attached = false; }
+    if (image) { image->data = nullptr; XDestroyImage(image); image = nullptr; }
+    if (shm.shmaddr != reinterpret_cast<char*>(-1)) { shmdt(shm.shmaddr); shm.shmaddr = reinterpret_cast<char*>(-1); }
+    if (shm.shmid >= 0) { shmctl(shm.shmid, IPC_RMID, nullptr); shm.shmid = -1; }
+    width = height = 0;
+  }
+  void init() {
+    display = XOpenDisplay(nullptr);
+    require(display, "opening X display failed");
+    int ignored;
+    require(XDamageQueryExtension(display, &damage_event, &ignored), "XDamage unavailable");
+    int major = 1, minor = 0;
+    require(XFixesQueryExtension(display, &cursor_event, &ignored) &&
+            XFixesQueryVersion(display, &major, &minor) && major >= 1, "XFixes cursor tracking unavailable");
+    require(XShmQueryExtension(display), "MIT-SHM unavailable");
+    const int screen = DefaultScreen(display);
+    allocateShm(DisplayWidth(display, screen), DisplayHeight(display, screen));
     damage = XDamageCreate(display, RootWindow(display, screen), XDamageReportNonEmpty);
     require(damage != 0, "creating XDamage failed");
     parts = XFixesCreateRegion(display, nullptr, 0);
     XFixesSelectCursorInput(display, RootWindow(display, screen), XFixesDisplayCursorNotifyMask);
+    if (XRRQueryExtension(display, &randr_event, &ignored)) {
+      XRRSelectInput(display, RootWindow(display, screen), RRScreenChangeNotifyMask);
+      randr_available = true;
+    }
     XFlush(display);
   }
   int fd() const override { return ConnectionNumber(display); }
   std::pair<int, int> dimensions() const override { return {width, height}; }
-  bool drainDamage() override {
-    bool dirty = false;
+  /** Reads queued X events into the damage, cursor, and RandR resize flags. */
+  void drainEvents(bool& dirty_flag) {
     while (XPending(display)) {
       XEvent event; XNextEvent(display, &event);
-      if (event.type == damage_event + XDamageNotify) dirty = true;
+      if (event.type == damage_event + XDamageNotify) dirty_flag = true;
       if (event.type == cursor_event + XFixesCursorNotify) cursor_dirty = true;
+      if (randr_available && event.type == randr_event + RRScreenChangeNotify) {
+        XRRUpdateConfiguration(&event);
+        resized = true;
+        dirty_flag = true;
+      }
     }
-    return dirty;
+  }
+  bool drainDamage() override {
+    drainEvents(pending_damage);
+    return std::exchange(pending_damage, false);
+  }
+  /** Reallocates the shared image when the root size changed, reporting rebind so the caller rebinds its encoder. */
+  SourceChange pollChange() override {
+    drainEvents(pending_damage);
+    if (!resized) return SourceChange::none;
+    resized = false;
+    const int screen = DefaultScreen(display);
+    const int next_width = DisplayWidth(display, screen), next_height = DisplayHeight(display, screen);
+    if (next_width == width && next_height == height) return SourceChange::none;
+    releaseShm();
+    allocateShm(next_width, next_height);
+    rects.clear();
+    rects_valid = false;
+    pending_damage = true;
+    return SourceChange::rebind;
   }
   bool cursorSupported() const override { return true; }
   std::optional<CursorImage> cursor(bool force) override {
@@ -146,10 +210,19 @@ class X11CaptureSource final : public CaptureSource {
       rects_valid = true;
     }
   }
+  /** Fetches pixels into target, turning a resize race into a thrown error instead of Xlib's fatal exit. */
+  bool fetchImage(const Window root, XImage* target, int x, int y) {
+    bool requested = false, failed = false;
+    {
+      XErrorGuard guard(display, failed, false);
+      requested = XShmGetImage(display, root, target, x, y, AllPlanes);
+    }
+    return requested && !failed;
+  }
   FrameView grab(int x, int y, int width, int height) {
     const Window root = RootWindow(display, DefaultScreen(display));
     if (x == 0 && y == 0 && width == image->width && height == image->height) {
-      require(XShmGetImage(display, root, image, 0, 0, AllPlanes), "XShmGetImage failed");
+      require(fetchImage(root, image, 0, 0), "XShmGetImage failed");
       return {reinterpret_cast<const uint8_t*>(image->data), image->bytes_per_line,
               image->width, image->height, pixelFormat(), 0, 0};
     }
@@ -159,7 +232,7 @@ class X11CaptureSource final : public CaptureSource {
     require(scratch, "creating sub-rect X image failed");
     scratch->data = shm.shmaddr;
     require(scratch->bytes_per_line == width * 4, "unexpected sub-rect X image stride");
-    const bool ok = XShmGetImage(display, root, scratch, x, y, AllPlanes);
+    const bool ok = fetchImage(root, scratch, x, y);
     FrameView view{reinterpret_cast<const uint8_t*>(scratch->data), scratch->bytes_per_line,
                    width, height, pixelFormat(), x, y};
     scratch->data = nullptr;

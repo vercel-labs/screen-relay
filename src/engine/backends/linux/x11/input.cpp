@@ -4,6 +4,8 @@
 #include <X11/XKBlib.h>
 #include <X11/keysym.h>
 #include <X11/extensions/XTest.h>
+#include <X11/extensions/Xrandr.h>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <map>
@@ -35,7 +37,9 @@ class X11Input final : public InputBackend {
     TimePoint tapped{};
   };
   Display* display = nullptr;
-  uint16_t width = 0, height = 0;
+  std::atomic<uint16_t> width{0}, height{0};
+  int randr_event = 0;
+  bool randr_available = false;
   int columns = 1;
   uint64_t typed = 0;
   std::map<KeySym, KeyCode> layout;
@@ -60,6 +64,10 @@ class X11Input final : public InputBackend {
       throw std::runtime_error("input requires the XTest extension");
     }
     width = uint16_t(root_width); height = uint16_t(root_height);
+    if (XRRQueryExtension(display, &randr_event, &error)) {
+      XRRSelectInput(display, RootWindow(display, screen), RRScreenChangeNotifyMask);
+      randr_available = true;
+    }
     findSpares();
     findModifiers();
     worker = std::thread([this] { run(); });
@@ -70,7 +78,9 @@ class X11Input final : public InputBackend {
     if (worker.joinable()) worker.join();
     XCloseDisplay(display);
   }
-  std::pair<uint16_t, uint16_t> dimensions() const override { return {width, height}; }
+  std::pair<uint16_t, uint16_t> dimensions() const override {
+    return {width.load(std::memory_order_acquire), height.load(std::memory_order_acquire)};
+  }
   const char* name() const override { return "x11"; }
   std::optional<NativeKey> nativeKey(uint16_t usage) const override {
     const int keycode = hidKeycode(usage);
@@ -155,7 +165,19 @@ class X11Input final : public InputBackend {
     restoreSpares();
     XSync(display, False);
   }
+  /** Drains queued X events and refreshes the root size after a RandR change. */
+  void refreshDimensions() {
+    while (XPending(display)) {
+      XEvent event; XNextEvent(display, &event);
+      if (!randr_available || event.type != randr_event + RRScreenChangeNotify) continue;
+      XRRUpdateConfiguration(&event);
+      const int screen = DefaultScreen(display);
+      width.store(uint16_t(DisplayWidth(display, screen)), std::memory_order_release);
+      height.store(uint16_t(DisplayHeight(display, screen)), std::memory_order_release);
+    }
+  }
   void apply(const InputJob& job) {
+    refreshDimensions();
     switch (job.kind) {
       case InputJob::Kind::key:
         if (job.press) held.insert(job.code); else held.erase(job.code);
