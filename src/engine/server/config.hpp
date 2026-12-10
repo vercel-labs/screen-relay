@@ -12,7 +12,7 @@
 namespace relay {
 
 struct Config {
-  std::string bind = "127.0.0.1", viewer, token, origin, authority, cert, key, backend, output, encoder = "auto";
+  std::string bind = "127.0.0.1", viewer, token, token_file, origin, authority, cert, key, backend, output, encoder = "auto";
   unsigned port = 8080;
   unsigned fps = 60;
   bool virtual_display = false, virtual_display_main = false;
@@ -34,39 +34,57 @@ bool parseConfig(int argc, char** argv, Config& config);
 bool secretEqual(const std::string& a, const std::string& b);
 std::string header(lws* wsi, lws_token_indexes token);
 bool authenticated(const Config& config, lws* wsi, bool websocket = false);
+/** Validates permissions and reads a 64-character lowercase hex token from path. */
+bool readTokenFile(const std::string& path, std::string& token, std::string* error = nullptr);
+/** True for an optional grant label up to 32 safe ASCII characters. */
+bool validGrantLabel(const std::string& label);
 
-enum class GrantScope { watch, control };
+enum class GrantScope { watch, control, owner };
+
+/** Returns the wire name of a grant scope. */
+const char* grantScopeName(GrantScope scope);
 
 class Grants {
  public:
   using Clock = std::chrono::steady_clock;
   static constexpr size_t capacity = 32;
   static constexpr uint64_t max_ttl = 3600;
-  enum class Use : uint8_t { unused, reserved, used };
+  static constexpr uint64_t max_owner_ttl = 43200;
+  static constexpr uint64_t max_ticket_ttl = 600;
+  static constexpr size_t max_label = 32;
   struct Grant {
     uint64_t id;
     std::string token;
+    std::string ticket;
     GrantScope scope;
+    std::string label;
     Clock::time_point expires;
-    bool single = false;
-    Use use = Use::unused;
+    Clock::time_point ticket_expires;
+    bool redeemed = false;
   };
-  uint64_t issue(std::string token, GrantScope scope, Clock::time_point now, uint64_t ttl, bool single = false);
-  /** The live grant for a token, regardless of its single-connection state. */
+  struct Redeemed {
+    uint64_t id;
+    std::string token;
+    GrantScope scope;
+    uint64_t expires_in;
+  };
+  /** Returns the maximum TTL in seconds allowed for scope. */
+  static uint64_t maxTtl(GrantScope scope);
+  /** Issues a scoped grant with a session token and a single-use redemption ticket. */
+  uint64_t issue(std::string token, std::string ticket, GrantScope scope, Clock::time_point now,
+                 uint64_t ttl, std::string label = {});
+  /** Redeems a single-use ticket once and erases it from memory; returns false when invalid or expired. */
+  bool redeem(const std::string& ticket, Clock::time_point now, Redeemed& out);
+  /** Returns the live grant for a session token; unredeemed owner grants are inactive until redeemed. */
   const Grant* find(const std::string& token, Clock::time_point now) const;
-  /** The live grant for a token when a single-connection grant may still open a connection. */
-  const Grant* available(const std::string& token, Clock::time_point now) const;
   bool active(uint64_t id, Clock::time_point now) const;
-  /** Claims a single-connection grant for a WebSocket that is opening now; false when it is reserved or used. */
-  bool claim(uint64_t id);
-  /** Reserves a single-connection grant for a negotiating RTC session; false when it is reserved or used. */
-  bool reserve(uint64_t id);
-  /** Marks a reserved single-connection grant as used once its RTC session connects. */
-  void commit(uint64_t id);
-  /** Frees a reserved single-connection grant that never connected; a used grant stays used. */
-  void release(uint64_t id);
+  /** Prunes expired grants and returns the live entries without modifying redemption state. */
+  std::vector<Grant> list(Clock::time_point now);
   bool revoke(uint64_t id);
+  /** Revokes every grant, or only owner-scoped grants when owner_only is true. */
+  size_t revokeAll(bool owner_only = false);
  private:
+  void prune(Clock::time_point now);
   std::vector<Grant> grants;
   uint64_t last_id = 0;
 };

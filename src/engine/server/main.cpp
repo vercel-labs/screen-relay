@@ -82,17 +82,45 @@ int main(int argc, char** argv) {
   ws_retry.secs_since_valid_ping = 15;
   ws_retry.secs_since_valid_hangup = 30;
   lws_context_creation_info info{};
-  info.port = int(config.port); info.iface = config.bind.c_str(); info.protocols = protocols; info.user = &s;
+  info.options = LWS_SERVER_OPTION_EXPLICIT_VHOSTS;
+  info.user = &s;
   info.fd_limit_per_thread = 1024;
-  info.alpn = "http/1.1";
-  info.retry_and_idle_policy = &ws_retry;
-  if (!config.cert.empty()) {
-    info.options |= LWS_SERVER_OPTION_DO_SSL_GLOBAL_INIT;
-    info.ssl_cert_filepath = config.cert.c_str(); info.ssl_private_key_filepath = config.key.c_str();
-  }
   info.uid = -1; info.gid = -1;
+  if (!config.cert.empty()) info.options |= LWS_SERVER_OPTION_DO_SSL_GLOBAL_INIT;
   s.context = lws_create_context(&info);
-  if (!s.context) { std::cerr << "Cannot listen on " << config.bind << ':' << config.port << '\n'; s.hub.stop(); return 1; }
+  if (!s.context) { std::cerr << "Cannot create server context\n"; s.hub.stop(); return 1; }
+  lws_context_creation_info main_info{};
+  main_info.vhost_name = "main";
+  main_info.port = int(config.port);
+  main_info.iface = config.bind.c_str();
+  main_info.protocols = protocols;
+  main_info.alpn = "http/1.1";
+  main_info.retry_and_idle_policy = &ws_retry;
+  if (!config.cert.empty()) {
+    main_info.options |= LWS_SERVER_OPTION_DO_SSL_GLOBAL_INIT;
+    main_info.ssl_cert_filepath = config.cert.c_str();
+    main_info.ssl_private_key_filepath = config.key.c_str();
+  }
+  if (!lws_create_vhost(s.context, &main_info)) {
+    std::cerr << "Cannot listen on " << config.bind << ':' << config.port << '\n';
+    lws_context_destroy(s.context); s.context = nullptr; s.hub.stop(); return 1;
+  }
+  int admin_port = 0;
+  if (!config.token.empty()) {
+    lws_context_creation_info admin_info{};
+    admin_info.vhost_name = "admin";
+    admin_info.port = 0;
+    admin_info.iface = "127.0.0.1";
+    admin_info.protocols = protocols;
+    admin_info.alpn = "http/1.1";
+    admin_info.retry_and_idle_policy = &ws_retry;
+    s.admin_vhost = lws_create_vhost(s.context, &admin_info);
+    admin_port = s.admin_vhost ? lws_get_vhost_listen_port(s.admin_vhost) : 0;
+    if (!s.admin_vhost || admin_port <= 0) {
+      std::cerr << "Cannot listen on loopback admin port\n";
+      lws_context_destroy(s.context); s.context = nullptr; s.hub.stop(); return 1;
+    }
+  }
   s.wake->set(s.context);
   s.screenshot.start(s.context);
   std::unique_ptr<relay::ClipboardBackend> clipboard;
@@ -104,7 +132,8 @@ int main(int argc, char** argv) {
   lws_sul_schedule(s.context, 0, &heartbeat, heartbeatTick, 100000);
   int result = 0;
   std::cerr << "Relay listening on " << config.bind << ':' << config.port << '\n';
-  std::cout << "{\"ready\":true,\"pid\":" << getpid() << ",\"port\":" << config.port << "}" << std::endl;
+  std::cout << "{\"ready\":true,\"pid\":" << getpid() << ",\"port\":" << config.port
+            << (admin_port > 0 ? ",\"admin_port\":" + std::to_string(admin_port) : "") << "}" << std::endl;
 #ifdef RELAY_BACKEND_macos
   relay::RecoveryPolicy recovery;
   double recoveryDue = 0;

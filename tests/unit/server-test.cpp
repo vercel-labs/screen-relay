@@ -243,8 +243,8 @@ int main() {
   {
     Grants grants;
     const auto start = Grants::Clock::now();
-    const auto watch = grants.issue("watch", GrantScope::watch, start, 1);
-    const auto control = grants.issue("control", GrantScope::control, start, 2);
+    const auto watch = grants.issue("watch", "ticket-watch", GrantScope::watch, start, 1, "alice");
+    const auto control = grants.issue("control", "ticket-control", GrantScope::control, start, 2, "bob");
     assert(watch && control && watch != control);
     assert(grants.find("watch", start)->scope == GrantScope::watch);
     assert(grants.find("control", start)->scope == GrantScope::control);
@@ -253,58 +253,33 @@ int main() {
     assert(!grants.find("watch", start + std::chrono::seconds(1)));
     assert(grants.revoke(control) && !grants.active(control, start));
     for (size_t i = 0; i < Grants::capacity; ++i) {
-      assert(grants.issue(std::to_string(i), GrantScope::watch, start + std::chrono::seconds(2), 1));
+      assert(grants.issue("tok-" + std::to_string(i), "tkt-" + std::to_string(i), GrantScope::watch,
+                          start + std::chrono::seconds(2), 1));
     }
-    assert(!grants.issue("full", GrantScope::watch, start + std::chrono::seconds(2), 1));
-    assert(grants.find("0", start + std::chrono::seconds(2)));
+    assert(!grants.issue("full", "tkt-full", GrantScope::watch, start + std::chrono::seconds(2), 1));
+    assert(grants.find("tok-0", start + std::chrono::seconds(2)));
   }
   {
     Grants grants;
     const auto start = Grants::Clock::now();
-    const auto once = grants.issue("once", GrantScope::control, start, 60, true);
-    assert(grants.find("once", start) && grants.available("once", start));
-    assert(grants.reserve(once));
-    assert(grants.find("once", start) && !grants.available("once", start));
-    assert(!grants.reserve(once) && !grants.claim(once));
-    grants.release(once);
-    assert(grants.find("once", start) && grants.available("once", start));
-    assert(grants.claim(once));
-    assert(grants.find("once", start) && !grants.available("once", start));
-    assert(!grants.claim(once) && !grants.reserve(once));
-    assert(grants.active(once, start));
-    assert(grants.revoke(once) && !grants.active(once, start) && !grants.claim(once) && !grants.find("once", start));
-  }
-  {
-    Grants grants;
-    const auto start = Grants::Clock::now();
-    const auto once = grants.issue("once", GrantScope::control, start, 60, true);
-    assert(grants.reserve(once));
-    grants.commit(once);
-    assert(grants.find("once", start)->use == Grants::Use::used);
-    assert(grants.find("once", start) && !grants.available("once", start));
-    grants.release(once);
-    assert(grants.find("once", start) && !grants.available("once", start));
-    assert(!grants.claim(once) && !grants.reserve(once));
-    assert(grants.revoke(once) && !grants.active(once, start) && !grants.find("once", start));
-  }
-  {
-    Grants grants;
-    const auto start = Grants::Clock::now();
-    const auto many = grants.issue("many", GrantScope::control, start, 60);
-    assert(grants.available("many", start));
-    assert(grants.reserve(many) && grants.available("many", start));
-    grants.commit(many);
-    assert(grants.available("many", start));
-    grants.release(many);
-    assert(grants.available("many", start));
-    assert(grants.claim(many) && grants.claim(many) && grants.find("many", start) && grants.available("many", start));
-  }
-  {
-    Grants grants;
-    const auto start = Grants::Clock::now();
-    const auto once = grants.issue("once", GrantScope::control, start, 60, true);
-    assert(grants.claim(once));
-    assert(!grants.issue("once", GrantScope::control, start, 60, true));
+    assert(!grants.issue("same", "same", GrantScope::watch, start, 60));
+    assert(!grants.issue("badlabel", "tkt-bad", GrantScope::watch, start, 60, "bad/label"));
+    assert(!grants.issue("toobig", "tkt-big", GrantScope::control, start, Grants::max_ttl + 1));
+    const auto owner = grants.issue("owner-tok", "owner-tkt", GrantScope::owner, start, Grants::max_owner_ttl, "laptop");
+    assert(owner != 0);
+    assert(!grants.find("owner-tok", start));
+    Grants::Redeemed redeemed{};
+    assert(!grants.redeem("owner-tkt", start + std::chrono::seconds(Grants::max_ticket_ttl), redeemed));
+    assert(grants.redeem("owner-tkt", start + std::chrono::seconds(10), redeemed));
+    assert(redeemed.id == owner && redeemed.token == "owner-tok" && redeemed.scope == GrantScope::owner);
+    assert(redeemed.expires_in == Grants::max_owner_ttl - 10);
+    assert(!grants.redeem("owner-tkt", start + std::chrono::seconds(11), redeemed));
+    assert(grants.find("owner-tok", start + std::chrono::seconds(11))->scope == GrantScope::owner);
+    const auto guest = grants.issue("guest-tok", "guest-tkt", GrantScope::watch, start, 120, "guest");
+    assert(guest && grants.list(start).size() == 2);
+    assert(grants.revokeAll(true) == 1 && !grants.active(owner, start) && grants.active(guest, start));
+    assert(grants.revokeAll(false) == 1 && grants.list(start).empty());
+    assert(validGrantLabel("") && validGrantLabel("Alice-01_test.ok") && !validGrantLabel(std::string(33, 'a')));
   }
   {
     unsigned char first[300] = {}, second[300] = {};
