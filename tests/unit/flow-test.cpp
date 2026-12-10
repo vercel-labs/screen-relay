@@ -653,5 +653,18 @@ int main() {
   }
   assert(recovering.target_bitrate == 8000000 && recovering.recovery_bitrate == 0);
 
+  FlowControl sub_cadence;
+  sub_cadence.configure(1000000, 8000000, 40000000, 60);
+  uint32_t sub_seq = 0;
+  for (uint64_t now = 100000; now <= 4000000; now += 10000) {
+    if ((now - 100000) % 30000 == 0) {
+      assert(sub_cadence.enqueue(++sub_seq, 20000, now, now) && sub_cadence.sent(sub_seq, now));
+      assert(sub_cadence.ack(sub_seq, now + 5000));
+    } else {
+      sub_cadence.update(now);
+    }
+  }
+  assert(sub_cadence.target_bitrate > 8000000);
+
   std::cout << "flow policy checks passed\n";
 }
