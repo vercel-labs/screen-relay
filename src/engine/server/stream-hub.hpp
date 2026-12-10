@@ -117,7 +117,7 @@ class StreamHub {
   /** Stops the capture and encode worker and clears all subscribers; transitions to stopped. */
   void stop();
 
-  /** Attaches a subscriber; a video subscriber starts capture or requests an IDR, and tracks.video = false starts it suspended. */
+  /** Attaches a subscriber; a video subscriber starts capture or requests an IDR, and tracks.video = false starts it suspended. Watch subscribers never receive clipboard notices. */
   std::shared_ptr<Subscriber> attach(SubscriberRole role, uint32_t viewer_generation, bool clipboard_notices,
                                      SubscriberSinks sinks = {}, Tracks tracks = {});
   /** Detaches a subscriber; seamlessly hands off flow control or transitions streaming -> idle when empty. */

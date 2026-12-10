@@ -785,7 +785,8 @@ int rtcOfferStart(lws* wsi, HttpResponse* response, Server* s) {
   cb.wake = [wake = s->wake] { wake->cancel(); };
   cb.request_keyframe = [s] { s->hub.requestKeyframe(); };
   cb.profile_level_id = [s] { return s->hub.profileLevelId(); };
-  auto session = std::make_shared<RtcSession>(s->config.ice_servers, can_input, response->grant_id == 0, std::move(cb));
+  auto session = std::make_shared<RtcSession>(s->config.ice_servers, can_input,
+                                              rtcAllowsClipboard(response->grant_id == 0, can_input), std::move(cb));
   s->rtc.offer.client = wsi;
   s->rtc.offer.session = session;
   s->rtc.offer.stage = Server::RtcOfferStage::gathering;
@@ -1445,14 +1446,17 @@ int serve(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t le
             sinks.cursor = [weak_rtc](uint32_t generation, const CursorImage& cursor) {
               if (auto locked = weak_rtc.lock()) locked->pushCursor(generation, cursor);
             };
-            sinks.clipboard = [weak_rtc](uint32_t generation) {
-              if (auto locked = weak_rtc.lock()) locked->pushClipboardNotice(generation);
-            };
+            const SubscriberRole role = offer_can_input ? SubscriberRole::rtc : SubscriberRole::watch;
+            const bool can_receive_clipboard = rtcAllowsClipboard(offer_grant_id == 0, offer_can_input);
+            if (can_receive_clipboard) {
+              sinks.clipboard = [weak_rtc](uint32_t generation) {
+                if (auto locked = weak_rtc.lock()) locked->pushClipboardNotice(generation);
+              };
+            }
             sinks.audio = [weak_rtc](uint32_t, const AudioPacket& packet) {
               if (auto locked = weak_rtc.lock()) locked->pushAudio(packet.frame);
             };
-            const SubscriberRole role = offer_can_input ? SubscriberRole::rtc : SubscriberRole::watch;
-            auto sub = s->hub.attach(role, ++s->nextGeneration, offer_grant_id == 0, std::move(sinks),
+            auto sub = s->hub.attach(role, ++s->nextGeneration, can_receive_clipboard, std::move(sinks),
                                      StreamHub::Tracks{true, finished->audioNegotiated() ? AudioFormat::opus : AudioFormat::none});
             if (!sub) {
               if (offer_grant_id != 0) s->grants.release(offer_grant_id);
@@ -1487,7 +1491,7 @@ int serve(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t le
               }
               const uint64_t session_id = ++s->rtc.next_session_id;
               s->rtc.active.push_back({session_id, std::move(finished), sub, sub->id, offer_grant_id,
-                                       offer_can_input, Server::InputLease::idle, offer_grant_id == 0});
+                                       offer_can_input, Server::InputLease::idle, can_receive_clipboard});
               s->assignRtcInput();
               response->rtc_session_id = session_id;
               response->image = new std::vector<uint8_t>(answer.begin(), answer.end());

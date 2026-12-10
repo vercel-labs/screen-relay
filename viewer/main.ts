@@ -164,6 +164,20 @@ function settleAwaitingCopy(changed: boolean) {
   clipboard.resolve(changed);
   clipboard = { state: 'idle' };
 }
+/** True while this page may sync the host clipboard: the owner, and controlling rather than viewing. */
+function clipboardSyncAllowed(): boolean {
+  return access === 'owner' && !viewOnly;
+}
+/** True while a host clipboard write may run now; automatic writes also need focus and the Clipboard API. */
+function clipboardWriteAllowed(manual: boolean): boolean {
+  return clipboardSyncAllowed() && Boolean((globalThis as any).navigator?.clipboard?.writeText) && (manual || document.hasFocus());
+}
+/** Drops every queued or in-flight clipboard sync by advancing the epoch, so nothing from before a control or access change can replay. */
+function resetClipboardSync() {
+  clipboardEpoch++;
+  settleAwaitingCopy(false);
+  clipboard = { state: 'idle' };
+}
 function shouldUploadLocalPaste(localText: string): boolean {
   if (!localText) return false;
   switch (clipboard.state) {
@@ -182,6 +196,7 @@ async function readRemoteClipboard(): Promise<string | null> {
   return typeof data?.text === 'string' ? data.text : null;
 }
 async function writeRemoteClipboard(local: string): Promise<boolean> {
+  if (!clipboardSyncAllowed()) return false;
   const current = clipboardEpoch, previous = clipboard, pullId = clipboardPullId, revision = clipboardRevision;
   const text = local.replace(/\r\n/g, '\n');
   const response = await fetch('/clipboard', { method: 'POST', cache: 'no-store', redirect: 'error', headers: { ...authHeaders(), 'Content-Type': 'text/plain;charset=utf-8' }, body: text, signal: AbortSignal.timeout(5000) });
@@ -193,10 +208,10 @@ async function writeRemoteClipboard(local: string): Promise<boolean> {
   }
   return true;
 }
-function writeHostClipboard(text: string): Promise<void> {
+function writeHostClipboard(text: string, manual = false): Promise<void> {
   const token = ++hostWriteToken, currentEpoch = clipboardEpoch, pending = clipboard;
   const write = async () => {
-    if (currentEpoch !== clipboardEpoch || clipboard !== pending) throw new Error('superseded');
+    if (currentEpoch !== clipboardEpoch || clipboard !== pending || !clipboardWriteAllowed(manual)) throw new Error('superseded');
     await navigator.clipboard.writeText(text);
   };
   const result = (token === completedHostWriteToken + 1 ? write() : hostWriteChain.then(write)).finally(() => {
@@ -206,6 +221,7 @@ function writeHostClipboard(text: string): Promise<void> {
   return result;
 }
 async function pullRemoteClipboard(manual = false): Promise<void> {
+  if (!clipboardSyncAllowed()) return;
   settleAwaitingCopy(!manual);
   const pullId = ++clipboardPullId, currentEpoch = clipboardEpoch;
   clipboard = { state: 'pulling', id: pullId, manual };
@@ -226,7 +242,7 @@ async function pullRemoteClipboard(manual = false): Promise<void> {
       clipboard = { state: 'idle' };
       return;
     }
-    await writeHostClipboard(text);
+    await writeHostClipboard(text, manual);
     if (!isCurrent()) {
       if (manual) throw new Error('superseded');
       return;
@@ -240,14 +256,14 @@ async function pullRemoteClipboard(manual = false): Promise<void> {
 }
 function remoteClipboardChanged(gen: number) {
   const active = currentGeneration();
-  if (!active || gen !== active) return;
+  if (!active || gen !== active || !clipboardSyncAllowed()) return;
   clipboardRevision++;
   settleAwaitingCopy(true);
-  if (document.hasFocus() && navigator.clipboard?.writeText) pullRemoteClipboard().catch(() => {});
+  if (clipboardWriteAllowed(false)) pullRemoteClipboard().catch(() => {});
   else clipboard = { state: 'remote-pending-local', remoteText: null, blurredSince: !document.hasFocus() };
 }
 function retryPendingRemoteCopy() {
-  if (clipboard.state !== 'remote-pending-local' || clipboard.blurredSince || !clipboard.remoteText || !document.hasFocus() || !navigator.clipboard?.writeText) return;
+  if (clipboard.state !== 'remote-pending-local' || !clipboardWriteAllowed(false) || clipboard.blurredSince || !clipboard.remoteText) return;
   const pending = clipboard, text = clipboard.remoteText, currentEpoch = clipboardEpoch;
   writeHostClipboard(text).then(() => {
     if (currentEpoch !== clipboardEpoch || clipboard !== pending) return;
@@ -256,6 +272,7 @@ function retryPendingRemoteCopy() {
   }, () => {});
 }
 function expectRemoteCopy() {
+  if (!clipboardSyncAllowed()) return;
   if (clipboard.state === 'awaiting-copy') {
     clearTimeout(clipboard.timer);
     const intent = clipboard, generation = ++intent.generation;
@@ -1803,6 +1820,7 @@ function openWs(current: number) {
     if (e.code === CLOSE_TAKEN || e.code === CLOSE_BUSY) retry = 0;
     if ((!opened || e.code === CLOSE_TAKEN || e.code === CLOSE_BUSY) && !viewOnly) {
       viewOnly = true;
+      resetClipboardSync();
       applyControl();
       if (e.code === CLOSE_BUSY) {
         setStatus('Control busy · connecting view-only');
@@ -2162,6 +2180,7 @@ function setViewOnly(next: boolean) {
   release();
   viewOnly = next;
   takeRequested = !next;
+  resetClipboardSync();
   applyControl();
   connect();
 }
@@ -2223,6 +2242,7 @@ document.addEventListener('fullscreenchange', () => {
 panels.clipboard.addEventListener('click', (e) => {
   const button = (e.target as Element).closest('[data-clipboard]') as HTMLElement | null;
   if (!button) return;
+  if (!clipboardSyncAllowed()) return;
   const pull = button.dataset.clipboard === 'pull';
   const current = clipboardEpoch;
   if (!pull) settleAwaitingCopy(false);
@@ -2278,6 +2298,7 @@ function replaceAccess(value: string, next: Access) {
   access = next;
   viewOnly = next === 'watch';
   takeRequested = false;
+  resetClipboardSync();
   reconnectMode = 'automatic';
   retry = 0;
   dispatchAudio({ type: 'session-reset' });
