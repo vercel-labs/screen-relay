@@ -341,6 +341,12 @@ bool envelope(const std::vector<uint8_t>& b, uint32_t& gen, uint32_t& seq, uint1
   gen = u32(b.data()+8); seq = u32(b.data()+12); flags = u16(b.data()+6);
   return gen != 0;
 }
+/** Writes one line to stderr naming the channel and fields of an input event an InputController rejected. */
+void logInvalidInput(const char* channel, const InputEvent& event) {
+  std::cerr << "Invalid input on " << channel << ": type=" << unsigned(event.type) << " code=" << event.code
+            << " value=" << event.value << " buttons=" << event.buttons << " modifiers=" << event.modifiers
+            << " reserved=" << unsigned(event.reserved) << '\n';
+}
 }  // namespace
 bool Server::controlMessage() {
   const auto& b = control_received;
@@ -368,7 +374,10 @@ bool Server::streamMessage(ViewerSlot& slot) {
   if (b[5] == 3) {
     if (b.size() != 36 || seq || flags || gen != slot.sub->generation) return false;
     if (!ownsInput(slot.sub)) return true;
-    return input->apply(inputEvent(b.data() + 20)) != InputStatus::invalid;
+    const InputEvent event = inputEvent(b.data() + 20);
+    if (input->apply(event) != InputStatus::invalid) return true;
+    logInvalidInput("stream", event);
+    return false;
   }
   if (b[5] == message_mic) {
     if (slot.sub->audio_format == AudioFormat::none) return false;
@@ -1521,7 +1530,8 @@ int serve(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t le
         }
         for (const auto& record : active.session->takeInput()) {
           if (s->ownsInput(active.sub) && s->input && s->input->pending() < max_queued_events) {
-            s->input->apply(inputEvent(record.data()));
+            const InputEvent event = inputEvent(record.data());
+            if (s->input->apply(event) == InputStatus::invalid) logInvalidInput("rtc", event);
           }
         }
         for (const auto& payload : active.session->takeMic()) {
