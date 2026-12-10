@@ -633,6 +633,11 @@ int main() {
     assert(!rtcSessionAuthorized(false, 7, 8));
     assert(!rtcSessionAuthorized(false, 0, 0));
 
+    assert(rtcAllowsClipboard(true, true));
+    assert(!rtcAllowsClipboard(true, false));
+    assert(!rtcAllowsClipboard(false, true));
+    assert(!rtcAllowsClipboard(false, false));
+
     assert(rtcAdmission(0, 0, 0, 0, 7, false).allowed);
     assert(rtcAdmission(2, 1, 1, 1, 7, false).allowed);
     assert(!rtcAdmission(2, 2, 1, 1, 7, false).allowed);

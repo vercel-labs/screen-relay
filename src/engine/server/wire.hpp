@@ -75,6 +75,8 @@ ConnectionPlan connectionPlan(Socket socket, size_t viewerCount, bool streamOwns
                               size_t grantViewerCount, bool grant, bool inputViewerHasGrant);
 /** True when a caller may replace or tear down an active WebRTC session owned by sessionGrantId (0 = session token owner). */
 bool rtcSessionAuthorized(bool callerIsOwner, uint64_t callerGrantId, uint64_t sessionGrantId);
+/** True when an RTC session may receive clipboard notices: only an interactive owner session, never a view-only one or a grant. */
+bool rtcAllowsClipboard(bool isOwner, bool canInput);
 /** Result of checking whether a WebRTC offer fits total and delegated viewer limits. */
 struct RtcAdmission {
   bool allowed = false;

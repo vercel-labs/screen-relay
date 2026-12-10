@@ -757,12 +757,15 @@ test('an automatic reconnect claims idle input without taking it from another ow
   assert.equal(app.sockets.at(-1).url, 'ws://localhost/stream?view=1');
 });
 
-function clipboardViewer(remoteText = '', upload, { read, write, localRead, ready = true } = {}) {
+function clipboardViewer(remoteText = '', upload, { read, write, localRead, ready = true, hash = '', rtc } = {}) {
   const posted = [], written = [];
   const json = (body) => ({ ok: true, status: 200, json: async () => body });
   const app = viewer({
+    hash, rtc,
     fetch: async (path, options = {}) => {
-      if (path === '/capabilities') return json({ fps: 60, clipboard: true });
+      if (path === '/capabilities') return json({ fps: 60, clipboard: true, rtc: Boolean(rtc) });
+      if (rtc && path === '/rtc/config') return json({ enabled: true });
+      if (rtc && (path === '/rtc' || path.startsWith('/rtc?'))) return { ok: true, headers: { get: () => '/rtc/sessions/7' }, text: async () => 'answer-sdp' };
       if (path === '/clipboard' && options.method === 'POST') { posted.push(options.body); return upload ? upload(options.body) : json({ length: options.body.length }); }
       if (path === '/clipboard') return read ? read() : json({ text: remoteText });
       return { ok: false, status: 404 };
@@ -1197,6 +1200,40 @@ test('a copy after window blur can sync the same remote text again', async () =>
   assert.deepEqual(written, ['remote text', 'remote text']);
 });
 
+const clipboardLinks = [
+  ['a view-only owner', {}, true],
+  ['a watch link', { hash: '#scope=watch' }, false],
+  ['a control link', { hash: '#scope=control' }, false],
+];
+for (const [link, options, viewing] of clipboardLinks) {
+  test(`${link} ignores clipboard notices and never touches the host clipboard`, async () => {
+    const { app, written, posted } = clipboardViewer('remote text', undefined, { ...options, localRead: async () => 'local' });
+    if (viewing) { runInContext('relayViewer.setViewOnly(true)', app.context); app.frame(1); }
+    clipboardNotice(app);
+    clipboardAction(app, 'pull');
+    clipboardAction(app, 'push');
+    await settle();
+    assert.deepEqual(written, []);
+    assert.deepEqual(posted, []);
+  });
+}
+
+test('a queued automatic host write aborts if the page loses focus before it runs', async () => {
+  let releaseFirst, writes = 0;
+  const { app, written, setRemote } = clipboardViewer('first', undefined, {
+    write: () => (++writes === 1 ? new Promise((resolve) => { releaseFirst = resolve; }) : undefined),
+  });
+  clipboardNotice(app);
+  await settle();
+  setRemote('second');
+  clipboardNotice(app);
+  await settle();
+  app.document.focused = false;
+  releaseFirst();
+  await settle();
+  assert.deepEqual(written, ['first']);
+});
+
 test('a viewer that loses input to a takeover reconnects view-only', () => {
   const app = viewer();
   app.sockets[0].onopen();
@@ -1477,6 +1514,28 @@ test('WebRTC clipboard notices pass the active generation and sync remote copies
   events.onmessage({ data: rtcMessage(app, { type: 7, generation: 9 }) });
   await settle();
   assert.deepEqual(written, ['copied-over-rtc']);
+});
+
+test('a view-only owner ignores WebRTC clipboard notices buffered before the handover', async () => {
+  const rtc = fakeRtc();
+  const { app, written } = clipboardViewer('copied-over-rtc', undefined, { rtc, ready: false });
+  runInContext('relayViewer.setViewOnly(true)', app.context);
+  await settle();
+  app.sockets.at(-1).onopen();
+  app.frame(1);
+  await settle();
+  await settle();
+  const peer = rtc.peers[0], events = peer.channels.find((channel) => channel.label === 'events');
+  const video = app.document.querySelector('#video');
+  events.onmessage({ data: rtcMessage(app, { type: 1, generation: 5, sequence: 1 }) });
+  events.onmessage({ data: rtcMessage(app, { type: 7, generation: 5 }) });
+  video.videoWidth = 1280;
+  video.videoHeight = 720;
+  peer.connect();
+  video.handlers.playing();
+  await settle();
+  assert.equal(app.sockets.at(-1).readyState, 2);
+  assert.deepEqual(written, []);
 });
 
 const rtcReport = (bytes, frames, width = 1920, height = 1080) => new Map([

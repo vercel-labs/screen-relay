@@ -297,7 +297,7 @@ std::shared_ptr<StreamHub::Subscriber> StreamHub::attach(SubscriberRole role, ui
   sub->role = role;
   sub->state = ViewerState::suspended;
   sub->generation = viewer_generation;
-  sub->clipboard_notices = clipboard_notices;
+  sub->clipboard_notices = clipboard_notices && role != SubscriberRole::watch;
   sub->sinks = std::move(sinks);
   sub->audio_format = tracks.audio;
   sub->audio = tracks.audio;

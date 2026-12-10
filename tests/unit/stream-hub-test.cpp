@@ -218,6 +218,25 @@ int main() {
   }
 
   {
+    uint32_t watch_rtc_clipboard_gen = 0;
+    auto watch_rtc = hub.attach(SubscriberRole::watch, 50, true, {
+        [](const std::shared_ptr<const EncodedFrame>&, uint32_t, uint32_t) {},
+        {},
+        [&watch_rtc_clipboard_gen](uint32_t generation) { watch_rtc_clipboard_gen = generation; },
+        {},
+    });
+    require(watch_rtc != nullptr, "view-only RTC attach failed");
+    auto watch_ws = hub.attach(SubscriberRole::watch, 51, true);
+    require(watch_ws != nullptr, "view-only WebSocket attach failed");
+    hub.notifyClipboard();
+    require(watch_rtc_clipboard_gen == 0, "view-only RTC subscriber received a clipboard notice");
+    require(!watch_ws->clipboard_pending, "view-only WebSocket subscriber received a clipboard notice");
+    hub.detach(watch_rtc->id);
+    hub.detach(watch_ws->id);
+    require(hub.state() == HubState::idle, "view-only clipboard cleanup failed");
+  }
+
+  {
     auto audio_src = std::make_shared<FakeSourceState>();
     StreamHub audio_hub(CaptureSettings{60, 1000000, 8000000, 40000000, "auto"},
                         [audio_src] { return std::make_unique<FakeSource>(audio_src); }, [] {});

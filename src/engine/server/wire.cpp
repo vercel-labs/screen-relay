@@ -127,6 +127,9 @@ bool rtcSessionAuthorized(bool callerIsOwner, uint64_t callerGrantId, uint64_t s
   if (callerIsOwner) return true;
   return callerGrantId != 0 && sessionGrantId != 0 && callerGrantId == sessionGrantId;
 }
+bool rtcAllowsClipboard(bool isOwner, bool canInput) {
+  return isOwner && canInput;
+}
 RtcAdmission rtcAdmission(size_t wsViewerCount, size_t wsGrantViewerCount,
                           size_t rtcViewerCount, size_t rtcGrantViewerCount, uint64_t callerGrantId, bool hasReplaceableGrantRtc) {
   const size_t total = wsViewerCount + rtcViewerCount;
