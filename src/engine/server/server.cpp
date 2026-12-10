@@ -252,9 +252,9 @@ int Server::startStream(lws* wsi, const Target& target, const ConnectionPlan& pl
   slot->sub = std::move(sub);
   slot->width = width;
   slot->height = height;
+  syncInputOwner();
   updateSlotFlow(*slot);
   if (target.audio != AudioFormat::none) lws_callback_on_writable(wsi);
-  syncInputOwner();
   return 0;
 }
 
@@ -393,7 +393,6 @@ void Server::applyTracks(const std::shared_ptr<StreamHub::Subscriber>& sub, cons
 bool Server::trackMessage(ViewerSlot& slot, uint8_t byte) {
   TrackMask mask;
   if (!trackMask(byte, mask)) return false;
-  applyTracks(slot.sub, mask);
   const auto* response = static_cast<HttpResponse*>(lws_wsi_user(slot.viewer));
   if (mask.release_input) {
     if (input_viewer == slot.viewer) {
@@ -410,6 +409,7 @@ bool Server::trackMessage(ViewerSlot& slot, uint8_t byte) {
     input_viewer = slot.viewer; input->resetLocks();
   }
   syncInputOwner();
+  applyTracks(slot.sub, mask);
   updateSlotFlow(slot);
   lws_callback_on_writable(slot.viewer);
   return true;
@@ -1532,7 +1532,6 @@ int serve(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t le
           if (entry.generation != active.sub->generation) continue;
           TrackMask mask;
           if (!trackMask(entry.mask, mask)) continue;
-          s->applyTracks(active.sub, mask);
           if (mask.release_input) {
             if (active.lease == Server::InputLease::held) {
               s->release();
@@ -1549,6 +1548,7 @@ int serve(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t le
             if (s->input) s->input->resetLocks();
           }
           s->syncInputOwner();
+          s->applyTracks(active.sub, mask);
         }
         if (closed_active) continue;
         if (active.sub->audio_format != AudioFormat::none || active.session->micNegotiated()) {
