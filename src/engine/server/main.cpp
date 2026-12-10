@@ -78,10 +78,14 @@ int main(int argc, char** argv) {
   lws_protocols protocols[] = {{"http", relay::callback, sizeof(relay::HttpResponse), 4096, 0, nullptr, 0},
                                {"nsl1", relay::callback, sizeof(relay::HttpResponse), 4096, 0, nullptr, 0},
                                {nullptr, nullptr, 0, 0, 0, nullptr, 0}};
+  static lws_retry_bo_t ws_retry{};
+  ws_retry.secs_since_valid_ping = 15;
+  ws_retry.secs_since_valid_hangup = 30;
   lws_context_creation_info info{};
   info.port = int(config.port); info.iface = config.bind.c_str(); info.protocols = protocols; info.user = &s;
   info.fd_limit_per_thread = 1024;
   info.alpn = "http/1.1";
+  info.retry_and_idle_policy = &ws_retry;
   if (!config.cert.empty()) {
     info.options |= LWS_SERVER_OPTION_DO_SSL_GLOBAL_INIT;
     info.ssl_cert_filepath = config.cert.c_str(); info.ssl_private_key_filepath = config.key.c_str();
