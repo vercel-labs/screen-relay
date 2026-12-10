@@ -157,7 +157,7 @@ class X11Input final : public InputBackend {
         refreshDimensions();
         const WaitReady ready = wait(x11_fd, wake, -1);
         if (ready.wake) wake.consume();
-        if (ready.primary) refreshDimensions();
+        if (ready.source) refreshDimensions();
         lock.lock();
       }
       if (stopping) queue.cancel();
