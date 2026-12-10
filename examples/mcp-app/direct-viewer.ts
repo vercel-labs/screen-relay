@@ -13,26 +13,22 @@ export async function directViewer(origin: string): Promise<string> {
     readFile(new URL("../../dist/viewer/viewer.js", import.meta.url), "utf8"),
     readFile(new URL("./direct-ui.js", import.meta.url), "utf8"),
   ]);
-  let script = replaceOnce(bundle,
-    'new URLSearchParams(location.hash.slice(1)).get("token")', "stream.token ?? null");
-  script = replaceOnce(script,
-    'new URLSearchParams(location.hash.slice(1)).get("scope")', "stream.scope");
-  script = replaceOnce(script,
-    'history.replaceState(null, "", location.pathname + location.search);', "");
-  script = replaceOnce(script, "function replaceAccess(value, next) {", `replaceScopedCredential = (token) => replaceAccess(token, stream.scope);
-  function replaceAccess(value, next) {`);
-  const socketOrigin = 'new URL(`${location.protocol}//${location.host}`)';
-  script = script.includes(socketOrigin)
-    ? replaceOnce(script, socketOrigin, "new URL(stream.url)")
-    : replaceOnce(script,
-      '`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/stream`',
-      'new URL("/stream", stream.url).href.replace(/^http/, "ws")');
   const bootstrap = `
 const relayOrigin = ${JSON.stringify(origin).replaceAll("<", "\\u003c")};
 function startViewer(stream) {
   const fetch = (path, options) => window.fetch(new URL(path, stream.url), options);
   let replaceScopedCredential;
-  ${script}
+  window.__RELAY_EMBED__ = {
+    url: stream.url,
+    token: stream.token ?? "",
+    scope: stream.scope,
+    onReady(replace) { replaceScopedCredential = (token) => replace(token, stream.scope); },
+  };
+  try {
+    ${bundle}
+  } finally {
+    delete window.__RELAY_EMBED__;
+  }
   return replaceScopedCredential;
 }
 ${bridge}`;
