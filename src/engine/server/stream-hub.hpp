@@ -177,8 +177,9 @@ class StreamHub {
   /** Pops the next cursor or video packet ready to write for sub; returns false if nothing is queued. */
   bool popOutbound(const std::shared_ptr<Subscriber>& sub, std::optional<ViewerPacket>& packet,
                    std::optional<CursorImage>& cursor, bool& failed, bool& more_pending);
-  /** Records that sequence was handed to the socket so FlowControl can track wire age. */
-  bool markSent(const std::shared_ptr<Subscriber>& sub, uint32_t sequence, uint64_t now_us);
+  /** Records that sequence was handed to the socket so FlowControl can track wire age; ignores superseded generations. */
+  bool markSent(const std::shared_ptr<Subscriber>& sub, uint32_t sequence, uint64_t now_us,
+                uint32_t viewer_generation = 0);
 
   /** Reports whether this subscriber has timed out or encountered a fatal capture error. */
   bool timedOut(const std::shared_ptr<Subscriber>& sub, uint64_t now_us) const;

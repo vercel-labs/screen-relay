@@ -558,10 +558,13 @@ int Server::writeSlot(ViewerSlot& slot) {
   std::vector<uint8_t> wire;
   if (slot.sub->audio_format != AudioFormat::none) {
     const auto status = hub.audioStatus(slot.sub);
-    if (status.revision != slot.audio_status.revision || status.flags != slot.audio_status.flags) {
-      audioStateMessage(wire, LWS_PRE, hub.generationFor(slot.sub), status.flags, status.revision);
+    const uint32_t current_gen = hub.generationFor(slot.sub);
+    if (status.revision != slot.audio_status.revision || status.flags != slot.audio_status.flags ||
+        current_gen != slot.audio_generation) {
+      audioStateMessage(wire, LWS_PRE, current_gen, status.flags, status.revision);
       if (!writeBinary(wsi, wire)) return -1;
       slot.audio_status = status;
+      slot.audio_generation = current_gen;
       lws_callback_on_writable(wsi);
       return 0;
     }
@@ -617,7 +620,7 @@ int Server::writeSlot(ViewerSlot& slot) {
   if (!writeBinary(wsi, wire)) return -1;
   slot.sub->buffered_bytes = lws_partial_buffered(wsi) ? wire.size() - LWS_PRE : 0;
   slot.last_sent_sequence = packet->sequence;
-  if (!hub.markSent(slot.sub, packet->sequence, steadyMicros())) return -1;
+  if (!hub.markSent(slot.sub, packet->sequence, steadyMicros(), frame_gen)) return -1;
   updateSlotFlow(slot);
   if (more_pending || slot.sub->clipboard_pending) lws_callback_on_writable(wsi);
   return 0;
