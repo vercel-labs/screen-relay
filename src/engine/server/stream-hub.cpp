@@ -12,11 +12,6 @@ T nextNonZero(T& value) {
   return value;
 }
 
-bool healthyRtcController(const StreamHub::Subscriber& sub, uint64_t now_us) {
-  return sub.sinks.frame && sub.role != SubscriberRole::watch && sub.flow.acknowledged &&
-      !sub.flow.paused(now_us) && !sub.flow.timedOut(now_us);
-}
-
 void dropOldestRtcFrame(FlowControl& flow) {
   flow.bytes -= flow.frames.front().bytes;
   flow.frames.pop_front();
@@ -153,6 +148,7 @@ void StreamHub::stop() {
     last_encoder_seq_ = 0;
     active_driver_id_ = 0;
     last_non_controller_idr_us_ = 0;
+    input_owner_id_ = 0;
     for (auto& sub : subscribers_) {
       sub->state = ViewerState::disconnected;
       resetVideoLocked(*sub);
@@ -173,34 +169,39 @@ void StreamHub::resetVideoLocked(Subscriber& sub) {
   sub.wire_to_encoder_seq.clear();
 }
 
+bool StreamHub::healthyRtcOwnerLocked(const Subscriber& sub, uint64_t now_us) const {
+  return sub.sinks.frame && sub.id == input_owner_id_ && sub.flow.acknowledged && !sub.flow.paused(now_us) &&
+      !sub.flow.timedOut(now_us);
+}
+
 uint64_t StreamHub::driverIdLocked(uint64_t now_us) const {
-  uint64_t healthy_rtc_controller = 0;
-  uint64_t healthy_streaming_watch = 0;
-  uint64_t healthy_watch = 0;
+  uint64_t healthy_rtc_owner = 0;
+  uint64_t healthy_streaming_viewer = 0;
+  uint64_t healthy_viewer = 0;
   uint64_t fallback_rtc = 0;
-  uint64_t fallback_watch = 0;
+  uint64_t fallback_viewer = 0;
   for (const auto& sub : subscribers_) {
     if (!sub || !videoActive(sub->state) || sub->failed) continue;
     if (sub->sinks.frame) {
-      if (!healthy_rtc_controller && healthyRtcController(*sub, now_us)) healthy_rtc_controller = sub->id;
+      if (!healthy_rtc_owner && healthyRtcOwnerLocked(*sub, now_us)) healthy_rtc_owner = sub->id;
       if (!fallback_rtc) fallback_rtc = sub->id;
-    } else if (sub->role == SubscriberRole::controller) {
+    } else if (sub->id == input_owner_id_) {
       return sub->id;
-    } else if (sub->role == SubscriberRole::watch) {
-      if (!fallback_watch) fallback_watch = sub->id;
+    } else {
+      if (!fallback_viewer) fallback_viewer = sub->id;
       const bool blocked = sub->flow.paused(now_us) || sub->flow.timedOut(now_us) ||
                            sub->flow.frames.size() >= sub->flow.window;
       if (!blocked) {
-        if (!healthy_watch) healthy_watch = sub->id;
-        if (sub->state == ViewerState::streaming && !healthy_streaming_watch) healthy_streaming_watch = sub->id;
+        if (!healthy_viewer) healthy_viewer = sub->id;
+        if (sub->state == ViewerState::streaming && !healthy_streaming_viewer) healthy_streaming_viewer = sub->id;
       }
     }
   }
-  if (healthy_rtc_controller) return healthy_rtc_controller;
-  if (healthy_streaming_watch) return healthy_streaming_watch;
-  if (healthy_watch) return healthy_watch;
+  if (healthy_rtc_owner) return healthy_rtc_owner;
+  if (healthy_streaming_viewer) return healthy_streaming_viewer;
+  if (healthy_viewer) return healthy_viewer;
   if (fallback_rtc) return fallback_rtc;
-  return fallback_watch;
+  return fallback_viewer;
 }
 
 void StreamHub::dropUnsentLocked(Subscriber& sub) {
@@ -229,7 +230,7 @@ void StreamHub::pushDriverFlowLocked(uint64_t now_us, uint64_t driver_id, uint32
   for (const auto& sub : subscribers_) {
     if (sub->id != driver_id) continue;
     enc_gen = encoder_generation_;
-    if (sub->sinks.frame && !healthyRtcController(*sub, now_us)) {
+    if (sub->sinks.frame && !healthyRtcOwnerLocked(*sub, now_us)) {
       window = 4;
       bitrate = settings_.start_bitrate;
       paused = false;
@@ -318,6 +319,7 @@ std::shared_ptr<StreamHub::Subscriber> StreamHub::attach(SubscriberRole role, ui
 void StreamHub::detach(uint64_t subscriber_id) {
   VideoExit exit;
   bool had_audio = false;
+  bool reset = false;
   {
     std::lock_guard<std::mutex> lock(mutex_);
     const uint64_t now = steadyMicros();
@@ -330,11 +332,13 @@ void StreamHub::detach(uint64_t subscriber_id) {
       resetVideoLocked(**it);
       (*it)->sinks = {};
       subscribers_.erase(it);
+      if (subscriber_id == input_owner_id_) reset = assignInputOwnerLocked(0);
       exit = videoExitLocked(now, prev_driver);
       break;
     }
   }
   applyVideoExit(exit);
+  applyInputOwnerMic(reset);
   if (had_audio) reconcileAudioOutput();
 }
 
@@ -452,14 +456,14 @@ bool StreamHub::onFrame(std::shared_ptr<const EncodedFrame> frame) {
         }
         sub->flow.sent(wire_seq, now);
         rtc_deliveries.emplace_back(sub->sinks.frame, sub->generation, wire_seq);
-        if (sub->id == driver_id && healthyRtcController(*sub, now)) driver_enqueued = true;
+        if (sub->id == driver_id && healthyRtcOwnerLocked(*sub, now)) driver_enqueued = true;
         continue;
       }
 
       if (sub->state == ViewerState::awaiting_idr && !frame->keyframe) continue;
       const uint32_t next_seq = sub->wire_sequence + 1;
       if (!sub->flow.enqueue(next_seq, frame->annex_b.size(), frame->pts_us, now)) {
-        if (sub->id == driver_id && sub->role == SubscriberRole::controller) {
+        if (sub->id == driver_id && sub->id == input_owner_id_) {
           sub->failed = true;
           sub->state = ViewerState::closing;
           notify_ws = true;
@@ -577,7 +581,7 @@ void StreamHub::updateFlow(const std::shared_ptr<Subscriber>& sub, uint64_t now_
       }
       pushDriverFlowLocked(now_us, next_driver, enc_gen, window, bitrate, paused, admit_until, push_flow);
     } else if (sub->id == active_driver_id_) {
-      if (sub->sinks.frame && !healthyRtcController(*sub, now_us) && state_ == HubState::streaming) {
+      if (sub->sinks.frame && !healthyRtcOwnerLocked(*sub, now_us) && state_ == HubState::streaming) {
         ack_enc_gen = encoder_generation_;
         ack_enc_seq = last_encoder_seq_;
       }
@@ -860,25 +864,46 @@ void StreamHub::refreshAudioCapabilities() {
   if (wake_) wake_();
 }
 
-void StreamHub::setInputOwner(uint64_t subscriber_id) {
-  bool reset = false;
-  bool flush = false;
+bool StreamHub::assignInputOwnerLocked(uint64_t subscriber_id) {
+  input_owner_id_ = subscriber_id;
+  if (mic_state_ == MicState::live) mic_state_ = MicState::demanded;
+  bumpAudioRevisionLocked();
+  return mic_state_ != MicState::unavailable;
+}
+
+void StreamHub::applyInputOwnerMic(bool reset) {
+  if (!reset) return;
   {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (subscriber_id == input_owner_id_) return;
-    input_owner_id_ = subscriber_id;
-    if (mic_state_ == MicState::live) mic_state_ = MicState::demanded;
-    bumpAudioRevisionLocked();
-    if (mic_state_ != MicState::unavailable) {
-      reset = true;
-      flush = audio_backend_ != nullptr;
-    }
-  }
-  if (reset) {
     std::lock_guard<std::mutex> lock(mic_mutex_);
     audio_pipeline_.resetMic();
   }
-  if (flush && audio_backend_) audio_backend_->flushMic();
+  if (audio_backend_) audio_backend_->flushMic();
+}
+
+void StreamHub::setInputOwner(uint64_t subscriber_id) {
+  bool reset = false;
+  VideoExit exit;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (subscriber_id == input_owner_id_) return;
+    const uint64_t now = steadyMicros();
+    const uint64_t prev_driver = active_driver_id_;
+    const bool driver_released = prev_driver && prev_driver == input_owner_id_;
+    reset = assignInputOwnerLocked(subscriber_id);
+    const uint64_t next_driver = driverIdLocked(now);
+    if (state_ == HubState::streaming &&
+        (next_driver != prev_driver || driver_released || next_driver == subscriber_id)) {
+      active_driver_id_ = next_driver;
+      if ((next_driver != prev_driver || driver_released) && last_encoder_seq_ > 0) {
+        exit.ack_generation = encoder_generation_;
+        exit.ack_sequence = last_encoder_seq_;
+      }
+      pushDriverFlowLocked(now, next_driver, exit.flow_generation, exit.window, exit.bitrate, exit.paused,
+                           exit.admit_until, exit.push_flow);
+    }
+  }
+  applyVideoExit(exit);
+  applyInputOwnerMic(reset);
   if (wake_) wake_();
 }
 

@@ -4,6 +4,7 @@
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
+#include <initializer_list>
 #include <mutex>
 #include <stdexcept>
 #include <thread>
@@ -24,6 +25,108 @@ void require(bool condition, const char* message) {
   }
 }
 
+using Sub = std::shared_ptr<relay::StreamHub::Subscriber>;
+using Sample = relay::FlowControl::TransportSample;
+
+/** A subscriber plus the last wire sequence an RTC sink delivered to it. */
+struct Peer {
+  Sub sub;
+  std::atomic<uint32_t> wire{0};
+  relay::StreamHub::SubscriberSinks rtcSinks() {
+    relay::StreamHub::SubscriberSinks out;
+    out.frame = [this](const std::shared_ptr<const relay::EncodedFrame>&, uint32_t, uint32_t sequence) { wire = sequence; };
+    return out;
+  }
+};
+
+/** Acknowledges every queued packet of a WebSocket viewer; reports whether it took any. */
+bool ackAll(relay::StreamHub& hub, const Sub& sub) {
+  bool took = false;
+  for (;;) {
+    std::optional<relay::ViewerPacket> packet;
+    std::optional<relay::CursorImage> cursor;
+    bool failed = false, more = false;
+    if (!hub.popOutbound(sub, packet, cursor, failed, more)) return took;
+    if (packet && hub.markSent(sub, packet->sequence, nowUs())) {
+      took = hub.acknowledge(sub, sub->generation, packet->sequence, nowUs(), 0) || took;
+    }
+    if (!more) return took;
+  }
+}
+
+/** Waits for the peer's next frame and acknowledges it, whether it is a WebSocket viewer or an RTC sink. */
+void awaitFrame(relay::StreamHub& hub, Peer& peer, const char* message, std::chrono::milliseconds timeout = 2000ms) {
+  const auto deadline = std::chrono::steady_clock::now() + timeout;
+  if (peer.sub->sinks.frame) {
+    while (!peer.wire && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(5ms);
+    const uint32_t sequence = peer.wire.exchange(0);
+    require(sequence && hub.acknowledge(peer.sub, peer.sub->generation, sequence, nowUs(), 0), message);
+    return;
+  }
+  bool got = false;
+  while (!got && std::chrono::steady_clock::now() < deadline) {
+    got = ackAll(hub, peer.sub);
+    if (!got) std::this_thread::sleep_for(5ms);
+  }
+  require(got, message);
+}
+
+/** Runs one service pass for each given subscriber, returning the first subscriber's flow window. */
+unsigned tick(relay::StreamHub& hub, std::initializer_list<Sub> subs, bool tcp = false) {
+  const Sample sample{20000, 25000, 8000000, 0, 4096, 0, 10, 0, false};
+  unsigned first_window = 1;
+  bool first = true;
+  for (const auto& sub : subs) {
+    unsigned window = 1;
+    uint64_t deadline = 0;
+    uint32_t lowat = 0;
+    hub.updateFlow(sub, nowUs(), tcp ? std::optional<Sample>(sample) : std::nullopt, window, deadline, lowat);
+    if (first) { first_window = window; first = false; }
+  }
+  return first_window;
+}
+
+/** Requires the given subscriber to be the one driving shared flow control. */
+void requireDriver(relay::StreamHub& hub, const Sub& sub, const char* message) {
+  const uint64_t now = nowUs();
+  require(hub.primaryMetrics(now) == hub.metricsFor(sub, now), message);
+}
+
+enum class Owner { controller, viewer, rtc };
+
+/** Hands input from a released controller to a new owner and checks the owner keeps streaming and driving flow while the released peer withholds ACKs. */
+void releasedPeer(relay::StreamHub& hub, std::shared_ptr<FakeSourceState> src, Owner owner_kind, bool rtc_released, bool tcp,
+                  bool reset) {
+  Peer released, owner;
+  released.sub = rtc_released ? hub.attach(relay::SubscriberRole::rtc, 100, false, released.rtcSinks())
+                              : hub.attach(relay::SubscriberRole::controller, 100, false);
+  hub.setInputOwner(released.sub->id);
+  awaitFrame(hub, released, "the released controller did not receive the initial IDR");
+  owner.sub = owner_kind == Owner::rtc ? hub.attach(relay::SubscriberRole::rtc, 101, false, owner.rtcSinks())
+      : hub.attach(owner_kind == Owner::controller ? relay::SubscriberRole::controller : relay::SubscriberRole::watch, 101, false);
+  hub.setInputOwner(owner_kind == Owner::viewer ? 0 : owner.sub->id);
+  awaitFrame(hub, owner, "the new owner did not receive the initial IDR");
+
+  const uint32_t target = reset ? 3u : tick(hub, {released.sub, owner.sub}, tcp) + 2u;
+  for (uint32_t i = 0; i < target; ++i) {
+    if (reset) { hub.suspendVideo(released.sub); hub.resumeVideo(released.sub); }
+    tick(hub, {released.sub, owner.sub}, tcp);
+    src->shade = uint8_t(40 + i * 30);
+    src->damage();
+    awaitFrame(hub, owner, "the owner stalled while the released controller withheld ACKs");
+  }
+  const uint32_t released_window = tick(hub, {released.sub, owner.sub}, tcp);
+  if (!reset) {
+    require(released.sub->flow.paused(nowUs()) || released.sub->flow.frames.size() >= released_window,
+            "the released controller backed up no flow");
+  }
+  requireDriver(hub, owner.sub, "the released controller still drove flow control");
+  require(hub.state() == relay::HubState::streaming, "the released controller stopped the stream");
+
+  hub.detach(released.sub->id);
+  hub.detach(owner.sub->id);
+  require(hub.state() == relay::HubState::idle, "the released controller did not release the hub");
+}
 }  // namespace
 
 int main() {
@@ -442,6 +545,54 @@ int main() {
     rec_hub.setRecoveryExhausted(true);
     rec_hub.detach(reconnected->id);
     rec_hub.stop();
+  }
+  for (const auto owner : {Owner::controller, Owner::viewer}) {
+    releasedPeer(hub, src, owner, false, false, false);
+    releasedPeer(hub, src, owner, false, true, false);
+    releasedPeer(hub, src, owner, false, false, true);
+  }
+  releasedPeer(hub, src, Owner::rtc, false, false, false);
+  releasedPeer(hub, src, Owner::viewer, true, false, true);
+
+  {
+    Peer ctrl, viewer;
+    ctrl.sub = hub.attach(SubscriberRole::controller, 150, false);
+    hub.setInputOwner(ctrl.sub->id);
+    awaitFrame(hub, ctrl, "the handoff controller did not receive the initial IDR");
+    viewer.sub = hub.attach(SubscriberRole::watch, 151, false);
+    awaitFrame(hub, viewer, "the handoff spectator did not receive the initial IDR");
+
+    auto stall = [&](uint32_t base) {
+      ackAll(hub, ctrl.sub);
+      ackAll(hub, viewer.sub);
+      for (uint32_t i = 0; i < 64; ++i) {
+        const uint32_t window = tick(hub, {ctrl.sub, viewer.sub});
+        if (ctrl.sub->flow.paused(nowUs()) || ctrl.sub->flow.frames.size() >= window) break;
+        src->shade = uint8_t(base + i * 20);
+        src->damage();
+        awaitFrame(hub, viewer, "the spectator did not receive a frame while filling the owner window");
+      }
+      tick(hub, {ctrl.sub, viewer.sub});
+      src->shade = uint8_t(base + 120);
+      src->damage();
+      std::this_thread::sleep_for(50ms);
+      require(!ackAll(hub, viewer.sub), "a stalled input owner did not hold back the shared video");
+    };
+
+    stall(120);
+    hub.setInputOwner(0);
+    src->damage();
+    awaitFrame(hub, viewer, "releasing input did not unstall capture immediately", 700ms);
+    hub.setInputOwner(ctrl.sub->id);
+    stall(160);
+    hub.setInputOwner(viewer.sub->id);
+    src->damage();
+    awaitFrame(hub, viewer, "handing input to a new owner did not unstall capture immediately", 700ms);
+    requireDriver(hub, viewer.sub, "the new input owner did not take flow control");
+
+    hub.detach(ctrl.sub->id);
+    hub.detach(viewer.sub->id);
+    require(hub.state() == HubState::idle, "the input handoff did not release the hub");
   }
 
   hub.stop();

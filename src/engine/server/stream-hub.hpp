@@ -204,6 +204,12 @@ class StreamHub {
   bool onFrame(std::shared_ptr<const EncodedFrame> frame);
   void onCursor(uint32_t encoder_gen, CursorImage&& cursor);
   void resetVideoLocked(Subscriber& sub);
+  /** Records the input owner and its mic consequences; returns true when the mic decoder must be reset. */
+  bool assignInputOwnerLocked(uint64_t subscriber_id);
+  /** Resets the mic decoder and drops buffered mic audio outside the lock after an input owner change. */
+  void applyInputOwnerMic(bool reset);
+  /** Reports whether sub owns input and its frame sink keeps acknowledging without stalling. */
+  bool healthyRtcOwnerLocked(const Subscriber& sub, uint64_t now_us) const;
   uint64_t driverIdLocked(uint64_t now_us) const;
   void dropUnsentLocked(Subscriber& sub);
   void pushDriverFlowLocked(uint64_t now_us, uint64_t driver_id, uint32_t& enc_gen, unsigned& window,
