@@ -34,7 +34,10 @@ concurrency:
 jobs:
   image:
     name: Build and publish
-    if: vars.VERCEL_TEAM_ID != '' && vars.VCR_IMAGE != ''
+    # A pull request never builds the image: a fork controls the workflow files
+    # it runs, and this job exchanges an OIDC token for VCR credentials before
+    # it builds anything. The nightly schedule and pushes to main build it.
+    if: github.event_name != 'pull_request' && vars.VERCEL_TEAM_ID != '' && vars.VCR_IMAGE != ''
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     permissions:
@@ -49,7 +52,7 @@ jobs:
           persist-credentials: false
 
       - name: Log in to VCR with OIDC
-        uses: vercel/vcr-action/login@v1
+        uses: vercel/vcr-action/login@768239251a1d0187eefddeb7d752d38169a89899 # v1
         with:
           team: ${{ vars.VERCEL_TEAM_ID }}
 
@@ -66,7 +69,7 @@ jobs:
       - name: Wait for image optimization
         if: env.PUBLISH == 'true'
         id: optimized
-        uses: vercel/vcr-action/wait-for-optimized-image@v1
+        uses: vercel/vcr-action/wait-for-optimized-image@768239251a1d0187eefddeb7d752d38169a89899 # v1
         timeout-minutes: 11
         with:
           image: ${{ env.IMAGE }}:staging-${{ github.run_id }}
