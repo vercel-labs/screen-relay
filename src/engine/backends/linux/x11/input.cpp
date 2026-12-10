@@ -1,4 +1,5 @@
 #include "core/input.hpp"
+#include "core/wait.hpp"
 #include "backends/linux/keycodes.hpp"
 #include <X11/Xlib.h>
 #include <X11/XKBlib.h>
@@ -7,7 +8,6 @@
 #include <X11/extensions/Xrandr.h>
 #include <atomic>
 #include <chrono>
-#include <condition_variable>
 #include <map>
 #include <mutex>
 #include <set>
@@ -48,12 +48,13 @@ class X11Input final : public InputBackend {
   std::set<unsigned> held;
   TimePoint bound{}, lastTap{};
   mutable std::mutex mutex;
-  std::condition_variable wake;
+  Wake wake;
   InputQueue queue;
   bool stopping = false;
   std::thread worker;
  public:
   X11Input() {
+    if (!wake.valid()) throw std::runtime_error("creating input wake handle failed");
     display = XOpenDisplay(nullptr);
     if (!display) throw std::runtime_error("X11 input display unavailable; Wayland is unsupported");
     int event, error, major, minor;
@@ -66,6 +67,7 @@ class X11Input final : public InputBackend {
     width = uint16_t(root_width); height = uint16_t(root_height);
     if (XRRQueryExtension(display, &randr_event, &error)) {
       XRRSelectInput(display, RootWindow(display, screen), RRScreenChangeNotifyMask);
+      XFlush(display);
       randr_available = true;
     }
     findSpares();
@@ -74,7 +76,7 @@ class X11Input final : public InputBackend {
   }
   ~X11Input() override {
     { std::lock_guard<std::mutex> lock(mutex); stopping = true; }
-    wake.notify_all();
+    wake.signal();
     if (worker.joinable()) worker.join();
     XCloseDisplay(display);
   }
@@ -133,7 +135,7 @@ class X11Input final : public InputBackend {
   }
   void cancel() override {
     { std::lock_guard<std::mutex> lock(mutex); queue.cancel(); }
-    wake.notify_one();
+    wake.signal();
   }
   void flush() override { post(InputJob{InputJob::Kind::flush}); }
   size_t pending() const override {
@@ -144,12 +146,20 @@ class X11Input final : public InputBackend {
  private:
   void post(InputJob job) {
     { std::lock_guard<std::mutex> lock(mutex); queue.post(std::move(job)); }
-    wake.notify_one();
+    wake.signal();
   }
   void run() {
+    const WaitHandle x11_fd = ConnectionNumber(display);
     std::unique_lock<std::mutex> lock(mutex);
     for (;;) {
-      wake.wait(lock, [this] { return stopping || !queue.empty(); });
+      while (!stopping && queue.empty()) {
+        lock.unlock();
+        refreshDimensions();
+        const WaitReady ready = wait(x11_fd, wake, -1);
+        if (ready.wake) wake.consume();
+        if (ready.primary) refreshDimensions();
+        lock.lock();
+      }
       if (stopping) queue.cancel();
       if (queue.empty()) break;
       const InputJob job = queue.take();
