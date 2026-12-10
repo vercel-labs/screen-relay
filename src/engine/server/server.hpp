@@ -62,6 +62,7 @@ struct Server {
     uint16_t width = 0, height = 0;
     uint32_t sent_generation = 0;
     uint32_t last_sent_sequence = 0;
+    uint32_t audio_generation = 0;
     AudioStatus audio_status{};
   };
 

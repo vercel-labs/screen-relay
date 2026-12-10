@@ -541,6 +541,9 @@ void StreamHub::onResize(int, int) {
           sub->wire_sequence = 0;
           sub->last_sent_sequence = 0;
           resetVideoLocked(*sub);
+        } else {
+          resetVideoLocked(*sub);
+          sub->flow.last_encoded = sub->wire_sequence;
         }
         sub->state = ViewerState::awaiting_idr;
         sub->awaiting_idr_since_us = now;
@@ -734,9 +737,11 @@ bool StreamHub::popOutbound(const std::shared_ptr<Subscriber>& sub, std::optiona
   return true;
 }
 
-bool StreamHub::markSent(const std::shared_ptr<Subscriber>& sub, uint32_t sequence, uint64_t now_us) {
+bool StreamHub::markSent(const std::shared_ptr<Subscriber>& sub, uint32_t sequence, uint64_t now_us,
+                         uint32_t viewer_generation) {
   std::lock_guard<std::mutex> lock(mutex_);
   if (!sub || sub->state == ViewerState::disconnected) return false;
+  if (viewer_generation && sub->generation != viewer_generation) return true;
   if (!sub->flow.sent(sequence, now_us)) return false;
   sub->last_sent_sequence = sequence;
   return true;
