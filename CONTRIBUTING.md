@@ -173,7 +173,7 @@ A global install is a copy of the package, so repeat these steps after each chan
 
 ## Build and test
 
-The engine is C++17. Its required pkg-config dependencies are `x264`, `libwebsockets` with TLS, and `zlib`. When `libavcodec` and `libavutil` are also present, `make` builds the libavcodec hardware encoders behind `-DRELAY_HWENC`; `make HWENC=0` turns that off. `make RTC=1` adds the WebRTC viewer and needs `libdatachannel`. X11 adds `x11`, `xext`, `xdamage`, `xfixes`, and `xtst`; Wayland adds `wayland-client`, `xkbcommon`, and `wayland-scanner`. `screen-relay install --backend` selects the compiled backends and installs matching packages; it accepts `x11`, `wayland`, or `all` and defaults to `x11`. `screen-relay install` and `screen-relay doctor` read the package names for each family from `packages.tsv`.
+The engine is C++17. Its required pkg-config dependencies are `x264`, `libwebsockets` with TLS, and `zlib`. When `libavcodec` and `libavutil` are also present, `make` builds the libavcodec hardware encoders behind `-DRELAY_HWENC`; `make HWENC=0` turns that off. `make RTC=1` adds the WebRTC viewer and needs `libdatachannel`. X11 adds `x11`, `xext`, `xdamage`, `xfixes`, `xrandr`, and `xtst`; Wayland adds `wayland-client`, `xkbcommon`, and `wayland-scanner`. `screen-relay install --backend` selects the compiled backends and installs matching packages; it accepts `x11`, `wayland`, or `all` and defaults to `x11`. `screen-relay install` and `screen-relay doctor` read the package names for each family from `packages.tsv`.
 
 ```sh
 make                 # builds relay-engine
