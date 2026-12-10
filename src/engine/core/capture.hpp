@@ -52,9 +52,10 @@ class CaptureEncoder {
  public:
   using Publish = std::function<bool(std::shared_ptr<const EncodedFrame>)>;
   using PublishCursor = std::function<void(uint32_t, CursorImage&&)>;
+  using OnResize = std::function<void(int width, int height)>;
 
   CaptureEncoder(Publish publish, CaptureSettings settings, CaptureSourceFactory factory,
-                 PublishCursor publish_cursor = {}, EncoderFactories encoder_factories = {});
+                 PublishCursor publish_cursor = {}, EncoderFactories encoder_factories = {}, OnResize on_resize = {});
   ~CaptureEncoder();
   CaptureEncoder(const CaptureEncoder&) = delete;
   CaptureEncoder& operator=(const CaptureEncoder&) = delete;

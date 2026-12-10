@@ -5,6 +5,7 @@
 #include <AppKit/AppKit.h>
 #include <Carbon/Carbon.h>
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -41,7 +42,8 @@ constexpr CGEventFlags modifierFlag(NativeKey key) {
 /// Applies queued input as CGEvents on one thread that owns a private event source.
 class MacInput final : public InputBackend {
   CGRect bounds{};
-  uint16_t width = 0, height = 0;
+  /// Stream size read by the server thread while the worker thread follows display changes.
+  std::atomic<uint16_t> width{0}, height{0};
   uint64_t display_epoch = 0;
   CGEventSourceRef source = nullptr;
   CGPoint position{}, clickPoint{};
@@ -62,8 +64,8 @@ class MacInput final : public InputBackend {
     const auto display = macos::findDisplay();
     display_epoch = macos::displayEpoch();
     bounds = display.bounds;
-    width = uint16_t(display.width);
-    height = uint16_t(display.height);
+    width.store(uint16_t(display.width), std::memory_order_relaxed);
+    height.store(uint16_t(display.height), std::memory_order_relaxed);
     position = CGPointMake(CGRectGetMidX(bounds), CGRectGetMidY(bounds));
     capsLock = (CGEventSourceFlagsState(kCGEventSourceStateHIDSystemState) & kCGEventFlagMaskAlphaShift) != 0;
     clickInterval = std::chrono::duration_cast<std::chrono::steady_clock::duration>(
@@ -75,7 +77,9 @@ class MacInput final : public InputBackend {
     wake.notify_all();
     if (worker.joinable()) worker.join();
   }
-  std::pair<uint16_t, uint16_t> dimensions() const override { return {width, height}; }
+  std::pair<uint16_t, uint16_t> dimensions() const override {
+    return {width.load(std::memory_order_acquire), height.load(std::memory_order_acquire)};
+  }
   const char* name() const override { return "macos"; }
   std::optional<NativeKey> nativeKey(uint16_t usage) const override {
     const int key = macos::macKey(hidKeycode(usage));
@@ -282,8 +286,10 @@ class MacInput final : public InputBackend {
     while (!heldButtons.empty()) applyButton(heldButtons.begin()->first, false, flags());
   }
   CGPoint globalPoint(int x, int y) const {
-    return CGPointMake(bounds.origin.x + (x + 0.5) * bounds.size.width / std::max(1, int(width)),
-                       bounds.origin.y + (y + 0.5) * bounds.size.height / std::max(1, int(height)));
+    const int columns = std::max(1, int(width.load(std::memory_order_acquire)));
+    const int rows = std::max(1, int(height.load(std::memory_order_acquire)));
+    return CGPointMake(bounds.origin.x + (x + 0.5) * bounds.size.width / columns,
+                       bounds.origin.y + (y + 0.5) * bounds.size.height / rows);
   }
   CGEventType motionType() const {
     if (heldButtons.count(1)) return kCGEventLeftMouseDragged;

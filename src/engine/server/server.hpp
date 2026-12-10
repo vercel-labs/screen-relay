@@ -60,6 +60,9 @@ struct Server {
     lws* viewer = nullptr;
     std::shared_ptr<StreamHub::Subscriber> sub;
     uint16_t width = 0, height = 0;
+    uint32_t sent_generation = 0;
+    uint32_t last_sent_sequence = 0;
+    uint32_t audio_generation = 0;
     AudioStatus audio_status{};
   };
 
@@ -86,6 +89,7 @@ struct Server {
   std::unique_ptr<InputController> input;
   uint32_t nextGeneration = 0;
   uint16_t width = 0, height = 0;
+  uint16_t calibrated_width = 0, calibrated_height = 0;
   bool owned_virtual_display = false, power_assertion_active = false, reboot_recommended = false,
        recovery_enabled = false;
   RecoveryStatus recovery_status = RecoveryStatus::healthy;
@@ -149,6 +153,8 @@ struct Server {
   void applyTracks(const std::shared_ptr<StreamHub::Subscriber>& sub, const TrackMask& mask);
   void updateSlotFlow(ViewerSlot& slot);
   int writeSlot(ViewerSlot& slot);
+  /** Refreshes the cached stream width and height from the live capture surface after a resize. */
+  void syncDimensions();
   void release();
   void endStream(lws* wsi, bool handoff = true);
   void endControl(bool handoff = true);

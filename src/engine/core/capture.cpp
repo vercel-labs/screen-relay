@@ -246,6 +246,7 @@ struct Pipeline {
 struct CaptureEncoder::Impl {
   Publish publish;
   PublishCursor publish_cursor;
+  OnResize on_resize;
   CaptureSettings settings;
   CaptureSourceFactory source_factory;
   EncoderFactories encoder_factories;
@@ -265,9 +266,11 @@ struct CaptureEncoder::Impl {
   int stream_width = 0, stream_height = 0;
   CaptureStats counters;
 
-  Impl(Publish cb, CaptureSettings s, CaptureSourceFactory factory, PublishCursor cursor_cb, EncoderFactories ef)
-      : publish(std::move(cb)), publish_cursor(std::move(cursor_cb)), settings(std::move(s)),
-        source_factory(std::move(factory)), encoder_factories(std::move(ef)), bitrate(settings.start_bitrate) {}
+  Impl(Publish cb, CaptureSettings s, CaptureSourceFactory factory, PublishCursor cursor_cb, EncoderFactories ef,
+       OnResize resize_cb)
+      : publish(std::move(cb)), publish_cursor(std::move(cursor_cb)), on_resize(std::move(resize_cb)),
+        settings(std::move(s)), source_factory(std::move(factory)), encoder_factories(std::move(ef)),
+        bitrate(settings.start_bitrate) {}
 
   void wake() { wake_event.signal(); }
   void stopWorker() {
@@ -293,39 +296,44 @@ struct CaptureEncoder::Impl {
     try {
       require(wake_event.valid(), "creating capture wake handle failed");
       std::unique_ptr<CaptureSource> source = source_factory();
-      require(bool(source), "creating capture source failed");
-      const WaitHandle damage_fd = source->fd();
-      require(validWaitHandle(damage_fd), "invalid capture source wait handle");
-      const PixelFormat format = source->pixelFormat();
-      require(format == PixelFormat::BGRA || format == PixelFormat::ARGB, "unsupported capture pixel format");
-      SurfacePlan plan;
-      source = fitCaptureSourceToBudget(std::move(source), settings.fps, settings.stream_scale, &plan);
-      const auto dimensions = source->dimensions();
-      const int width = dimensions.first, height = dimensions.second;
-      requireSurfaceSize(width, height);
-      if (settings.stream_scale < 1.0) {
-        std::fprintf(stderr, "capture: stream.scale %g streams %dx%d at %u fps\n", settings.stream_scale, width, height,
-                     settings.fps);
-      } else if (plan.scaled()) {
-        std::fprintf(stderr, "capture: scaling %dx%d to %dx%d (%s, H.264 level %u.%u at %u fps)\n",
-                     plan.source_width, plan.source_height, plan.stream_width, plan.stream_height,
-                     surfaceFitStateName(plan.state), unsigned(plan.h264_level_idc / 10),
-                     unsigned(plan.h264_level_idc % 10), settings.fps);
-      }
+      std::unique_ptr<Pipeline> p;
+      PixelFormat format = PixelFormat::BGRA;
+      WaitHandle damage_fd = WaitHandle{};
+      int width = 0, height = 0;
 
-      Pipeline p(format, width, height, settings, encoder_factories);
-      p.open([this] { wake(); });
+      auto open_pipeline = [&](bool replace_source) {
+        if (replace_source) source = source_factory();
+        require(bool(source), "creating capture source failed");
+        SurfacePlan plan;
+        source = fitCaptureSourceToBudget(std::move(source), settings.fps, settings.stream_scale, &plan);
+        const auto dimensions = source->dimensions();
+        width = dimensions.first;
+        height = dimensions.second;
+        requireSurfaceSize(width, height);
+        format = source->pixelFormat();
+        require(format == PixelFormat::BGRA || format == PixelFormat::ARGB, "unsupported capture pixel format");
+        damage_fd = source->fd();
+        require(validWaitHandle(damage_fd), "invalid capture source wait handle");
+        if (settings.stream_scale < 1.0) {
+          std::fprintf(stderr, "capture: stream.scale %g streams %dx%d at %u fps\n", settings.stream_scale, width, height,
+                       settings.fps);
+        } else if (plan.scaled()) {
+          std::fprintf(stderr, "capture: scaling %dx%d to %dx%d (%s, H.264 level %u.%u at %u fps)\n",
+                       plan.source_width, plan.source_height, plan.stream_width, plan.stream_height,
+                       surfaceFitStateName(plan.state), unsigned(plan.h264_level_idc / 10),
+                       unsigned(plan.h264_level_idc % 10), settings.fps);
+        }
+        p = std::make_unique<Pipeline>(format, width, height, settings, encoder_factories);
+        p->open([this] { wake(); });
+      };
 
+      open_pipeline(false);
+      syncEncoderStats(p->controller);
       {
         std::lock_guard<std::mutex> lock(mutex);
         stream_width = width;
         stream_height = height;
         counters.cursor_supported = source->cursorSupported();
-        counters.encoder = p.controller.name();
-        counters.hardware_encoder = p.controller.hardware();
-        counters.transfer_tier = p.controller.transferTier();
-        counters.encoder_state = encoderStateName(p.controller.state());
-        counters.profile_level_id = p.controller.profileLevelId();
         initialized = true;
         running = true;
       }
@@ -358,8 +366,8 @@ struct CaptureEncoder::Impl {
 
       auto drain_results = [&](bool flush_all) {
         completed.clear();
-        if (flush_all) p.controller.active().flush(completed);
-        else p.controller.active().poll(completed, false);
+        if (flush_all) p->controller.active().flush(completed);
+        else p->controller.active().poll(completed, false);
 
         for (auto& res : completed) {
           const auto it = std::find_if(pending_jobs.begin(), pending_jobs.end(),
@@ -375,15 +383,15 @@ struct CaptureEncoder::Impl {
           }
           if (stale) continue;
 
-          const EncoderDecision decision = p.controller.evaluate(res, job.force_idr);
-          syncEncoderStats(p.controller);
+          const EncoderDecision decision = p->controller.evaluate(res, job.force_idr);
+          syncEncoderStats(p->controller);
 
           if (decision.action == EncoderAction::fatal) {
             throw std::runtime_error("encoder failed: " + decision.message);
           }
           if (decision.action == EncoderAction::recover_idr) {
             std::vector<EncodeResult> discarded;
-            p.controller.active().flush(discarded);
+            p->controller.active().flush(discarded);
             pending_jobs.clear();
             dirty = true;
             force_idr = true;
@@ -438,7 +446,7 @@ struct CaptureEncoder::Impl {
               if (generation == job.generation) active = false;
             }
             std::vector<EncodeResult> discarded;
-            p.controller.active().flush(discarded);
+            p->controller.active().flush(discarded);
             pending_jobs.clear();
             dirty = true;
             force_idr = true;
@@ -458,7 +466,7 @@ struct CaptureEncoder::Impl {
 
           if (decision.switched_to_software) {
             std::vector<EncodeResult> discarded;
-            p.controller.active().flush(discarded);
+            p->controller.active().flush(discarded);
             pending_jobs.clear();
             dirty = true;
             force_idr = true;
@@ -468,7 +476,32 @@ struct CaptureEncoder::Impl {
         }
       };
 
+      auto apply_source_change = [&](SourceChange change) {
+        std::vector<EncodeResult> discarded;
+        p->controller.active().flush(discarded);
+        pending_jobs.clear();
+        open_pipeline(change == SourceChange::replace);
+        syncEncoderStats(p->controller);
+        {
+          std::lock_guard<std::mutex> lock(mutex);
+          stream_width = width;
+          stream_height = height;
+          counters.cursor_supported = source->cursorSupported();
+        }
+        dirty = true;
+        force_idr = true;
+        reset_refinement();
+        consecutive_capture_failures = 0;
+        retry_after = Clock::time_point{};
+        if (on_resize) on_resize(width, height);
+      };
+
       while (true) {
+        const SourceChange change = source->pollChange();
+        if (change != SourceChange::none) {
+          apply_source_change(change);
+          continue;
+        }
         if (source->drainDamage()) dirty = true;
         drain_results(false);
 
@@ -476,7 +509,7 @@ struct CaptureEncoder::Impl {
         uint64_t rev = 0, rate = 0;
         bool admitted = false, cursor_active = false, queue_empty = false, refresh_cursor = false;
         unsigned inflight_pipeline = unsigned(pending_jobs.size());
-        const unsigned max_pipeline = p.controller.active().maxInflight();
+        const unsigned max_pipeline = p->controller.active().maxInflight();
 
         bool flush_for_revision = false;
         {
@@ -500,7 +533,7 @@ struct CaptureEncoder::Impl {
         }
         if (flush_for_revision) {
           std::vector<EncodeResult> discarded;
-          p.controller.active().flush(discarded);
+          p->controller.active().flush(discarded);
           pending_jobs.clear();
           inflight_pipeline = 0;
         }
@@ -553,7 +586,7 @@ struct CaptureEncoder::Impl {
             assert(!refinement || (!submit_idr && last_pts >= 0));
             dirty = false;
             auto captured = capture_start, converted = capture_start;
-            const EncoderInput input_fmt = p.controller.inputFormat();
+            const EncoderInput input_fmt = p->controller.inputFormat();
 
             if (!refinement) {
               const FrameView view = (input_fmt == EncoderInput::native_handle)
@@ -566,7 +599,7 @@ struct CaptureEncoder::Impl {
 
               const bool zero_copy = (input_fmt == EncoderInput::native_handle && view.native_handle != nullptr);
               if (zero_copy) {
-                require(view.width == width && view.height == height && view.format == p.format,
+                require(view.width == width && view.height == height && view.format == p->format,
                         "invalid native capture frame");
                 native_handle = view.native_handle;
                 rects = {{view.x, view.y, view.width, view.height}};
@@ -577,17 +610,17 @@ struct CaptureEncoder::Impl {
                         view.stride >= view.width * 4 && view.stride <= width * 8 &&
                         !(view.x & 1) && !(view.y & 1) && !(view.width & 1) && !(view.height & 1) &&
                         !(submit_idr && (view.width != width || view.height != height)) &&
-                        view.format == p.format, "invalid capture frame");
+                        view.format == p->format, "invalid capture frame");
                 const bool rgb_planes = (input_fmt != EncoderInput::nv12);
-                const EncoderPlanes planes = p.controller.active().planes();
+                const EncoderPlanes planes = p->controller.active().planes();
                 require(planes.data[0] != nullptr, "encoder planes unavailable");
                 bool changed = true;
                 if (submit_idr) {
                   rects = {{view.x, view.y, view.width, view.height}};
-                  require(p.convertFull(view, planes, rgb_planes), "RGB conversion failed");
+                  require(p->convertFull(view, planes, rgb_planes), "RGB conversion failed");
                 } else {
                   if (!source->changedRects(rects)) rects = {{view.x, view.y, view.width, view.height}};
-                  changed = p.convertDamage(view, rects, planes, rgb_planes);
+                  changed = p->convertDamage(view, rects, planes, rgb_planes);
                 }
                 converted = Clock::now();
                 if (!changed) {
@@ -619,19 +652,19 @@ struct CaptureEncoder::Impl {
             req.force_idr = submit_idr;
             req.refinement = refinement;
             req.bitrate_bps = rate;
-            req.mb_info = (!refinement && !submit_idr) ? p.mb_info.data() : nullptr;
+            req.mb_info = (!refinement && !submit_idr) ? p->mb_info.data() : nullptr;
             req.native_handle = native_handle;
             req.damage = refinement ? nullptr : &rects;
 
             std::string submit_error;
-            if (!p.controller.active().submit(req, submit_error)) {
-              const EncoderDecision decision = p.controller.onSubmitFailure(submit_error, submit_idr);
-              syncEncoderStats(p.controller);
+            if (!p->controller.active().submit(req, submit_error)) {
+              const EncoderDecision decision = p->controller.onSubmitFailure(submit_error, submit_idr);
+              syncEncoderStats(p->controller);
               if (decision.action == EncoderAction::fatal) {
                 throw std::runtime_error("encoder submit failed: " + decision.message);
               }
               std::vector<EncodeResult> discarded;
-              p.controller.active().flush(discarded);
+              p->controller.active().flush(discarded);
               pending_jobs.clear();
               dirty = true;
               force_idr = true;
@@ -650,6 +683,11 @@ struct CaptureEncoder::Impl {
             bucket.spend(int64_t(ns(Clock::now().time_since_epoch())));
             drain_results(false);
           } catch (const std::exception& error) {
+            const SourceChange change = source->pollChange();
+            if (change != SourceChange::none) {
+              apply_source_change(change);
+              continue;
+            }
             std::fprintf(stderr, "capture: %s; retrying with IDR\n", error.what());
             dirty = true;
             force_idr = true;
@@ -658,7 +696,7 @@ struct CaptureEncoder::Impl {
             if (++consecutive_capture_failures >= 3) {
               throw std::runtime_error(std::string("capture failed three consecutive times: ") + error.what());
             }
-            p.controller.resetForCaptureError();
+            p->controller.resetForCaptureError();
             retry_after = Clock::now() + std::chrono::seconds(1);
           }
           continue;
@@ -683,7 +721,7 @@ struct CaptureEncoder::Impl {
       }
 
       std::vector<EncodeResult> final_discard;
-      p.controller.active().flush(final_discard);
+      p->controller.active().flush(final_discard);
       {
         std::lock_guard<std::mutex> lock(mutex);
         running = false;
@@ -703,9 +741,9 @@ struct CaptureEncoder::Impl {
 };
 
 CaptureEncoder::CaptureEncoder(Publish publish, CaptureSettings settings, CaptureSourceFactory factory,
-                               PublishCursor publish_cursor, EncoderFactories encoder_factories)
+                               PublishCursor publish_cursor, EncoderFactories encoder_factories, OnResize on_resize)
     : impl_(std::make_unique<Impl>(std::move(publish), std::move(settings), std::move(factory),
-                                   std::move(publish_cursor), std::move(encoder_factories))) {}
+                                   std::move(publish_cursor), std::move(encoder_factories), std::move(on_resize))) {}
 
 CaptureEncoder::~CaptureEncoder() { stop(); }
 
