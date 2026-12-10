@@ -13,5 +13,7 @@ struct NativeOptions {
   /// Pixels per logical point of the selected display on each axis, 1 when the backend cannot tell.
   double point_scale_x = 1.0;
   double point_scale_y = 1.0;
+  /// Requested stream scale from 0.1 to 1.0; the backend sizes its capture surface by this factor.
+  double stream_scale = 1.0;
 };
 }  // namespace relay

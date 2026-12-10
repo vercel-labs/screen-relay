@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <stdexcept>
 #include <vector>
 
 namespace {
@@ -23,7 +24,9 @@ class SyntheticSource final : public relay::CaptureSource {
   }
 
   bool stale_ = false;
+  bool handles_scale_ = false;
   bool stale() const override { return stale_; }
+  bool handlesStreamScale() const override { return handles_scale_; }
 
   void fillSolid(uint8_t b, uint8_t g, uint8_t r) {
     for (size_t i = 0; i < pixels_.size(); i += 4) {
@@ -189,17 +192,49 @@ int main() {
   }
 
   {
+    const auto p = planSurface(3424, 1830, SurfaceBudget::forFps(60), SurfaceScaleMode::exact, 0.5);
+    require(p.ok() && p.state == SurfaceFitState::scaled_requested, "0.5 scale on a native 3424x1830 must be requested scaling");
+    require(p.stream_width == 1712 && p.stream_height == 914, "0.5 scale on 3424x1830 must halve the surface");
+    const auto shifted = planSurface(3424, 1830, SurfaceBudget::forFps(60), SurfaceScaleMode::power_of_two, 0.5);
+    require(shifted.ok() && shifted.shift == 1 && shifted.stream_width == 1712 && shifted.stream_height == 914,
+            "power-of-two 0.5 scale on 3424x1830 must shift by 1");
+  }
+  {
+    const auto p = planSurface(5120, 2160, SurfaceBudget::forFps(60), SurfaceScaleMode::exact, 0.5);
+    require(p.ok() && p.stream_width == 2560 && p.stream_height == 1080, "0.5 scale on 5120x2160 must halve the surface");
+    const auto shifted = planSurface(5120, 2160, SurfaceBudget::forFps(60), SurfaceScaleMode::power_of_two, 0.5);
+    require(shifted.ok() && shifted.shift == 1 && shifted.stream_width == 2560 && shifted.stream_height == 1080,
+            "power-of-two 0.5 scale on 5120x2160 must halve the surface");
+  }
+  {
+    const auto p = planSurface(1280, 720, SurfaceBudget::forFps(60), SurfaceScaleMode::exact, 0.1);
+    require(!p.ok() && p.state == SurfaceFitState::rejected, "0.1 scale on 1280x720 must be rejected");
+    const auto shifted = planSurface(1280, 720, SurfaceBudget::forFps(60), SurfaceScaleMode::power_of_two, 0.1);
+    require(!shifted.ok() && shifted.state == SurfaceFitState::rejected, "power-of-two 0.1 scale on 1280x720 must be rejected");
+  }
+  {
+    require(planSurface(3424, 1830, SurfaceBudget::forFps(60), SurfaceScaleMode::exact, 1.0).state == SurfaceFitState::native,
+            "1.0 scale must keep the native surface");
+    require(planSurface(3424, 1830, SurfaceBudget::forFps(60), SurfaceScaleMode::exact, NAN).state == SurfaceFitState::native,
+            "nan scale must keep the native surface");
+    require(planSurface(3424, 1830, SurfaceBudget::forFps(60), SurfaceScaleMode::exact, 1.5).state == SurfaceFitState::native,
+            "scale above 1 must keep the native surface");
+    require(planSurface(3424, 1830, SurfaceBudget::forFps(60), SurfaceScaleMode::exact, 0.0).state == SurfaceFitState::native,
+            "zero scale must keep the native surface");
+  }
+
+  {
     auto raw = std::make_unique<SyntheticSource>(1280, 720);
     auto* raw_ptr = raw.get();
     SurfacePlan plan;
-    auto fitted = fitCaptureSourceToBudget(std::move(raw), 60, &plan);
+    auto fitted = fitCaptureSourceToBudget(std::move(raw), 60, 1.0, &plan);
     require(fitted.get() == raw_ptr && !plan.scaled(), "native source must not be wrapped");
   }
   {
     auto raw = std::make_unique<SyntheticSource>(5120, 2880);
     auto* raw_ptr = raw.get();
     SurfacePlan plan;
-    auto fitted = fitCaptureSourceToBudget(std::move(raw), 60, &plan);
+    auto fitted = fitCaptureSourceToBudget(std::move(raw), 60, 1.0, &plan);
     require(fitted.get() != raw_ptr && plan.scaled(), "5K source must be wrapped by ScaledCaptureSource");
     const auto dims = fitted->dimensions();
     require(dims.first == plan.stream_width && dims.second == plan.stream_height, "scaled dimensions mismatch");
@@ -243,6 +278,49 @@ int main() {
     raw->stale_ = true;
     auto fitted = fitCaptureSourceToBudget(std::move(raw), 60);
     require(fitted->stale(), "a fitted source forwards staleness");
+  }
+
+  {
+    auto raw = std::make_unique<SyntheticSource>(1712, 914);
+    auto* raw_ptr = raw.get();
+    SurfacePlan plan;
+    auto fitted = fitCaptureSourceToBudget(std::move(raw), 60, 0.5, &plan);
+    require(fitted.get() != raw_ptr, "a plain source must be wrapped for a 0.5 stream scale");
+    require(plan.state == SurfaceFitState::scaled_requested && plan.stream_width == 856 && plan.stream_height == 456,
+            "0.5 stream scale on 1712x914 must produce 856x456");
+    require(fitted->dimensions().first == 856 && fitted->dimensions().second == 456,
+            "a wrapped source must report the scaled dimensions");
+  }
+  {
+    auto raw = std::make_unique<SyntheticSource>(1712, 914);
+    raw->handles_scale_ = true;
+    auto* raw_ptr = raw.get();
+    SurfacePlan plan;
+    auto fitted = fitCaptureSourceToBudget(std::move(raw), 60, 0.5, &plan);
+    require(fitted.get() == raw_ptr && !plan.scaled(), "a source that handles stream scale must not be scaled twice");
+    require(fitted->dimensions().first == 1712 && fitted->dimensions().second == 914,
+            "a source that handles stream scale must keep its dimensions");
+  }
+  {
+    auto raw = std::make_unique<SyntheticSource>(1280, 720);
+    bool named = false;
+    try {
+      fitCaptureSourceToBudget(std::move(raw), 60, 0.1);
+    } catch (const std::runtime_error& error) {
+      named = std::strstr(error.what(), "stream.scale") != nullptr;
+    }
+    require(named, "a stream scale below 320x240 must name stream.scale in the error");
+  }
+  {
+    auto raw = std::make_unique<SyntheticSource>(1280, 720);
+    raw->handles_scale_ = true;
+    bool threw = false;
+    try {
+      fitCaptureSourceToBudget(std::move(raw), 60, 0.1);
+    } catch (const std::runtime_error&) {
+      threw = true;
+    }
+    require(!threw, "a source that handles stream scale must ignore stream.scale");
   }
   std::puts("surface budget and scaler checks passed");
   return 0;

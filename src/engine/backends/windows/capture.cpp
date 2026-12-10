@@ -189,6 +189,7 @@ class WindowsCapture final : public CaptureSource {
   }
   WaitHandle fd() const override { return ready; }
   std::pair<int, int> dimensions() const override { return {width, height}; }
+  bool handlesStreamScale() const override { return true; }
   PixelFormat pixelFormat() const override { return PixelFormat::BGRA; }
   bool drainDamage() override {
     std::lock_guard<std::mutex> lock(mutex);
