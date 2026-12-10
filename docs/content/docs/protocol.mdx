@@ -22,10 +22,10 @@ For a session with a token:
 2. In a POSIX shell, replace `/path/to/token` with the `tokenFile` path. If the session uses TLS, use its HTTPS origin instead of the loopback URL:
 
    ```sh
-   sed 's/^/Authorization: Bearer /' "/path/to/token" | curl -fsS -H @- http://127.0.0.1:8080/capabilities
+   { printf 'Authorization: Bearer '; cat "/path/to/token"; } | curl -fsS -H @- http://127.0.0.1:8080/capabilities
    ```
 
-   For other authenticated requests, keep the `sed` command and `-H @-` so `curl` reads the header from stdin. To send a request body, use `--data-binary @FILE` for a file or `--data-raw` for literal text, as in the [clipboard example](#read-and-set-the-clipboard).
+   For other authenticated requests, keep this pipeline and `-H @-` so `curl` reads the header from stdin and the token stays out of the command line. To send a request body, use `--data-binary @FILE` for a file or `--data-raw` for literal text, as in the [clipboard example](#read-and-set-the-clipboard).
 
 ## Send input
 
@@ -39,7 +39,7 @@ Close a control session, or a viewer that owns input, before sending HTTP input.
 screen-relay click 0.5 0.5 --url https://desktop.example.com --token-file ./token
 ```
 
-Replace the URL and [save the session token in a private file](/docs/remote-access#control-a-session-from-your-laptop), and pass that file in place of `./token`. For a local session, omit `--url` and `--token-file`. Text input uses the desktop's keyboard layout and can type characters absent from it.
+Replace the URL and [save the host token in a private file](/docs/remote-access#control-a-session-from-your-laptop), and pass that file in place of `./token`. For a local session, omit `--url` and `--token-file`. Text input uses the desktop's keyboard layout and can type characters absent from it.
 
 `POST /input` takes binary records. To write your own client, see the [wire protocol](https://github.com/vercel-labs/screen-relay/blob/main/PROTOCOL.md).
 
@@ -71,17 +71,17 @@ Every viewer shares one encoder, so a WebRTC viewer joins the stream already run
 
 WebRTC uses the servers from `server.ice_servers` or `--ice-server`. The flow is:
 
-1. `GET /rtc/config` returns `{"enabled":true,"iceServers":[{"urls":"stun:stun.example.com"}]}`. `enabled` is `false` when the engine was built without WebRTC. The session token or a grant can call it.
-2. `POST /rtc` with the SDP offer as `application/sdp` returns `201` with the answer SDP and a `location` header such as `/rtc/sessions/ID`. The session token or a grant can call it. Add `?view=1` to open a view-only session.
-3. `DELETE /rtc/sessions/ID` ends that session. The session token can replace or end any session. A grant can replace or end only the session it created, and `DELETE` on any other session returns `403`. `DELETE /rtc/session` ends the caller's current session and remains as an alias for older clients.
+1. `GET /rtc/config` returns `{"enabled":true,"iceServers":[{"urls":"stun:stun.example.com"}]}`. `enabled` is `false` when the engine was built without WebRTC. The host token or a grant can call it.
+2. `POST /rtc` with the SDP offer as `application/sdp` returns `201` with the answer SDP and a `location` header such as `/rtc/sessions/ID`. The host token or a grant can call it. Add `?view=1` to open a view-only session.
+3. `DELETE /rtc/sessions/ID` ends that session. The host token or a redeemed `owner` grant can replace or end any session (including replacing another session at capacity). A `watch` or `control` grant can replace or end only the session it created, and `DELETE` on any other session returns `403`. `DELETE /rtc/session` ends the caller's current session and remains as an alias for older clients.
 
-Each WebRTC session has an `events` data channel that carries cursor updates and viewer ACKs. A session opened with the session token also receives clipboard notices. A WebRTC viewer sends input over its `input` data channel while no other client owns input. A watch grant opens a view-only session, a control grant opens a session that can send input, and a grant-backed WebRTC session closes when its grant expires or is revoked. A failed offer returns `400` or `503` with an `error` field. The [Errors](#errors) table lists the reasons.
+Each WebRTC session has an `events` data channel that carries cursor updates and viewer ACKs. A session opened with the host token also receives clipboard notices. A WebRTC viewer sends input over its `input` data channel while no other client owns input. A watch grant opens a view-only session, a control or owner grant opens a session that can send input, and a grant-backed WebRTC session closes when its grant expires or is revoked. A failed offer returns `400` or `503` with an `error` field. The [Errors](#errors) table lists the reasons.
 
 ## Audio streams
 
 A `/stream` socket with `audio=1` receives desktop audio as Opus. Use `audio=pcm` instead for 48 kHz stereo PCM16. Add `video=0` with `audio` to turn off video for that socket. Write the `/stream` flags at most once each and in this order: `view=1` or `take=1`, then `clipboard=1`, then `audio=1` or `audio=pcm`, then `video=0`. The engine rejects any other key or value, a repeated flag, flags out of this order, `view=1` with `take=1`, `view=1` with `clipboard=1`, and `video=0` without `audio=1` or `audio=pcm`. For example, `/stream?view=1&audio=pcm&video=0` is accepted and `/stream?audio=pcm&view=1` is rejected.
 
-Audio uses these message types on the stream:
+The stream and the WebSocket opening handshake use these message types:
 
 | Type | Direction | Payload |
 | ---: | --- | --- |
@@ -89,6 +89,7 @@ Audio uses these message types on the stream:
 | 9 | Client to server | Microphone audio. One mono Opus packet or mono 48 kHz PCM16, at most 3840 bytes. Header flags bit 0 set means PCM16, and clear means Opus. Sequence starts at 1 and increases; the server accepts any value. Dropped unless the socket owns input. A larger payload, or PCM with an odd length, closes the socket. |
 | 10 | Server to client | Audio state. 3 bytes: state bits, then a 2-byte unsigned big-endian revision. Flags and sequence are zero. Sent first on every audio socket. |
 | 11 | Client to server | Track mask. 1 byte. Flags and sequence are zero. |
+| 12 | Client to server, first message on an authenticated WebSocket | Authentication (`auth`). Header flags, generation, and sequence are zero. Payload is the 32 raw bytes decoded from the token. Send it once, before any other message. |
 
 Type 10 byte 0 holds these state bits:
 
@@ -107,9 +108,9 @@ Each type 10 message carries the complete state. The revision is one counter for
 
 Type 11 is a one-byte mask. Bit 0 (`1`) is video: clear suspends video delivery on that socket without closing it, and set resumes video with a fresh keyframe. Bit 1 (`2`) is audio: clear stops type 8 messages on that socket, and set resumes them. Bit 2 (`4`) is release input: the socket gives up input ownership, which a hidden browser tab with an idle microphone uses to stop holding input.
 
-Only the socket that owns input has its type 9 messages accepted. A watch grant that opens a stream with an `audio=` flag receives desktop audio and never sends microphone audio. A control grant sends microphone audio only while it owns input. Taking control or disconnecting stops microphone input at once. A client waits for type 10 before it sends type 9 or type 11.
+Only the socket that owns input has its type 9 messages accepted. A watch grant that opens a stream with an `audio=` flag receives desktop audio and never sends microphone audio. A control grant sends microphone audio only while it owns input. An owner grant behaves like the host token. Taking control or disconnecting stops microphone input at once. A client waits for type 10 before it sends type 9 or type 11.
 
-Types 8 through 11 exist only on sockets opened with `audio=1` or `audio=pcm`. A `/stream` socket without `audio=` and every `/control` socket never receive them, and their inbound messages stay limited to 36 bytes. An audio socket accepts inbound messages up to 3860 bytes.
+Types 8 through 11 exist only on sockets opened with `audio=1` or `audio=pcm`. A `/stream` socket without `audio=` and every `/control` socket never receive them, and their inbound messages stay limited to 36 bytes. An audio socket accepts inbound messages up to 3860 bytes. A client waits for type 10 before it sends type 9 or type 11. Type 12 is accepted only as the first message on a WebSocket that needs a token.
 
 A WebRTC session carries the same desktop audio on its own Opus track. The track also sends microphone audio when the session controls input, and only receives when the session is view-only. Types 10 and 11 travel on the `events` data channel inside the same 20-byte header.
 
@@ -117,7 +118,7 @@ A WebRTC session carries the same desktop audio on its own Opus track. The track
 
 ## Endpoints
 
-When the session has a token, the endpoints that return session data require the session token, except that a grant's `token` also works on `GET /rtc/config`, `POST /rtc`, `DELETE /rtc/session`, and `DELETE /rtc/sessions/ID`. The WebSocket endpoints accept the session token or a grant's `token`.
+When the session has a token, the endpoints that return session data require the host token or a redeemed `owner` grant. The WebSocket endpoints accept the host token, a `watch` or `control` grant token, or a redeemed `owner` grant token. A `watch` or `control` grant also works on `GET /rtc/config`, `POST /rtc`, `DELETE /rtc/session`, and `DELETE /rtc/sessions/ID`. A redeemed `owner` grant works on the owner endpoints, but grant management and token rotation still require the host token.
 
 | Method | Path | What it does |
 | --- | --- | --- |
@@ -126,28 +127,33 @@ When the session has a token, the endpoints that return session data require the
 | `POST` | <span id="post-input" />`/input` | Sends a batch of binary input records. |
 | `GET`, `POST` | <span id="clipboard" />`/clipboard` | Reads or replaces the clipboard text. |
 | `GET` | <span id="get-metrics" />`/metrics` | Returns stream and resource metrics as JSON. |
-| `GET` | <span id="get-rtc-config" />`/rtc/config` | Returns whether WebRTC is available and the ICE servers a viewer should use. The session token or a grant can call it. |
-| `POST` | <span id="post-rtc" />`/rtc` | Exchanges an SDP offer for an answer and opens a WebRTC session. Add `?view=1` for a view-only session. The session token or a grant can call it. |
-| `DELETE` | <span id="delete-rtc-session" />`/rtc/sessions/ID` | Ends the WebRTC session with that `id`. The session token can end any session. A grant can end only the session it created; any other session returns `403`. `DELETE /rtc/session` ends the caller's current session and stays as an alias. |
-| `POST` | <span id="post-grants" />`/grants/watch`, `/grants/control` | Creates a [grant](/docs/remote-access#grants): a credential limited to watching, or to watching and input. Add `?ttl=SECONDS`, up to 3600, which is also the default, and `connections=1` for a grant that opens one connection. Returns `id`, `token`, `expires_in`, `scope`, and `connections` for a single-connection grant, as JSON. |
-| `DELETE` | <span id="delete-grants" />`/grants/ID` | Revokes the grant with that `id` and closes the connections opened with it. Returns 200. |
+| `GET` | <span id="get-rtc-config" />`/rtc/config` | Returns whether WebRTC is available and the ICE servers a viewer should use. The host token or a grant can call it. |
+| `POST` | <span id="post-rtc" />`/rtc` | Exchanges an SDP offer for an answer and opens a WebRTC session. Add `?view=1` for a view-only session. The host token or a grant can call it. |
+| `DELETE` | <span id="delete-rtc-session" />`/rtc/sessions/ID` | Ends the WebRTC session with that `id`. The host token or a redeemed `owner` grant can end any session. A `watch` or `control` grant can end only the session it created; any other session returns `403`. `DELETE /rtc/session` ends the caller's current session and stays as an alias. |
+| `POST` | <span id="post-grants" />`/grants/watch`, `/grants/control` | Creates a [grant](/docs/remote-access#grants): a credential limited to watching, or to watching and input. Add `?ttl=SECONDS`, up to 3600, which is also the default, and `?label=NAME`. Returns `id`, `token`, `ticket`, `ticket_expires_in`, `expires_in`, `scope`, and `label`, as JSON. |
+| `POST` | `/grants/owner` | Creates a single-use `owner` viewer link. Add `?ttl=SECONDS`, up to 43200, which is also the default, and `?label=NAME`. Returns `id`, `ticket`, `ticket_expires_in`, `expires_in`, `scope`, and `label`. Omits `token`, so the link must be redeemed once. |
+| `POST` | <span id="post-redeem" />`/redeem` | Exchanges a grant `ticket` for its session token. Send `Authorization: Bearer TICKET`. Returns `id`, `token`, `scope`, and `expires_in`. A second attempt with the same ticket returns `401`. |
+| `GET` | <span id="get-grants" />`/grants` | Lists active grants with `id`, `scope`, `expires_in`, `redeemed`, and `label`. Never returns a token or ticket. |
+| `DELETE` | <span id="delete-grants" />`/grants/ID` | Revokes the grant with that `id` and closes its live WebSocket and WebRTC connections. Returns 200. |
+| `DELETE` | `/grants` | Revokes every active grant and closes their live WebSocket and WebRTC connections. Returns `revoked` with the number revoked. |
+| `POST` | `/token` | Loopback-only admin endpoint. Reloads `--token-file` after you replace it, rotates the host token, and closes existing host-token and `owner` session connections. Owner grants are revoked. Add `?revoke_grants=1` to revoke `watch` and `control` grants too. Served only on the private `127.0.0.1` `admin_port` from engine readiness JSON, which also accepts host-token WebSocket upgrades with reserved local pre-auth capacity (rejecting grant WebSockets and other HTTP endpoints). |
 | `GET` | `/`, `/index.html`, `/viewer.js` | Serves the viewer. |
-| WebSocket | `/stream` | Streams video and cursor images when supported. With no query parameter, it claims idle input. Use `?view=1` to watch without input or `?take=1` to take input from the current owner, which closes with code 4001. Add `clipboard=1` to a claiming or takeover stream to receive clipboard notices. Add `audio=1` for Opus or `audio=pcm` for 48 kHz stereo PCM16, and `video=0` with `audio` for an audio-only socket. `/stream?audio=pcm&video=0` sends microphone audio and input; it closes with code 4003 when input has another owner and code 4001 when a viewer takes control. |
+| WebSocket | `/stream` | Streams video and cursor images when supported. With no query parameter, it claims idle input. Use `?view=1` to watch without input or `?take=1` to take input from the current owner, which closes with code 4001. Add `clipboard=1` to a claiming or takeover stream to receive clipboard notices. Add `audio=1` for Opus or `audio=pcm` for 48 kHz stereo PCM16, and `video=0` with `audio` for an audio-only socket. A claiming `/stream` (including `/stream?audio=pcm&video=0`) closes with code 4003 (`busy`) when input has another owner and code 4001 when a viewer takes control. A `/stream` refused because all four viewer slots are occupied fails its WebSocket handshake on a tokenless session, and closes after authentication with code 1013 (`full`) on a token-protected session. |
 | WebSocket | `/control` | Sends input and receives a response for each event, without video. It can run next to a view-only `/stream`, and closes with code 4001 when a viewer takes control or code 4003 when it connects while input is owned. |
 
 `/capabilities` reports `audio`, a boolean, and `audio_info`, an object with `output`, `microphone`, `mic_demand`, and `loopback_mix` booleans, `codecs`, an array of `"opus"` or `"pcm-s16le"`, and `sample_rate`, which is 48000. `mic_demand` says whether the engine can tell when a desktop app starts or stops recording from the session microphone; live demand arrives in type 10 on the stream. It also reports `encoder`, the name of the active encoder; `hardware_encoder`; `encoder_state`, one of `uninitialized`, `probing`, `hardware_active`, `hardware_degraded`, `software_active`, or `failed`; `rtc`, which is `true` when the engine offers WebRTC; `ice_servers`, the number of configured STUN and TURN servers; and `transfer_tier`, one of `zero_copy`, `dirty_upload`, `full_upload`, or `software`, which names how captured frames reach the encoder.
 
 The viewer HTML is served with `Content-Security-Policy: frame-ancestors 'none'` and `X-Frame-Options: DENY`, so another site cannot embed it and forward clicks to the desktop.
 
-The engine sends no CORS headers. A browser page on another origin can open a WebSocket when its origin is allowed, but the browser blocks its HTTP requests, including `/capabilities`, `/metrics`, `/screenshot.png`, and `/rtc/config`. See [Embedded viewers and CORS](/docs/remote-access#embedded-viewers-and-cors).
+The engine sends no CORS headers. A browser page on another origin can open a WebSocket with the host token or an `owner` grant when its origin is allowed, or with a `watch` or `control` grant from any origin. The browser still blocks its HTTP requests, including `/capabilities`, `/metrics`, `/screenshot.png`, and `/rtc/config`. See [Embedded viewers and CORS](/docs/remote-access#embedded-viewers-and-cors).
 
 ## Authentication
 
-- When the session has a token, send `Authorization: Bearer TOKEN` for HTTP requests, or offer `bearer.TOKEN` as a WebSocket subprotocol. Do not put the token in a request URL. See [Tokens](/docs/remote-access#tokens).
-- A grant's `token` works in place of the session token on the WebSocket endpoints and on the WebRTC HTTP endpoints. Send it as `bearer.TOKEN` for a WebSocket and as `Authorization: Bearer TOKEN` for an HTTP request. A watch grant opens `/stream?view=1` and view-only WebRTC sessions. A control grant opens `/stream`, `/stream?take=1`, `/stream?view=1`, and `/control`, and WebRTC sessions that can send input, or view-only sessions with `POST /rtc?view=1`. Neither opens a URL with `clipboard=1`, and neither receives clipboard notices on the WebRTC `events` data channel.
-- For HTTP requests, a grant authorizes only `GET /rtc/config`, `POST /rtc`, `DELETE /rtc/session`, and `DELETE /rtc/sessions/ID`. `/clipboard`, `/input`, `/screenshot.png`, `/capabilities`, `/metrics`, and `/grants` still need the session token. A grant WebSocket connects from any origin, including `null`. An HTTP request that uses a grant follows the same `Host` and `Origin` rules as the session token. See [Grants](/docs/remote-access#grants).
+- When the session has a token, send `Authorization: Bearer TOKEN` for HTTP requests. For a WebSocket, send `Sec-WebSocket-Protocol: nsl1` during the handshake, then send a type 12 `AUTH` message as the first binary message. Its 20-byte NSL1 header has `type=12`, `generation=0`, `sequence=0`, and `length=32`, and the payload is the 32 raw bytes decoded from the 64 lowercase hexadecimal characters of the token. Do not put the token in a request URL or in a subprotocol. A connection that needs a token and does not send a valid one closes with code `1008`. See [Tokens](/docs/remote-access#tokens).
+- A grant's `token` works in place of the host token on the WebSocket endpoints and on the WebRTC HTTP endpoints. Send it in the same type 12 `AUTH` frame for a WebSocket and as `Authorization: Bearer TOKEN` for an HTTP request. A watch grant opens `/stream?view=1` and view-only WebRTC sessions. A control grant opens `/stream`, `/stream?take=1`, `/stream?view=1`, and `/control`, and WebRTC sessions that can send input, or view-only sessions with `POST /rtc?view=1`. A redeemed owner grant works on the owner endpoints and opens any viewer socket, including `/stream?clipboard=1`. Neither watch nor control opens a URL with `clipboard=1`, and neither receives clipboard notices on the WebRTC `events` data channel.
+- For HTTP requests, a watch or control grant authorizes only `GET /rtc/config`, `POST /rtc`, `DELETE /rtc/session`, and `DELETE /rtc/sessions/ID`. A redeemed owner grant authorizes the owner endpoints, including `/capabilities`, `/metrics`, `/screenshot.png`, `/input`, `/clipboard`, `/health`, and `/windows`. `/grants` and `/token` require the host token. A watch or control grant WebSocket connects from any origin, including `null`. HTTP requests with any grant, and host-token or owner-grant WebSockets, follow the `Host` and `Origin` rules. See [Grants](/docs/remote-access#grants).
 - The `Host` must be `localhost`, `127.0.0.1`, or the authority configured with `--public`, with its port if specified. For the `--public` authority, an uppercase host name and port 443 are normalized before the comparison.
-- `Origin` is optional. Requests without it still need an accepted `Host` and any required token. If present, `Origin` must match the configured `--public` origin, an entry in `--allow-origin`, or a loopback origin whose host and port match the loopback `Host` header. Without `--public`, loopback origins on other ports are also accepted. Other values, including `null`, are rejected. A grant WebSocket is the exception; it connects from any origin. See [Browser origins](/docs/remote-access#browser-origins) for accepted formats and browser HTTP limits.
+- `Origin` is optional. Requests without it still need an accepted `Host` and any required token. If present, `Origin` must match the configured `--public` origin, an entry in `--allow-origin`, or a loopback origin whose host and port match the loopback `Host` header. Without `--public`, loopback origins on other ports are also accepted. Other values, including `null`, are rejected. A watch or control grant WebSocket is the exception; it connects from any origin. See [Browser origins](/docs/remote-access#browser-origins) for accepted formats and browser HTTP limits.
 
 ## Errors
 
@@ -158,10 +164,12 @@ The engine sends no CORS headers. A browser page on another origin can open a We
 | 400 `invalid_input` | Send a nonempty batch of valid records with the correct `Content-Length`. |
 | 400 `invalid_text` | Send clipboard text as UTF-8 without NUL characters. |
 | 400 `invalid_offer` | Send a valid SDP offer with a `Content-Length` from 1 byte to 64 KiB. |
-| 400 `invalid_query` | Use a supported query parameter. `POST /rtc` accepts only `view=1`; grant requests accept `ttl` and `connections=1`. |
+| 400 `invalid_query` | Use a supported query parameter. Grant requests accept `ttl` and `label`, `POST /token` accepts `revoke_grants=1`, and `POST /rtc` accepts `view=1`. |
+| 400 `invalid_ttl` | Use a `ttl` from 1 to 3600 seconds for `watch` and `control`, or 1 to 43200 seconds for `owner`. |
+| 400 `invalid_label` | Use a label of 1 to 32 letters, digits, `.`, `_`, or `-`. |
 | 400 `no_h264` | Send an SDP offer that includes an H.264 video codec. |
-| 401 `unauthorized` | Send the correct session token or grant token. An expired grant, or a used single-connection grant that tries to open another connection, also returns this status. |
-| 403 `forbidden` | Check the `Host` and `Origin` rules under [Authentication](#authentication). A grant that tries to end a WebRTC session it did not create also gets this status. |
+| 401 `unauthorized` | Send the correct host token or grant token. An expired grant, or a used or expired redemption ticket, also returns this status. |
+| 403 `forbidden` | Check the `Host` and `Origin` rules under [Authentication](#authentication). A `watch` or `control` grant that tries to end a WebRTC session it did not create also gets this status. |
 | 404 `not_found` | Check the endpoint path. |
 | 405 `method_not_allowed` | Use the method listed for the endpoint. |
 | 409 `busy` | Close the input owner or wait, then check for partial input before retrying. A viewer that owns input is one owner; a view-only viewer is not. Another WebRTC offer in progress also returns `busy`. |
@@ -170,6 +178,7 @@ The engine sends no CORS headers. A browser page on another origin can open a We
 | 413 `clipboard_too_large` | The clipboard holds more than the 256 KiB read limit. |
 | 422 `unsupported_input` | Change the input or keyboard layout. |
 | 503 `busy` | Wait for the other screenshot request to finish. |
+| 503 `grant_limit` | Revoke a grant, then retry. The engine keeps at most 32 active grants. |
 | 503 `rtc_busy` | Send the offer again. The engine interrupted the previous offer before its body arrived. |
 | 503 `rtc_failed` | The WebRTC session failed to gather or connect. Send the offer again. |
 | 503 `rtc_timeout` | The WebRTC session did not answer in time. Send the offer again. |

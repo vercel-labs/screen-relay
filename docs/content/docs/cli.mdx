@@ -43,6 +43,7 @@ screen-relay up -d --name demo --port 8084
 | `--auto-gain-control`, `--no-auto-gain-control` | Ask viewer browsers for auto gain control. Default on. Env: `SCREEN_RELAY_AUDIO_AUTO_GAIN_CONTROL`. |
 | `--tls-cert FILE`, `--tls-key FILE` | Serve TLS directly. Both are required. |
 | `--bind ADDR` | Listen address. Defaults to `127.0.0.1`, including with `--public`. Any other address generates a token. |
+| `--no-link` | Do not mint a one-time `#join=` owner viewer link on startup. |
 | `--timeout S` | Engine and desktop readiness timeout in seconds. Default `30`; must be positive. |
 | `--yes`, `-y` | Install missing packages without asking. Required when there is no terminal. |
 
@@ -53,7 +54,7 @@ screen-relay up -d --name demo --port 8084
 - To become ready, a desktop command must open a window on X11 or a new Wayland display. Startup failures include the component's log.
 - If the display, desktop, or engine exits later, the session stops. Check `screen-relay status` and `screen-relay logs`.
 - Foreground `up --json` prints after supervision ends. An interrupt prints no success document.
-- Treat viewer URLs containing `#token=` and JSON tokens as secrets.
+- `up` on a token-protected session prints a one-time owner viewer link with `#join=` and does not print the host token. `screen-relay status --show-token` prints the host token. Treat viewer links and JSON tokens as secrets.
 - See [Configuration](/docs/configuration) and [Remote access](/docs/remote-access).
 
 For backend-specific usage, see [X11](/docs/linux), [Wayland](/docs/linux), [Android](/docs/linux#android), [macOS](/docs/macos), and [Windows](/docs/windows).
@@ -143,6 +144,26 @@ screen-relay install --backend wayland --yes
 - The outcome is `installed` after it sets something up, or `unchanged` when nothing was missing. Adding a backend keeps the ones the engine already has.
 - See [Getting started](/docs/getting-started) for supported distributions.
 
+### rotate
+
+Rotates the host session token without stopping the desktop. Token-protected sessions only.
+
+```sh
+screen-relay rotate
+screen-relay rotate --revoke-all
+```
+
+| Option | Meaning |
+| --- | --- |
+| `--revoke-all` | Also revoke guest `watch` and `control` grants. Without it, only `owner` grants are revoked. |
+
+- Writes a new owner-only token file, then reloads it over the session's private loopback admin listener.
+- Existing host-token and `owner` session connections close at once. Desktop apps keep running.
+- The engine keeps `watch` and `control` grants unless you pass `--revoke-all`.
+- Mint a fresh owner link with `screen-relay link`.
+- A session without a token returns `invalid_option`.
+- JSON fields are `rotated`, `revoked_grants`, and `outcome` (`rotated`).
+
 ## Client commands
 
 Client commands share these options and follow the [client target](#client-target) rules.
@@ -171,6 +192,76 @@ screen-relay status --name demo
 - When capabilities are known, status prints `Audio output` and `Microphone` rows as `available` or `unavailable`. `--json` includes `capabilities.audio_info`.
 - Other fields can include `backend`, `fps`, `desktop`, `tokenFile`, `tlsCert`, `ready`, `stopped`, `supervisor`, `ownsDisplay`, `runtimeDir`, and `waylandDisplay`.
 - Failed sessions include `error`. Remote status includes `url`, `capabilities`, and `metrics`.
+
+### link
+
+Mints a one-time `owner` viewer link for a token-protected session.
+
+```sh
+screen-relay link --ttl 1h
+```
+
+| Option | Meaning |
+| --- | --- |
+| `--ttl DURATION` | Session lifetime, up to 12h. Default `12h`. Accepts `30s`, `15m`, `2h`, or a bare number of seconds. |
+| `--label NAME` | Label for this link in grant listings. 1 to 32 letters, digits, `.`, `_`, or `-`. |
+
+- Prints a `#join=<ticket>` link. The ticket redeems once within `min(ttl, 600)` seconds.
+- The viewer gets viewing, control, clipboard sync, capabilities, metrics, and WebRTC. It cannot manage grants or rotate the host token.
+- JSON fields are `grant` (`id`, `scope`, `viewer`, optional `label`, `ticket_expires_in`, `expires_in`) and `outcome` (`created`).
+
+### share
+
+Mints a one-time guest viewer link, read-only by default.
+
+```sh
+screen-relay share --label alice
+screen-relay share --control --ttl 15m --label bob
+```
+
+| Option | Meaning |
+| --- | --- |
+| `--control` | Allow keyboard, pointer, and microphone control. Default off. |
+| `--ttl DURATION` | Session lifetime, up to 1h. Default `10m`. |
+| `--label NAME` | Label for this link in grant listings. 1 to 32 letters, digits, `.`, `_`, or `-`. |
+
+- Without `--control`, the link uses the `watch` scope: view only, with no clipboard sync and no **Take control** button.
+- With `--control`, the link can take and release control, and send microphone audio while it owns input. It still has no clipboard sync.
+- The session must have a token.
+- Prints a `#join=<ticket>` link that redeems once within `min(ttl, 600)` seconds.
+- JSON fields match `link`.
+
+### grants
+
+Lists active viewer grants without secrets.
+
+```sh
+screen-relay grants
+```
+
+- Each entry has `id`, `scope`, `expires_in`, `redeemed`, and `label`.
+- The command never prints a grant token or ticket.
+- The session must have a token.
+- JSON fields are `grants`.
+
+### revoke
+
+Revokes one grant or every active grant.
+
+```sh
+screen-relay revoke 2
+screen-relay revoke --all
+```
+
+| Argument or option | Meaning |
+| --- | --- |
+| `id` | Grant id to revoke, a positive integer. |
+| `--all` | Revoke every active grant. |
+
+- Give `id` or `--all`, not both.
+- Revoking closes the grant's live WebSocket and WebRTC connections at once.
+- The session must have a token.
+- JSON fields are `grant.id` and `outcome` (`revoked`) for one grant, or `revoked` and `outcome` (`revoked`) for `--all`.
 
 ### screenshot
 
@@ -432,9 +523,13 @@ Color follows, in order:
 
 | Command | Success fields |
 | --- | --- |
-| `up` | `session` (`ready`, `name`, `url`, `viewer`, `token`, `display`, `waylandDisplay`, `xauthority`, `logs`, `pid`, `enginePid`, `bind`, `port`, `public`, `resolution`, `fps`), `outcome` |
+| `up` | `session` (`ready`, `name`, `url`, `viewer`, `display`, `waylandDisplay`, `xauthority`, `logs`, `pid`, `enginePid`, `bind`, `port`, `public`, `resolution`, `fps`), `outcome` |
 | `down` | `session`, `outcome` |
 | `status` | `session` |
+| `link`, `share` | `grant` (`id`, `scope`, `viewer`, optional `label`, `ticket_expires_in`, `expires_in`), `outcome` (`created`) |
+| `grants` | `grants` |
+| `revoke` | `grant.id` and `outcome` (`revoked`), or `revoked` and `outcome` (`revoked`) for `--all` |
+| `rotate` | `rotated`, `revoked_grants`, `outcome` (`rotated`) |
 | `screenshot` | `screenshot` (`path`, `width`, `height`, `bytes`), `outcome` |
 | Input commands | `input.events`, `outcome` |
 | `clipboard get` | `clipboard` (`text`, `bytes`) |
@@ -462,15 +557,15 @@ Each `next` entry has `command` and `argv`. `data` can contain `component`, `log
 
 | Reason | Meaning and action |
 | --- | --- |
-| `invalid_input` | Invalid value, URL, token, or event. Correct the input. |
+| `invalid_input` | Invalid value, URL, token, grant TTL/label, or event. Correct the input. |
 | `invalid_option`, `unknown_command`, `missing_input` | Unknown option, command, or missing input. Check help. When `up` needs setup and there is no terminal, run `screen-relay install --yes` or pass `--yes` to `up`. |
 | `missing_command` | `run` needs an app; place it after `--`. |
-| `unauthorized` | Token missing or wrong. Check `--token-file`. |
+| `unauthorized` | Token missing or wrong. Check `--token-file`. An expired grant or redemption ticket also returns this reason. |
 | `forbidden` | Host or Origin rejected. Use the `--public` origin or a loopback page whose origin matches the address it connects to, or list a browser page's origin in `--allow-origin`. |
 | `unsupported_input` | Backend cannot produce the input. Change input or keyboard layout. |
 | `clipboard_unavailable` | The desktop has no clipboard the engine can use, or the app that owns it did not answer. Check `capabilities.clipboard` in `screen-relay status --json`. |
 | `audio_unavailable` | The session has no desktop audio output or microphone. Check `capabilities.audio_info` in `screen-relay status --json`. |
-| `busy` | Input is owned, the queue is full, or a screenshot is in progress. Release control or retry. |
+| `busy` | Input is owned, the queue or 32-grant table is full, or a screenshot is in progress. Release control, revoke a grant, or retry. |
 | `control_taken` | A viewer took control and ended the SDK control session. Connect again after the viewer releases control. |
 | `unreachable` | Connection, DNS, or TLS failed. Check URL and certificate. |
 | `timeout` | Startup or request timed out. Check logs or raise `--timeout`. |

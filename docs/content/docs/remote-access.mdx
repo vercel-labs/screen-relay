@@ -21,7 +21,7 @@ Open a session's viewer and run its client commands from another machine. A sess
    ssh -N -L 8080:127.0.0.1:8080 user@your-vm
    ```
 
-2. Open `http://127.0.0.1:8080`, or the viewer link that `up` printed when the session has a token.
+2. Open `http://127.0.0.1:8080`, or the one-time `#join=` viewer link that `up` printed when the session has a token.
 
 The session stays on loopback, so the tunnel reaches it without a public URL. Linux sessions need no token; macOS and Windows sessions always have one.
 
@@ -36,10 +36,10 @@ The session stays on loopback, so the tunnel reaches it without a public URL. Li
    `--public` takes a bare HTTPS origin, sets the accepted public host, and creates a token. It does not change the listen address. Use the configured HTTPS URL for remote access. The built-in viewer still works on the same loopback address, including through an SSH tunnel. See [Browser origins](#browser-origins) for embedded viewers.
 
 2. Configure the proxy to:
-   - forward every path with no prefix, including `/viewer.js`, `/stream`, `/control`, and the `/rtc` endpoints ([endpoints](/docs/protocol#endpoints))
+   - forward every path with no prefix, including `/viewer.js`, `/stream`, `/control`, `/redeem`, and the `/rtc` endpoints ([endpoints](/docs/protocol#endpoints))
    - forward WebSocket upgrades over HTTP/1.1
-   - pass `Host`, `Origin`, and `Authorization` through unchanged, and keep the WebSocket subprotocol header
-   - keep `Authorization` and the subprotocol header out of its logs, because the token travels in both
+   - pass `Host`, `Origin`, and `Authorization` through unchanged
+   - keep `Authorization` and WebSocket message bodies out of its logs, because the token travels in both
 
 3. Open the viewer link that `up` printed.
 
@@ -61,16 +61,20 @@ The engine serves HTTPS itself, prints no `TLS proxy` row, and speaks HTTP/1.1 o
 
 ## Browser origins
 
-A browser sends an `Origin` header on WebSocket connections and on cross-origin requests, naming the page that made them. The engine checks that header in addition to the token, so a page on another site cannot use a token it obtained.
+A browser sends an `Origin` header on WebSocket connections and on cross-origin requests, naming the page that made them. The engine checks that header in addition to the host token or an `owner` grant, so a page on another site cannot use a token it obtained.
+
+For the host token and an `owner` grant, the engine accepts these origins on WebSocket connections and HTTP requests, including the WebRTC endpoints:
 
 | Session | Origins the engine accepts |
 | --- | --- |
 | Started with `--public` | The `--public` origin, each origin in `--allow-origin`, and a loopback page whose origin uses the same `HOST:PORT` it connects to, such as `http://127.0.0.1:8080`. |
 | Started without `--public` | Loopback origins (`http` or `https`, `localhost` or `127.0.0.1`, any port), and each origin in `--allow-origin`. |
 
-A request from any other origin gets 403 `forbidden`, and a WebSocket fails its handshake. The CLI, the Node SDK, and other clients that send no `Origin` header are not affected. A WebSocket that uses a [grant](#grants) skips this check, so a viewer embedded on an opaque or changing origin, such as in an MCP App host, can connect with a grant. An HTTP request that uses a grant does not skip the check.
+An HTTP request from any other origin gets 403 `forbidden`. A tokenless or admin-port WebSocket fails its handshake, and a token-protected WebSocket on the main port closes after authentication with code `1008` and reason `forbidden`. The CLI, the Node SDK, and other clients that send no `Origin` header are not affected.
 
-To let a page on another origin connect, such as an app that embeds the viewer, list its origin when you start the session:
+A WebSocket that uses a `watch` or `control` grant skips this check. It connects from any origin, including `null`, so a viewer embedded on an opaque or changing origin, such as in an MCP App host, can connect with one of those grants. The check still applies to an `owner` grant, and every HTTP request that uses a grant follows the same `Host` and `Origin` rules as the host token.
+
+To let a page on another origin connect with the host token or an `owner` grant, list its origin when you start the session:
 
 ```sh
 screen-relay up -d --public https://desktop.example.com --allow-origin https://app.example.com
@@ -86,25 +90,25 @@ screen-relay up -d --public https://desktop.example.com --allow-origin http://lo
 - Write each origin the way the browser sends it: lowercase `https://HOST[:PORT]` for any host, or `http://localhost[:PORT]` or `http://127.0.0.1[:PORT]` for a page served on the machine itself. Use no path and no trailing slash. Leave out port 443 for HTTPS and port 80 for HTTP.
 - The engine compares the whole string. It has no wildcard, so `https://app.example.com` does not cover `https://www.app.example.com`.
 - `--allow-origin` creates a token even when the session listens on `127.0.0.1`, and the allowed page must send it.
-- The engine never accepts `Origin: null`, which a browser sends from a sandboxed frame or a `file://` page.
+- The engine never accepts `Origin: null` for the host token or an `owner` grant. A `watch` or `control` grant WebSocket accepts it.
 
 ### Embedded viewers and CORS
 
-A page on an allowed origin can open the WebSocket stream. The engine checks the `Origin` header during the WebSocket handshake, and browsers do not apply CORS to WebSocket connections, so the stream works from another origin once you allow it.
+A page on an allowed origin can open the WebSocket stream with the host token or an `owner` grant. A page with a `watch` or `control` grant needs no entry in `--allow-origin`, because those grant WebSockets connect from any origin. The engine reads the `Origin` header from the WebSocket handshake and enforces it against the token or grant sent in the `AUTH` frame, and browsers do not apply CORS to WebSocket connections.
 
-Browser HTTP requests do follow CORS. The engine sends no `Access-Control-Allow-Origin` header, so a page on another origin cannot read `/capabilities`, `/metrics`, `/screenshot.png`, `/rtc/config`, or the clipboard endpoint, and cannot send `POST /rtc`, even when `--allow-origin` lists it. Serve the viewer from the relay origin when it needs those endpoints. An embedded viewer that only uses the WebSocket works from an allowed origin.
+Browser HTTP requests do follow CORS. The engine sends no `Access-Control-Allow-Origin` header, so a page on another origin cannot read `/capabilities`, `/metrics`, `/screenshot.png`, `/rtc/config`, or the clipboard endpoint, and cannot send `POST /rtc`, even when `--allow-origin` lists it. Serve the viewer from the relay origin when it needs those endpoints. An embedded viewer that only uses the WebSocket works from another origin.
 
 ### Update an app that connects from another origin
 
-Earlier versions accepted any origin when the session had a token. A session with `--public` now refuses a page on another origin until you allow that origin. The built-in viewer still works on loopback when its origin uses the same `HOST:PORT` it connects to, such as `http://127.0.0.1:8080` through an SSH tunnel. Use `--allow-origin` for an embedded viewer on another origin. This enables its WebSocket connection, not cross-origin browser access to the HTTP API.
+An embedded viewer, including an MCP App inside an AI client, connects over a WebSocket. With a `watch` or `control` grant, the connection works from any origin, including `null`. With the host token or an `owner` grant, the page's origin must be in `--allow-origin`.
 
-For an embedded viewer, including an MCP App inside an AI client, allow the origin of the page that opens `/stream`:
+For a host token or `owner` grant connection:
 
 1. Find the origin the app's page runs on. In the browser's or client's developer tools, open the failed `/stream` request and read its `Origin` request header.
-2. Restart the session with that value in `--allow-origin`. A loopback value such as `http://localhost:8081` is accepted. Restarting creates a new token, so give the app the new one.
+2. Restart the session with that value in `--allow-origin`. A loopback value such as `http://localhost:8081` is accepted. Restarting creates a new token, so give the app the new one and mint a fresh link.
 3. Reload the app.
 
-If the header is `null`, the client renders the app in a frame without an origin of its own, and the app cannot connect from the browser. Route its requests through a server you control, which sends no `Origin` header and holds the token.
+If the header is `null` and the app needs the host token or an `owner` grant, it cannot connect from the browser. Give it a `watch` or `control` grant, or route its requests through a server you control, which sends no `Origin` header and holds the token.
 
 ## Tokens
 
@@ -112,62 +116,49 @@ screen-relay creates a 64-character lowercase hex token (256 random bits) whenev
 
 - The token is stored in a `token` file in the session's state directory, readable only by its owner. `screen-relay status --json` shows the path as `tokenFile`.
 - `screen-relay status` hides the token unless you pass `--show-token`.
-- The viewer reads `#token=` from the link that `up` prints, removes it from the address bar, and uses it only on `https://` or loopback pages. Browsers never send the fragment to the server.
-- Each `screen-relay up` creates a new token and ends open connections. To rotate a token, run `screen-relay down`, then `screen-relay up`.
+- `up` on a token-protected session prints a one-time `owner` viewer link with `#join=<ticket>`. It does not print the host token. Add `--no-link` to omit the link, and run `screen-relay status --show-token` when a remote CLI or SDK needs the host token.
+- The viewer removes the `#join=` fragment from the address bar and redeems the ticket once. Browsers never send the fragment to the server.
+- Each `screen-relay up` creates a new token and ends open connections. To rotate the token without stopping desktop apps, run `screen-relay rotate`. It revokes owner grants and closes existing host-token and owner sessions. Add `--revoke-all` to revoke watch and control grants too.
 
 ## Grants
 
-Grants replace the one-time `/tickets` endpoint introduced in v0.1.2. Custom viewers now send `bearer.GRANT_TOKEN` instead of `ticket.TICKET`.
-
-A grant gives someone part of a session for a limited time without giving them the token. You create it with the token, and you can revoke it before it expires.
+A grant gives someone part of a session for a limited time without the host token. You create it with the host token, and you can revoke it before it expires. Every grant includes a single-use `#join=<ticket>` viewer link.
 
 | Scope | What the holder can do |
 | --- | --- |
-| `watch` | Watch the desktop over a WebSocket or a WebRTC session. |
-| `control` | Watch the desktop and send input, in the viewer, over `/control`, or over a WebRTC session. |
+| `watch` | Watch the desktop over a WebSocket or a WebRTC session. No clipboard, input, or microphone. |
+| `control` | Watch the desktop and send input, in the viewer, over `/control`, or over a WebRTC session. Microphone audio while it owns input. No clipboard. |
+| `owner` | Full viewer access: viewing, control, clipboard sync, capabilities, metrics, and WebRTC. Cannot create or revoke grants, and cannot rotate the host token. |
 
-Neither scope can read or set the clipboard, take a screenshot over HTTP, send `POST /input`, or create and revoke grants. A grant can call `GET /rtc/config`, `POST /rtc`, and `DELETE /rtc/session` or `DELETE /rtc/sessions/ID` for the session it created. No other HTTP endpoint accepts a grant. A WebRTC session opened with a grant receives no clipboard notices.
+A `watch` or `control` grant defaults to 3600 seconds and cannot exceed 3600. `screen-relay share` asks for 600 seconds, or 10 minutes, by default. An `owner` grant defaults to 43200 seconds, or 12 hours, which is also its maximum, and `screen-relay link` uses that default.
 
-Run these commands in a POSIX shell. Replace `/path/to/token` with the `tokenFile` path from `screen-relay status --json` on the VM, or the path to [your private copy](#control-a-session-from-your-laptop).
+```sh
+screen-relay share --label alice
+screen-relay share --control --ttl 15m --label bob
+screen-relay link --ttl 1h
+screen-relay grants
+screen-relay revoke 2
+screen-relay revoke --all
+```
 
-1. Create a watch grant that lasts 10 minutes. Without `ttl`, a grant lasts 3600 seconds, which is also the maximum.
+- `share` prints a `watch` link. Add `--control` for a `control` link. `--ttl` accepts values up to 1 hour, such as `30s`, `15m`, or `1h`.
+- `link` prints an `owner` link. `--ttl` accepts values up to 12 hours, such as `1h` or `12h`.
+- `grants` lists active grants with their id, scope, label, redemption state, and remaining time.
+- `revoke ID` ends one grant, and `revoke --all` ends every grant.
 
-   ```sh
-   sed 's/^/Authorization: Bearer /' "/path/to/token" | curl -fsS -X POST -H @- "https://desktop.example.com/grants/watch?ttl=600"
-   ```
+Every grant's `ticket` is valid for `min(ttl, 600)` seconds. Opening a `#join=<ticket>` link scrubs the URL fragment, exchanges the ticket once with a same-origin `POST /redeem`, and stores the returned session token in tab-scoped `sessionStorage`. The token survives reloads and control toggles in that tab. Opening the same link in another tab or browser returns `401`.
 
-   The response has this shape:
-
-   ```json
-   {"id":"ID","token":"GRANT_TOKEN","expires_in":600,"scope":"watch"}
-   ```
-
-   Use `/grants/control` for a control grant.
-
-2. Build the viewer link from the grant's `token` and share it:
-
-   | Scope | Link |
-   | --- | --- |
-   | `watch` | `https://desktop.example.com/#token=GRANT_TOKEN&scope=watch` |
-   | `control` | `https://desktop.example.com/#token=GRANT_TOKEN&scope=control` |
-
-   The viewer removes the fragment from the address bar, as it does for the session token. A watch link shows the desktop with no **Take control** button. A control link can take and release control, but it has no clipboard sync, and its stats panel shows no engine metrics.
-
-3. To end the grant early, replace `ID` with the grant's `id` and use the same session token file:
-
-   ```sh
-   sed 's/^/Authorization: Bearer /' "/path/to/token" | curl -fsS -X DELETE -H @- "https://desktop.example.com/grants/ID"
-   ```
-
-Add `connections=1` to create a grant that opens only one connection, either a WebSocket or a WebRTC session, such as `?ttl=120&connections=1`. The connection stays open, and while a WebRTC session connects or stays open, the grant can still end that session. If the session ends before it connects, the grant is released, so the viewer can fall back to a WebSocket. Once a connection opens, a copied link can no longer connect: the engine refuses the WebSocket handshake, and `/rtc/config` or `POST /rtc` returns `401`.
+A `watch` or `control` grant WebSocket connects from any origin, including `null`. These grants never allow clipboard sync or the owner HTTP endpoints. An `owner` viewer session requires an allowed browser `Origin`, as described in [Browser origins](#browser-origins).
 
 When a grant is revoked or expires, the engine closes the connections opened with it and refuses new ones. Other viewers and clients stay connected. Grants are kept in memory, so `screen-relay down` ends them all.
 
-A custom client sends the grant's `token` as `bearer.TOKEN` on a WebSocket and as `Authorization: Bearer TOKEN` on a WebRTC HTTP request. The [protocol](https://github.com/vercel-labs/screen-relay/blob/main/PROTOCOL.md#grants) lists the WebSocket and WebRTC access each scope has.
+In Node, use `client.grants.create(scope, { ttl, label })`, `client.grants.list()`, `client.grants.revoke(id)`, and `client.grants.revokeAll()`. See [Grants](/docs/sdk#grants).
+
+A WebSocket client offers the `nsl1` subprotocol only. It sends the session or grant token in a 52-byte NSL1 type 12 `AUTH` frame as its first binary message, never in the request URL or a subprotocol header. The [protocol](/docs/protocol#authentication) lists the frame layout.
 
 ## Audio
 
-Every viewer hears the session's desktop audio, whether it connects with the session token, a `control` grant, or a `watch` grant. Only the viewer or client that holds input can send microphone audio. A `watch` grant never sends it, and a `control` grant sends it only while it holds control. Releasing control, losing it to **Take control**, or disconnecting stops the microphone at once.
+Every viewer hears the session's desktop audio, whether it connects with the host token, a `control` grant, or a `watch` grant. Only the viewer or client that holds input can send microphone audio. A `watch` grant never sends it, and a `control` grant sends it only while it holds control. Releasing control, losing it to **Take control**, or disconnecting stops the microphone at once.
 
 The browser can use the microphone only on a secure context: an `https://` page, or one served from `localhost` or `127.0.0.1`. Open the viewer over HTTPS for remote microphone use.
 

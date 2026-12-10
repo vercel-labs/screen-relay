@@ -42,6 +42,44 @@ injectAudio(data, { format? }): Promise<{ durationMs }>  // plays into the micro
 
 `Capabilities` includes `encoder` (the active encoder's name), `hardware_encoder`, `encoder_state`, `rtc` (whether WebRTC is available), `ice_servers` (how many are configured), and `transfer_tier` (`zero_copy`, `dirty_upload`, `full_upload`, or `software`). `auto` keeps a hardware encoder while it holds the frame budget and adapts back to `x264` when it fails or falls behind, so `encoder` can change during a session.
 
+## Grants
+
+`client.grants` issues and manages scoped viewer links on a token-protected session. Each call needs the host token.
+
+```ts
+client.grants.create(scope, { ttl?, label? }): Promise<IssuedGrant>
+client.grants.list(): Promise<GrantInfo[]>
+client.grants.revoke(id): Promise<void>
+client.grants.revokeAll(): Promise<number>
+```
+
+- `scope` is `'watch'`, `'control'`, or `'owner'`. A `watch` grant watches the desktop but cannot send input, sync the clipboard, or use the microphone. A `control` grant sends input and microphone audio while it holds control, and cannot use the clipboard. An `owner` grant has full viewer access but cannot manage grants or rotate the host token.
+- `ttl` is seconds: 1 to 3600 for `watch` and `control`, or 1 to 43200 for `owner`. Without `ttl`, the grant lasts 3600 seconds, or 43200 seconds for `owner`.
+- `label` is 1 to 32 letters, digits, `.`, `_`, or `-`. It appears in `list()` and carries no access.
+- `create` resolves to `{ id, scope, ticket, ticket_expires_in, expires_in, token?, label? }`. `ticket` is single-use and expires after `ticket_expires_in`, which is at most 600 seconds. A `watch` or `control` grant includes `token` immediately. An `owner` grant has no `token` in the response; the viewer gets one when it redeems the link.
+- `list` resolves to active grants shaped `{ id, scope, expires_in, redeemed, label? }`, with no ticket or token.
+- `revoke(id)` ends one grant and closes its live connections. The id is the string form of a positive integer. `revokeAll()` ends every grant and returns how many it revoked.
+
+Build a viewer link from the engine origin and the ticket. Opening it redeems the ticket once and stores the session token in that browser tab.
+
+```js
+import { createClient } from 'screen-relay';
+
+const origin = 'https://desktop.example.com';
+const client = createClient({ url: origin, token: process.env.SCREEN_RELAY_TOKEN });
+const grant = await client.grants.create('watch', { ttl: 900, label: 'alice' });
+console.log(`${origin}/#join=${grant.ticket}`);
+```
+
+List active grants or revoke one later when access should end:
+
+```js
+for (const item of await client.grants.list()) console.log(item.id, item.scope, item.redeemed);
+await client.grants.revoke(grant.id);
+```
+
+Set `SCREEN_RELAY_TOKEN` to the session token that `screen-relay status --show-token` prints.
+
 ## connect
 
 `connect(options)` opens a control session that owns input until `close()`. `connect({ audio: true })` opens a PCM16 audio session instead, described in [Audio](#audio).

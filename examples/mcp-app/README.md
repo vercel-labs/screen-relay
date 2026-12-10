@@ -5,9 +5,9 @@ A prototype that shows a screen-relay desktop inside an MCP App. The resource em
 | File | Role |
 | --- | --- |
 | `server.ts` | Builds the server and serves it over stdio or streamable HTTP |
-| `tools.ts` | Registers `open_desktop`, `desktop_screenshot`, `desktop_action`, and `browser_action` |
+| `tools.ts` | Registers `open_desktop`, `desktop_screenshot`, `desktop_action`, and `browser_action`, and mints or revokes scoped viewer grants with `createClient(...).grants` |
 | `viewer.ts` | Registers the `ui://` resource and its CSP metadata |
-| `direct-viewer.ts` | Adapts the built viewer bundle at request time |
+| `direct-viewer.ts` | Serves the built viewer with its origin, token, and scope set through `window.__RELAY_EMBED__` |
 | `direct-ui.js` | Bridges MCP messages to the embedded viewer |
 | `config.ts` | Reads and validates the screen-relay origin and token |
 | `sandbox.ts` | Runs automation commands in the sandbox |
@@ -44,17 +44,17 @@ cd /path/to/ext-apps/examples/basic-host
 npm install && npm run start
 ```
 
-Open `http://localhost:8081`, choose `open_desktop`, and call it with the viewer URL. Use `desktop_screenshot` afterwards to capture the same session.
+Open `http://localhost:8081`, choose `open_desktop`, and call it with the bare configured origin (`SCREEN_RELAY_ORIGIN`, without any `#join=` fragment). Use `desktop_screenshot` afterwards to capture the same session.
 
-The host serves its page from a loopback HTTP origin, so allow `http://localhost:8081` when you start the relay. See [Allow the app origin](#allow-the-app-origin).
+The host serves its page from a loopback HTTP origin. The viewer uses a `watch` or `control` grant, so it connects without an `--allow-origin` entry. See [Browser origins](#browser-origins).
 
-Set `SCREEN_RELAY_TOKEN` in the MCP server environment. The server uses it to request a one-hour watch grant and sends only the grant to the viewer in `_meta`, outside model-visible content. To allow input from the viewer, set `SCREEN_RELAY_VIEWER_SCOPE=control` before starting the MCP server. Neither grant enables clipboard access. Reopening the same desktop reuses the current grant until it expires. After expiry, run `open_desktop` again to renew access. The screenshot and automation tools keep their existing server-side permissions.
+Set `SCREEN_RELAY_TOKEN` in the MCP server environment. The server uses it to request a one-hour `watch` grant, or a `control` grant when `SCREEN_RELAY_VIEWER_SCOPE=control`, and passes the grant's token, scope, and expiry to the viewer in `_meta`, outside model-visible content. Neither scope enables clipboard access. Reopening the same desktop reuses the current grant until it expires. After expiry, run `open_desktop` again to renew access. The screenshot and automation tools keep their existing server-side permissions.
 
 ## Claude rendering
 
 The tested Claude host blocked a nested iframe, despite the resource declaring the screen-relay origin in `frameDomains`. The resource therefore declares the HTTPS and WSS origins in `connectDomains` and renders the viewer inline.
 
-The adapter changes the built viewer in memory: it takes the scoped grant from the tool result, waits for MCP initialization, and targets the screen-relay origin explicitly. It retains the viewer's trusted-page check. Neither `viewer/` nor `src/` is changed. If the viewer bundle changes enough that the adapter cannot identify its startup code, resource loading fails with an error.
+The adapter changes the built viewer in memory: it takes the scoped grant from the tool result, waits for MCP initialization, and sets `window.__RELAY_EMBED__` with the screen-relay origin, token, and scope before it runs the viewer bundle. The viewer reads that object for its connection and does not use the page origin. The adapter replaces the viewer's `viewer.js` script tag in the built HTML, so resource loading fails with an error when that tag is missing or appears more than once.
 
 ## Desktop and browser tools
 
@@ -84,21 +84,19 @@ It reads the session named by `SCREEN_RELAY_SESSION_NAME`, which defaults to `de
 
 agent-desktop reads the accessibility tree, so it only sees apps that publish one. A GTK app started on the desktop bus with `GTK_MODULES=gail:atk-bridge` appears in `list-windows`; SDL games such as Doom never do. agent-browser controls its own headless Chrome, so it is unaffected by what the desktop shows.
 
-## Allow the app origin
+## Browser origins
 
-The engine allows the configured relay origin by default. When your MCP host serves the viewer from another origin, add that exact origin with `--allow-origin`. Use an HTTPS origin for a page on a remote host, or a loopback HTTP origin such as `http://localhost:8081` for a page served on your machine. For the sandbox verification below, the default test origin is `https://relay-test.claudemcpcontent.com`. Set `SCREEN_RELAY_EMBED_ORIGIN` if you use a different one, and allow that same origin when you start the relay.
+The MCP app's viewer connects with a `watch` or `control` grant. A WebSocket that uses one of those grants accepts any `Origin`, including the MCP host's origin or `null`, so the viewer needs no `--allow-origin` entry. The MCP server sends the host token over HTTP and sends no `Origin` header, so its own requests pass as well.
+
+`--allow-origin` applies to the host token and a redeemed `owner` grant token. Add the exact page origin when a cross-origin browser page opens a WebSocket with either token (same-origin pages still redeem `#join=` links over HTTP first). Use an HTTPS origin for a page on a remote host, or a loopback HTTP origin such as `http://localhost:8081` for a page served on your machine.
 
 ```sh
-screen-relay up -d --bind 0.0.0.0 --public https://your-sandbox.vercel.run --allow-origin https://relay-test.claudemcpcontent.com
+screen-relay up -d --bind 0.0.0.0 --public https://your-sandbox.vercel.run --allow-origin https://app.example.com
 ```
 
 The allowlist applies to the WebSocket upgrade. It does not enable cross-origin browser HTTP requests. The embedded viewer streams over WebSocket, and the MCP server handles screenshots separately.
 
-For the basic host, allow its loopback origin instead:
-
-```sh
-screen-relay up -d --bind 0.0.0.0 --public https://your-sandbox.vercel.run --allow-origin http://localhost:8081
-```
+For the sandbox check, `SCREEN_RELAY_EMBED_ORIGIN` sets the `Origin` sent on the test WebSocket upgrade. Scoped grants accept any origin, so you do not add it to `--allow-origin`. The default is `https://relay-test.claudemcpcontent.com`.
 
 ## Verification
 
