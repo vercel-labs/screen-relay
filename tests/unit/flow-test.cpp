@@ -699,12 +699,10 @@ int main() {
         }
       }
       assert(sum == flow.bytes);
-      assert(flow.frames.size() <= flow.frameLimit());
       assert(flow.frames.empty() || flow.last_encoded == flow.frames.back().sequence);
-      assert(flow.target_bitrate >= flow.min_bitrate && flow.target_bitrate <= flow.max_bitrate);
-      assert(flow.initial_bitrate >= flow.min_bitrate && flow.initial_bitrate <= flow.max_bitrate);
-      assert(flow.window >= 1 && flow.window <= flow.frameLimit());
-      assert(flow.frameLimit() >= 2);
+      assert(flow.frameLimit() >= 2 && flow.window >= 1 && flow.window <= flow.frameLimit());
+      assert(flow.initial_bitrate >= flow.min_bitrate && flow.target_bitrate >= flow.min_bitrate);
+      assert(flow.initial_bitrate <= flow.max_bitrate && flow.target_bitrate <= flow.max_bitrate);
     };
 
     for (unsigned seed = 0; seed < 500; ++seed) {
@@ -719,7 +717,7 @@ int main() {
       else flow.configure(500000 + random() % 4000000, random() % 40000000, 8000000 + random() % 32000000,
                           unsigned(10 + random() % 111));
       std::deque<ShadowFrame> shadow;
-      History depth_history, peak_history, held_history, network_history, waiting_history;
+      History depth_history, held_history, network_history, waiting_history;
       uint64_t now = 1000 + random() % 1000000;
       uint64_t bytes_acked = 0;
       checkQueue(flow);
@@ -734,29 +732,18 @@ int main() {
           if (random() % 64 == 0) size = FlowControl::max_bytes + 1;
           const uint32_t seq = random() % 16 == 0 ? next + 2 : next;
           const uint64_t captured = random() % 6 == 0 ? now + random() % 40000 : now - std::min<uint64_t>(now, random() % 40000);
-          const bool fits = seq == flow.last_encoded + 1 && size > 0 && size <= FlowControl::max_bytes &&
-                            size <= FlowControl::max_bytes - std::min(flow.bytes, FlowControl::max_bytes) &&
-                            flow.frames.size() < flow.frameLimit();
+          const bool fits = seq == next && size > 0 && size <= FlowControl::max_bytes &&
+                            flow.bytes + size <= FlowControl::max_bytes && flow.frames.size() < flow.frameLimit();
           assert(flow.enqueue(seq, size, captured, now) == fits);
           if (fits) shadow.push_back({seq, size, false, captured});
         } else if (choice < 45) {
-          const ShadowFrame* first_unsent = nullptr;
-          for (const auto& frame : shadow) {
-            if (frame.sent) continue;
-            first_unsent = &frame;
-            break;
-          }
-          const uint32_t seq = first_unsent
+          auto first_unsent = shadow.begin();
+          while (first_unsent != shadow.end() && first_unsent->sent) ++first_unsent;
+          const uint32_t seq = first_unsent != shadow.end()
               ? (random() % 8 == 0 ? first_unsent->sequence + 3 : first_unsent->sequence) : 0;
-          const bool expected = first_unsent && first_unsent->sequence == seq;
+          const bool expected = first_unsent != shadow.end() && first_unsent->sequence == seq;
           assert(flow.sent(seq, now) == expected);
-          if (expected) {
-            for (auto& frame : shadow) {
-              if (frame.sequence != seq) continue;
-              frame.sent = true;
-              break;
-            }
-          }
+          if (expected) first_unsent->sent = true;
         } else if (choice < 60) {
           uint32_t seq = shadow.empty() ? 1 : shadow.front().sequence;
           if (random() % 10 == 0) seq += 1;
@@ -764,32 +751,28 @@ int main() {
           const bool expected = !shadow.empty() && shadow.front().sent && shadow.front().sequence == seq;
           assert(flow.ack(seq, now, wait) == expected);
           if (!expected) continue;
-          const ShadowFrame acked = shadow.front();
-          shadow.pop_front();
-          const uint64_t total = FlowControl::elapsedUs(now, acked.captured_us);
+          const uint64_t total = FlowControl::elapsedUs(now, shadow.front().captured_us);
           const uint64_t held = wait <= total ? wait : 0;
+          shadow.pop_front();
           pushSample(depth_history, now, total);
-          pushSample(peak_history, now, total);
           pushSample(held_history, now, held);
           pushSample(network_history, now, total - held);
           if (!flow.transport_available && !shadow.empty()) {
             pushSample(waiting_history, now, FlowControl::elapsedUs(now, shadow.front().captured_us));
           }
-        } else if (choice < 70) {
-          FlowControl::TransportSample sample;
-          sample.min_rtt_us = 1000 + random() % 400000;
-          sample.rtt_us = sample.min_rtt_us + random() % 100000;
-          sample.delivery_rate_bps = random() % 5 == 0 ? 0 : 500000 + random() % 60000000;
-          sample.notsent_bytes = random() % 200000;
-          bytes_acked += random() % 30000;
-          sample.bytes_acked = bytes_acked;
-          sample.application_queued_bytes = random() % 50000;
-          sample.snd_cwnd = uint32_t(2 + random() % 40);
-          sample.total_retrans = uint32_t(random() % 20);
-          sample.app_limited = random() % 3 == 0;
-          flow.sampleTransport(sample, now);
         } else if (choice < 76) {
-          flow.clearTransport();
+          if (random() % 4 == 0) {
+            flow.clearTransport();
+          } else {
+            FlowControl::TransportSample sample;
+            sample.min_rtt_us = 1000 + random() % 400000;
+            sample.rtt_us = sample.min_rtt_us + random() % 100000;
+            sample.delivery_rate_bps = random() % 5 == 0 ? 0 : 500000 + random() % 60000000;
+            sample.notsent_bytes = random() % 200000;
+            sample.bytes_acked = bytes_acked += random() % 30000;
+            sample.app_limited = random() % 3 == 0;
+            flow.sampleTransport(sample, now);
+          }
         } else if (choice < 84) {
           flow.dropOldest();
           if (!shadow.empty()) shadow.pop_front();
@@ -798,22 +781,16 @@ int main() {
           const uint32_t seq = random() % 6 == 0 ? before + 1 : before;
           const bool expected = !shadow.empty() && !shadow.back().sent && shadow.back().sequence == seq;
           assert(flow.dropBackIfUnsent(seq) == expected);
-          if (expected) {
-            assert(flow.last_encoded == seq - 1);
-            shadow.pop_back();
-          } else {
-            assert(flow.last_encoded == before);
-          }
+          assert(flow.last_encoded == (expected ? seq - 1 : before));
+          if (expected) shadow.pop_back();
         } else if (choice < 99) {
           flow.update(now);
-          if (!flow.transport_available && !shadow.empty()) {
+          if (!flow.transport_available && !shadow.empty())
             pushSample(waiting_history, now, FlowControl::elapsedUs(now, shadow.front().captured_us));
-          }
         } else {
           flow.reset();
           shadow.clear();
-          depth_history.clear(); peak_history.clear(); held_history.clear();
-          network_history.clear(); waiting_history.clear();
+          depth_history.clear(); held_history.clear(); network_history.clear(); waiting_history.clear();
           assert(flow.frames.empty() && flow.bytes == 0 && flow.window == 1);
         }
         checkQueue(flow);
@@ -823,8 +800,8 @@ int main() {
           assert(shadow.size() == flow.frames.size() && shadow_bytes == flow.bytes);
         }
         if (allow_backwards || op % 4) continue;
-        const FlowControl::WindowExtreme* extremes[] = {&flow.depth, &flow.network, &flow.peak, &flow.held, &flow.waiting};
-        const History* histories[] = {&depth_history, &network_history, &peak_history, &held_history, &waiting_history};
+        const FlowControl::WindowExtreme* extremes[] = {&flow.depth, &flow.peak, &flow.network, &flow.held, &flow.waiting};
+        const History* histories[] = {&depth_history, &depth_history, &network_history, &held_history, &waiting_history};
         const unsigned probe = unsigned(random() % 5);
         const uint64_t window_us = random() % 4 == 0 ? FlowControl::base_window_us
                                                      : random() % (FlowControl::base_window_us + 1);

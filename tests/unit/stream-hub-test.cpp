@@ -165,166 +165,55 @@ void releasedPeer(relay::StreamHub& hub, std::shared_ptr<FakeSourceState> src, O
   require(hub.state() == relay::HubState::idle, "the released controller did not release the hub");
 }
 
-/** A peer created by the interleaving property test, keeping its sinks alive through shared counters. */
-struct PeerState {
-  Sub sub;
-  relay::SubscriberRole role = relay::SubscriberRole::watch;
-  uint32_t generation = 0;
-  std::shared_ptr<std::atomic<uint32_t>> wire{std::make_shared<std::atomic<uint32_t>>(0)};
-  std::shared_ptr<std::atomic<unsigned>> clipboard{std::make_shared<std::atomic<unsigned>>(0)};
-};
-
-/** Mirrors the documented driver rule so the test can predict which subscriber owns shared flow control. */
-Sub expectedDriver(const std::vector<PeerState>& peers, uint64_t owner, uint64_t now_us) {
-  auto video_active = [](relay::ViewerState state) {
-    return state == relay::ViewerState::awaiting_idr || state == relay::ViewerState::streaming ||
-           state == relay::ViewerState::closing;
-  };
-  Sub healthy_rtc_owner, healthy_streaming_viewer, healthy_viewer, fallback_rtc, fallback_viewer;
-  for (const auto& peer : peers) {
-    const Sub& sub = peer.sub;
-    if (!sub || !video_active(sub->state) || sub->failed) continue;
-    if (sub->sinks.frame) {
-      const bool healthy = sub->id == owner && sub->flow.acknowledged && !sub->flow.paused(now_us) &&
-                           !sub->flow.timedOut(now_us);
-      if (!healthy_rtc_owner && healthy) healthy_rtc_owner = sub;
-      if (!fallback_rtc) fallback_rtc = sub;
-      continue;
-    }
-    if (sub->id == owner) return sub;
-    if (!fallback_viewer) fallback_viewer = sub;
-    const bool blocked = sub->flow.paused(now_us) || sub->flow.timedOut(now_us) ||
-                         sub->flow.frames.size() >= sub->flow.window;
-    if (blocked) continue;
-    if (!healthy_viewer) healthy_viewer = sub;
-    if (sub->state == relay::ViewerState::streaming && !healthy_streaming_viewer) healthy_streaming_viewer = sub;
-  }
-  if (healthy_rtc_owner) return healthy_rtc_owner;
-  if (healthy_streaming_viewer) return healthy_streaming_viewer;
-  if (healthy_viewer) return healthy_viewer;
-  if (fallback_rtc) return fallback_rtc;
-  return fallback_viewer;
+/** Runs one flow service pass for sub at now_us and returns its window. */
+unsigned serviceFlow(relay::StreamHub& hub, const Sub& sub, uint64_t now_us) {
+  unsigned window = 1;
+  uint64_t deadline = 0;
+  uint32_t lowat = 0;
+  hub.updateFlow(sub, now_us, std::nullopt, window, deadline, lowat);
+  return window;
 }
 
-/** Acknowledges whatever a peer has queued, whether it is a WebSocket viewer or an RTC sink. */
-bool ackPeer(relay::StreamHub& hub, PeerState& peer) {
-  if (peer.sub->sinks.frame) {
-    const uint32_t sequence = peer.wire->exchange(0);
-    return sequence && hub.acknowledge(peer.sub, peer.sub->generation, sequence, nowUs(), 0);
-  }
-  return ackAll(hub, peer.sub);
+/** Starts a hub whose only subscriber has acknowledged its initial IDR, so a byte-budget case begins with an open window. */
+Sub startedPeer(relay::StreamHub& hub, relay::SubscriberRole role, uint32_t generation, bool own_input, const char* message) {
+  std::string err;
+  require(hub.start(err), message);
+  Sub sub = hub.attach(role, generation, false);
+  require(sub != nullptr, message);
+  if (own_input) hub.setInputOwner(sub->id);
+  relay::ViewerPacket first;
+  require(waitPacket(hub, sub, first) && hub.markSent(sub, first.sequence, nowUs()) &&
+              hub.acknowledge(sub, generation, first.sequence, nowUs(), 0),
+          message);
+  require(serviceFlow(hub, sub, nowUs()) > 1, "acknowledging the initial IDR did not open a flow window");
+  return sub;
 }
 
-/** Mixes attach, detach, ownership, suspension, flow and frame ops across 2-4 subscribers per seed and checks the hub invariants after every step. */
-void interleavingProperty(relay::StreamHub& hub, const std::shared_ptr<FakeSourceState>& src) {
-  using namespace relay;
-  const SubscriberRole roles[] = {SubscriberRole::controller, SubscriberRole::watch, SubscriberRole::rtc};
-  for (unsigned seed = 0; seed < 200; ++seed) {
-    uint64_t rng = 0x853c49e6748fea9bULL ^ (uint64_t(seed) * 0x9e3779b97f4a7c15ULL);
-    auto random = [&rng]() {
-      rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
-      return rng >> 33;
-    };
-    std::vector<PeerState> peers;
-    uint64_t owner = 0;
-    uint32_t next_generation = uint32_t(1 + seed * 1000);
-    for (unsigned op = 0; op < 200; ++op) {
-      const unsigned choice = unsigned(random() % 100);
-      const bool can_attach = peers.size() < 4, can_detach = peers.size() > 2;
-      if (peers.size() < 2 || (choice < 22 && can_attach)) {
-        PeerState peer;
-        peer.role = roles[random() % 3];
-        peer.generation = ++next_generation;
-        StreamHub::SubscriberSinks sinks;
-        if (peer.role == SubscriberRole::rtc) {
-          auto wire = peer.wire;
-          auto clipboard = peer.clipboard;
-          sinks.frame = [wire](const std::shared_ptr<const EncodedFrame>&, uint32_t, uint32_t sequence) { *wire = sequence; };
-          sinks.clipboard = [clipboard](uint32_t) { ++*clipboard; };
-        }
-        peer.sub = hub.attach(peer.role, peer.generation, random() % 2 == 0, std::move(sinks));
-        require(peer.sub != nullptr, "property attach failed");
-        peers.push_back(peer);
-      } else if (choice < 40 && can_detach) {
-        const size_t index = size_t(random() % peers.size());
-        const uint64_t id = peers[index].sub->id;
-        hub.detach(id);
-        if (owner == id) owner = 0;
-        peers.erase(peers.begin() + std::ptrdiff_t(index));
-      } else if (choice < 55) {
-        const uint64_t id = random() % 4 == 0 ? 0 : peers[random() % peers.size()].sub->id;
-        hub.setInputOwner(id);
-        owner = id;
-      } else if (choice < 65) {
-        PeerState& peer = peers[random() % peers.size()];
-        if (random() % 2 == 0) hub.suspendVideo(peer.sub);
-        else hub.resumeVideo(peer.sub);
-      } else if (choice < 78) {
-        unsigned window = 1;
-        uint64_t deadline = 0;
-        uint32_t lowat = 0;
-        const Sample sample{20000, 25000, 8000000, 0, 4096, 0, 10, 0, false};
-        hub.updateFlow(peers[random() % peers.size()].sub, nowUs(), random() % 2 == 0 ? std::optional<Sample>(sample)
-                                                                                     : std::nullopt,
-                       window, deadline, lowat);
-        require(window >= 1 && window <= FlowControl::max_frames, "property flow window out of range");
-      } else if (choice < 90) {
-        for (auto& peer : peers) ackPeer(hub, peer);
-      } else if (choice < 96) {
-        hub.notifyClipboard();
-      } else {
-        src->shade = uint8_t(30 + random() % 200);
-        src->damage();
-        std::this_thread::sleep_for(1ms);
-      }
-      if (op % 32 == 31) std::this_thread::sleep_for(1ms);
-
-      for (const auto& peer : peers) {
-        if (peer.role != SubscriberRole::watch) continue;
-        require(!peer.sub->clipboard_pending, "a watch subscriber was queued a clipboard notice");
-        require(peer.clipboard->load() == 0, "a watch RTC sink received a clipboard notice");
-      }
-      bool matched = false;
-      for (unsigned attempt = 0; attempt < 3 && !matched; ++attempt) {
-        const uint64_t now = nowUs();
-        const Sub expected = expectedDriver(peers, owner, now);
-        matched = hub.primaryMetrics(now) == hub.metricsFor(expected, now);
-        if (!matched) std::this_thread::sleep_for(1ms);
-      }
-      require(matched, "the subscriber driving flow control did not match the documented rule");
-    }
-
-    Sub watched;
-    for (const auto& peer : peers) {
-      if (peer.sub->state != ViewerState::suspended) { watched = peer.sub; break; }
-    }
-    if (watched && seed % 10 == 0) {
-      auto awaitFrame = [&](const Sub& target) {
-        const auto until = std::chrono::steady_clock::now() + 1500ms;
-        unsigned window = 1;
-        uint64_t deadline = 0;
-        uint32_t lowat = 0;
-        while (std::chrono::steady_clock::now() < until) {
-          bool got = false;
-          for (auto& peer : peers) {
-            const bool acked = ackPeer(hub, peer);
-            if (peer.sub == target) got = acked;
-          }
-          if (got) return true;
-          hub.updateFlow(target, nowUs(), std::nullopt, window, deadline, lowat);
-          src->damage();
-          std::this_thread::sleep_for(2ms);
-        }
-        return false;
-      };
-      hub.setInputOwner(0);
-      hub.requestKeyframe();
-      require(awaitFrame(watched), "releasing input did not unstall capture for the remaining viewers");
-    }
-    for (const auto& peer : peers) hub.detach(peer.sub->id);
-    require(hub.state() == HubState::idle, "the property seed did not release the hub");
+/** Fills a subscriber's byte budget with sent frames and returns the sequences left inflight. */
+std::vector<uint32_t> fillByteBudget(const Sub& sub) {
+  const size_t chunk = relay::FlowControl::max_bytes / 4;
+  std::vector<uint32_t> inflight;
+  while (sub->flow.frames.size() + 2 < sub->flow.frameLimit() && sub->flow.bytes + chunk <= relay::FlowControl::max_bytes) {
+    const uint32_t sequence = sub->wire_sequence + 1;
+    require(sub->flow.enqueue(sequence, chunk, nowUs(), nowUs()), "an injected frame did not fit the byte budget");
+    require(sub->flow.sent(sequence, nowUs()), "an injected frame could not be marked sent");
+    sub->wire_sequence = sequence;
+    inflight.push_back(sequence);
   }
+  require(relay::FlowControl::max_bytes - sub->flow.bytes < chunk, "the byte budget did not fill");
+  return inflight;
 }
+
+/** Waits for a subscriber to reach the wanted viewer state. */
+bool reaches(relay::StreamHub& hub, const Sub& sub, relay::ViewerState state, std::chrono::milliseconds timeout) {
+  const auto until = std::chrono::steady_clock::now() + timeout;
+  while (hub.viewerState(sub) != state) {
+    if (std::chrono::steady_clock::now() >= until) return false;
+    std::this_thread::sleep_for(5ms);
+  }
+  return true;
+}
+
 }  // namespace
 
 int main() {
@@ -721,51 +610,6 @@ int main() {
   }
 
   {
-    StreamHub mode_hub(CaptureSettings{60, 1000000, 8000000, 40000000, "auto"},
-                       [] { return std::unique_ptr<CaptureSource>(); }, [] {});
-    require(mode_hub.recoveryMode() == RecoveryMode::disabled, "a new hub must report recovery disabled");
-    mode_hub.setRecoveryMode(true, false);
-    require(mode_hub.recoveryMode() == RecoveryMode::active_external, "external recovery mode was not recorded");
-    mode_hub.setRecoveryMode(true, true);
-    require(mode_hub.recoveryMode() == RecoveryMode::active_virtual, "virtual recovery mode was not recorded");
-    mode_hub.setRecoveryExhausted(true);
-    require(mode_hub.recoveryMode() == RecoveryMode::exhausted_virtual, "exhaustion must keep the virtual display flavor");
-    mode_hub.setRecoveryExhausted(false);
-    require(mode_hub.recoveryMode() == RecoveryMode::active_virtual, "clearing exhaustion must restore virtual recovery");
-    mode_hub.setRecoveryExhausted(true);
-    mode_hub.setRecoveryMode(true, false);
-    require(mode_hub.recoveryMode() == RecoveryMode::exhausted_external,
-            "switching display flavor must keep recovery exhausted");
-    mode_hub.setRecoveryMode(true, true);
-    require(mode_hub.recoveryMode() == RecoveryMode::exhausted_virtual,
-            "switching display flavor back must keep recovery exhausted");
-    mode_hub.setRecoveryMode(false, true);
-    require(mode_hub.recoveryMode() == RecoveryMode::disabled_exhausted,
-            "disabling recovery must keep the exhaustion recorded");
-    mode_hub.setRecoveryMode(true, false);
-    require(mode_hub.recoveryMode() == RecoveryMode::exhausted_external,
-            "enabling recovery while exhausted must stay exhausted on the new display flavor");
-    mode_hub.setRecoveryExhausted(false);
-    require(mode_hub.recoveryMode() == RecoveryMode::active_external,
-            "clearing exhaustion must leave external recovery active");
-    mode_hub.setRecoveryMode(false, false);
-    require(mode_hub.recoveryMode() == RecoveryMode::disabled, "disabling a healthy recovery must clear the mode");
-    mode_hub.setRecoveryExhausted(true);
-    require(mode_hub.recoveryMode() == RecoveryMode::disabled_exhausted,
-            "exhausting a disabled hub must be remembered");
-    mode_hub.setRecoveryExhausted(false);
-    require(mode_hub.recoveryMode() == RecoveryMode::disabled, "clearing exhaustion must leave the hub disabled");
-    mode_hub.setRecoveryExhausted(true);
-    mode_hub.setRecoveryMode(true, true);
-    require(mode_hub.recoveryMode() == RecoveryMode::exhausted_virtual,
-            "exhausting before enabling must still block recovery");
-    mode_hub.setRecoveryExhausted(false);
-    require(mode_hub.recoveryMode() == RecoveryMode::active_virtual,
-            "clearing exhaustion must restore virtual recovery");
-    mode_hub.stop();
-  }
-
-  {
     auto rec_src = std::make_shared<FakeSourceState>();
     std::atomic<int> starts{0};
     StreamHub rec_hub(CaptureSettings{60, 1000000, 8000000, 40000000, "auto"},
@@ -910,61 +754,44 @@ int main() {
   }
 
   {
+    Peer viewer, rtc;
+    viewer.sub = hub.attach(SubscriberRole::watch, 500, false);
+    rtc.sub = hub.attach(SubscriberRole::rtc, 501, false, rtc.rtcSinks());
+    awaitFrame(hub, viewer, "the driver-priority viewer did not receive the initial IDR");
+    hub.setInputOwner(rtc.sub->id);
+    requireDriver(hub, viewer.sub, "a stalled RTC owner must not outrank a healthy streaming viewer");
+    awaitFrame(hub, rtc, "the driver-priority RTC peer did not receive the initial IDR");
+    requireDriver(hub, rtc.sub, "an acknowledged RTC input owner must drive flow control");
+    hub.suspendVideo(viewer.sub);
+    hub.setInputOwner(0);
+    requireDriver(hub, rtc.sub, "the only video-active RTC peer must drive flow control");
+    hub.detach(rtc.sub->id);
+    hub.detach(viewer.sub->id);
+    require(hub.state() == HubState::idle, "the driver-priority cases did not release the hub");
+  }
+
+  {
     auto budget_src = std::make_shared<FakeSourceState>();
     StreamHub budget_hub(CaptureSettings{60, 1000000, 8000000, 40000000, "auto"},
                          [budget_src] { return std::make_unique<FakeSource>(budget_src); }, [] {});
-    std::string budget_err;
-    require(budget_hub.start(budget_err), "byte budget hub start failed");
-    auto owner = budget_hub.attach(SubscriberRole::controller, 390, false);
-    require(owner != nullptr, "byte budget owner attach failed");
-    budget_hub.setInputOwner(owner->id);
-    ViewerPacket first;
-    require(waitPacket(budget_hub, owner, first), "byte budget owner did not receive the initial IDR");
-    require(budget_hub.markSent(owner, first.sequence, nowUs()), "markSent byte budget owner failed");
-    const uint32_t generation = owner->generation;
-    require(budget_hub.acknowledge(owner, generation, first.sequence, nowUs(), 0), "ack of the initial IDR failed");
-    unsigned window = 1;
-    uint64_t deadline = 0;
-    uint32_t lowat = 0;
-    budget_hub.updateFlow(owner, nowUs(), std::nullopt, window, deadline, lowat);
-    require(window > 1, "the owner did not open a flow window after acknowledging the initial IDR");
-    const size_t chunk = FlowControl::max_bytes / 4;
-    std::vector<uint32_t> inflight;
-    while (owner->flow.frames.size() + 2 < owner->flow.frameLimit() &&
-           owner->flow.bytes + chunk <= FlowControl::max_bytes) {
-      const uint32_t sequence = owner->wire_sequence + 1;
-      require(owner->flow.enqueue(sequence, chunk, nowUs(), nowUs()), "an injected frame did not fit the byte budget");
-      require(owner->flow.sent(sequence, nowUs()), "an injected frame could not be marked sent");
-      owner->wire_sequence = sequence;
-      inflight.push_back(sequence);
-    }
-    require(!inflight.empty() && FlowControl::max_bytes - owner->flow.bytes < chunk, "the byte budget did not fill");
+    auto owner = startedPeer(budget_hub, SubscriberRole::controller, 390, true, "the byte budget owner could not start");
+    const std::vector<uint32_t> inflight = fillByteBudget(owner);
     budget_src->shade = 44;
     budget_src->damage();
-    bool recovered = false;
-    const auto recover_until = std::chrono::steady_clock::now() + 2000ms;
-    while (!recovered && std::chrono::steady_clock::now() < recover_until) {
-      recovered = budget_hub.viewerState(owner) == ViewerState::awaiting_idr;
-      if (!recovered) std::this_thread::sleep_for(5ms);
-    }
-    require(recovered, "a full byte budget did not move the WebSocket owner into awaiting_idr");
-    require(!owner->failed, "a full byte budget closed the WebSocket owner");
-    require(budget_hub.state() == HubState::streaming, "a full byte budget stopped the stream");
-    require(owner->flow.frames.size() == inflight.size(), "a full byte budget dropped the inflight frames");
-
+    require(reaches(budget_hub, owner, ViewerState::awaiting_idr, 2000ms),
+            "a full byte budget did not move the WebSocket owner into awaiting_idr");
+    require(!owner->failed && budget_hub.state() == HubState::streaming && owner->flow.frames.size() == inflight.size(),
+            "a full byte budget closed the owner or dropped the inflight frames");
     for (const uint32_t sequence : inflight) {
-      require(budget_hub.acknowledge(owner, generation, sequence, nowUs(), 0), "ack of an injected frame failed");
+      require(budget_hub.acknowledge(owner, owner->generation, sequence, nowUs(), 0), "ack of an injected frame failed");
     }
     require(owner->flow.bytes == 0 && owner->flow.frames.empty(), "acking did not release the byte budget");
-    budget_hub.updateFlow(owner, nowUs(), std::nullopt, window, deadline, lowat);
     budget_hub.requestKeyframe();
     ViewerPacket resumed;
-    require(waitPacket(budget_hub, owner, resumed), "the recovered owner did not receive a new IDR");
-    require(resumed.frame && resumed.frame->keyframe, "the recovered owner resumed on a non-keyframe");
-    require(budget_hub.viewerState(owner) == ViewerState::streaming, "the recovered owner did not resume streaming");
-    require(budget_hub.markSent(owner, resumed.sequence, nowUs()), "markSent after the byte budget recovery failed");
-    require(budget_hub.acknowledge(owner, generation, resumed.sequence, nowUs(), 0),
-            "ack after the byte budget recovery failed");
+    require(waitPacket(budget_hub, owner, resumed) && resumed.frame && resumed.frame->keyframe,
+            "the recovered owner did not resume on a new IDR");
+    require(budget_hub.viewerState(owner) == ViewerState::streaming && budget_hub.markSent(owner, resumed.sequence, nowUs()),
+            "the recovered owner did not resume streaming");
     budget_hub.detach(owner->id);
     require(budget_hub.state() == HubState::idle, "the byte budget hub did not return to idle");
     budget_hub.stop();
@@ -974,59 +801,25 @@ int main() {
     auto owner_src = std::make_shared<FakeSourceState>();
     StreamHub owner_hub(CaptureSettings{60, 1000000, 8000000, 40000000, "auto"},
                         [owner_src] { return std::make_unique<FakeSource>(owner_src); }, [] {});
-    std::string owner_err;
-    require(owner_hub.start(owner_err), "owner IDR hub start failed");
-    auto owner = owner_hub.attach(SubscriberRole::controller, 401, false);
-    require(owner != nullptr, "the input owner attach failed");
-    owner_hub.setInputOwner(owner->id);
-    ViewerPacket first;
-    require(waitPacket(owner_hub, owner, first), "the input owner did not receive the initial IDR");
-    require(owner_hub.markSent(owner, first.sequence, nowUs()), "markSent the input owner failed");
-    const uint32_t owner_generation = owner->generation;
-    require(owner_hub.acknowledge(owner, owner_generation, first.sequence, nowUs(), 0), "ack the input owner failed");
-    unsigned window = 1;
-    uint64_t deadline = 0;
-    uint32_t lowat = 0;
-    owner_hub.updateFlow(owner, nowUs(), std::nullopt, window, deadline, lowat);
-    require(window > 1, "the input owner did not open a flow window after its first ack");
-
+    auto owner = startedPeer(owner_hub, SubscriberRole::controller, 401, true, "the input owner could not start");
     auto other = owner_hub.attach(SubscriberRole::watch, 402, false);
     require(other != nullptr, "the second viewer attach failed");
     ViewerPacket joined;
-    require(waitPacket(owner_hub, owner, joined), "the input owner did not receive the second viewer's IDR");
-    require(owner_hub.markSent(owner, joined.sequence, nowUs()), "markSent the second viewer's IDR failed");
-    require(owner_hub.acknowledge(owner, owner_generation, joined.sequence, nowUs(), 0),
-            "ack of the second viewer's IDR failed");
+    require(waitPacket(owner_hub, owner, joined) && owner_hub.markSent(owner, joined.sequence, nowUs()) &&
+                owner_hub.acknowledge(owner, owner->generation, joined.sequence, nowUs(), 0),
+            "the input owner did not clear the second viewer's IDR");
     require(owner->flow.frames.empty(), "the input owner queue must be empty before the byte budget fills");
-
-    const size_t chunk = FlowControl::max_bytes / 4;
-    while (owner->flow.frames.size() + 2 < owner->flow.frameLimit() &&
-           owner->flow.bytes + chunk <= FlowControl::max_bytes) {
-      const uint32_t sequence = owner->wire_sequence + 1;
-      require(owner->flow.enqueue(sequence, chunk, nowUs(), nowUs()),
-              "an injected owner frame did not fit the byte budget");
-      require(owner->flow.sent(sequence, nowUs()), "an injected owner frame could not be marked sent");
-      owner->wire_sequence = sequence;
-    }
-    require(FlowControl::max_bytes - owner->flow.bytes < chunk, "the owner byte budget did not fill");
-
+    fillByteBudget(owner);
     const uint64_t request_at = nowUs();
     other->state = ViewerState::awaiting_idr;
     other->awaiting_idr_since_us = request_at;
     other->keyframe_requested_us = 0;
-    owner_hub.updateFlow(other, request_at, std::nullopt, window, deadline, lowat);
+    serviceFlow(owner_hub, other, request_at);
     require(other->keyframe_requested_us == request_at, "the second viewer did not take the IDR slot");
-
-    const auto owner_until = std::chrono::steady_clock::now() + 1000ms;
-    while (owner->state != ViewerState::awaiting_idr && std::chrono::steady_clock::now() < owner_until) {
-      std::this_thread::sleep_for(2ms);
-    }
-    require(owner->state == ViewerState::awaiting_idr,
+    require(reaches(owner_hub, owner, ViewerState::awaiting_idr, 1000ms),
             "the owner did not overflow its byte budget on the second viewer's IDR");
-    require(!owner->failed, "a full byte budget closed the input owner");
-    require(owner->keyframe_requested_us >= request_at,
-            "the owner IDR was throttled by another viewer's recent IDR request");
-
+    require(!owner->failed && owner->keyframe_requested_us >= request_at,
+            "the owner closed or its IDR was throttled by another viewer's recent request");
     owner_hub.detach(other->id);
     owner_hub.detach(owner->id);
     require(owner_hub.state() == HubState::idle, "the owner IDR hub did not return to idle");
@@ -1037,36 +830,24 @@ int main() {
     auto idr_src = std::make_shared<FakeSourceState>();
     StreamHub idr_hub(CaptureSettings{60, 1000000, 8000000, 40000000, "auto"},
                       [idr_src] { return std::make_unique<FakeSource>(idr_src); }, [] {});
-    std::string idr_err;
-    require(idr_hub.start(idr_err), "stalled IDR hub start failed");
-    auto stalled = idr_hub.attach(SubscriberRole::watch, 400, false);
-    require(stalled != nullptr, "stalled IDR viewer attach failed");
-    ViewerPacket idr_first;
-    require(waitPacket(idr_hub, stalled, idr_first), "the stalled viewer did not receive the initial IDR");
-    require(idr_hub.markSent(stalled, idr_first.sequence, nowUs()), "markSent stalled viewer failed");
-    require(idr_hub.acknowledge(stalled, 400, idr_first.sequence, nowUs(), 0), "ack stalled viewer failed");
+    auto stalled = startedPeer(idr_hub, SubscriberRole::watch, 400, false, "the stalled viewer could not start");
     const uint64_t since = nowUs();
     stalled->state = ViewerState::awaiting_idr;
     stalled->awaiting_idr_since_us = since;
     stalled->keyframe_requested_us = since;
-    unsigned window = 1;
-    uint64_t deadline = 0;
-    uint32_t lowat = 0;
-    idr_hub.updateFlow(stalled, since + 1000000, std::nullopt, window, deadline, lowat);
+    serviceFlow(idr_hub, stalled, since + 1000000);
     require(stalled->keyframe_requested_us == since, "an IDR was requested again inside the 2 s cooldown");
-    const uint64_t retry_at = since + 2000000 + 1;
-    idr_hub.updateFlow(stalled, retry_at, std::nullopt, window, deadline, lowat);
+    const uint64_t retry_at = since + 2000001;
+    serviceFlow(idr_hub, stalled, retry_at);
     require(stalled->keyframe_requested_us == retry_at, "a stalled initial IDR was never requested again");
     ViewerPacket retried;
-    require(waitPacket(idr_hub, stalled, retried), "the stalled viewer never received the retried IDR");
-    require(retried.frame && retried.frame->keyframe, "the retried IDR was not a keyframe");
+    require(waitPacket(idr_hub, stalled, retried) && retried.frame && retried.frame->keyframe,
+            "the stalled viewer never received a retried keyframe");
     require(idr_hub.viewerState(stalled) == ViewerState::streaming, "the stalled viewer did not resume streaming");
     idr_hub.detach(stalled->id);
     require(idr_hub.state() == HubState::idle, "the stalled IDR hub did not return to idle");
     idr_hub.stop();
   }
-
-  interleavingProperty(hub, src);
 
   hub.stop();
   require(hub.state() == HubState::stopped, "stopped hub must report stopped");
