@@ -35,6 +35,11 @@ void require(bool ok, const char* message) {
   if (!ok) throw std::runtime_error(message);
 }
 
+/** Raised when the encoder controller has no usable encoder left, so the worker must stop instead of retrying. */
+struct FatalEncoderError : std::runtime_error {
+  using std::runtime_error::runtime_error;
+};
+
 /** Runs one job across worker threads plus the caller and returns once all finish. */
 class Workers {
  public:
@@ -366,6 +371,7 @@ struct CaptureEncoder::Impl {
 
       auto drain_results = [&](bool flush_all) {
         completed.clear();
+        if (!p->controller.hasActive()) return;
         if (flush_all) p->controller.active().flush(completed);
         else p->controller.active().poll(completed, false);
 
@@ -387,7 +393,7 @@ struct CaptureEncoder::Impl {
           syncEncoderStats(p->controller);
 
           if (decision.action == EncoderAction::fatal) {
-            throw std::runtime_error("encoder failed: " + decision.message);
+            throw FatalEncoderError("encoder failed: " + decision.message);
           }
           if (decision.action == EncoderAction::recover_idr) {
             std::vector<EncodeResult> discarded;
@@ -478,7 +484,7 @@ struct CaptureEncoder::Impl {
 
       auto apply_source_change = [&](SourceChange change) {
         std::vector<EncodeResult> discarded;
-        p->controller.active().flush(discarded);
+        if (p->controller.hasActive()) p->controller.active().flush(discarded);
         pending_jobs.clear();
         open_pipeline(change == SourceChange::replace);
         syncEncoderStats(p->controller);
@@ -661,7 +667,7 @@ struct CaptureEncoder::Impl {
               const EncoderDecision decision = p->controller.onSubmitFailure(submit_error, submit_idr);
               syncEncoderStats(p->controller);
               if (decision.action == EncoderAction::fatal) {
-                throw std::runtime_error("encoder submit failed: " + decision.message);
+                throw FatalEncoderError("encoder submit failed: " + decision.message);
               }
               std::vector<EncodeResult> discarded;
               p->controller.active().flush(discarded);
@@ -682,6 +688,8 @@ struct CaptureEncoder::Impl {
             force_idr = false;
             bucket.spend(int64_t(ns(Clock::now().time_since_epoch())));
             drain_results(false);
+          } catch (const FatalEncoderError&) {
+            throw;
           } catch (const std::exception& error) {
             const SourceChange change = source->pollChange();
             if (change != SourceChange::none) {
@@ -696,7 +704,12 @@ struct CaptureEncoder::Impl {
             if (++consecutive_capture_failures >= 3) {
               throw std::runtime_error(std::string("capture failed three consecutive times: ") + error.what());
             }
-            p->controller.resetForCaptureError();
+            std::string reset_error;
+            p->controller.resetForCaptureError(&reset_error);
+            if (!p->controller.hasActive()) {
+              throw FatalEncoderError(reset_error.empty() ? "encoder unavailable after capture error"
+                                                          : "encoder reset failed after capture error: " + reset_error);
+            }
             retry_after = Clock::now() + std::chrono::seconds(1);
           }
           continue;
@@ -721,7 +734,7 @@ struct CaptureEncoder::Impl {
       }
 
       std::vector<EncodeResult> final_discard;
-      p->controller.active().flush(final_discard);
+      if (p->controller.hasActive()) p->controller.active().flush(final_discard);
       {
         std::lock_guard<std::mutex> lock(mutex);
         running = false;
