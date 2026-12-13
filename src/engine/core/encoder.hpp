@@ -149,7 +149,7 @@ class EncoderController {
   EncoderDecision onSubmitFailure(const std::string& error, bool forced_idr);
 
   /** Resets encoder state after a non-encoder capture error; records why a failed reset ended the encoder. */
-  void resetForCaptureError(std::string* error = nullptr);
+  void resetForCaptureError(std::string& error);
 
   /** Clears process-wide hardware cooldowns; intended for tests. */
   static void clearCooldowns();

@@ -705,7 +705,7 @@ struct CaptureEncoder::Impl {
               throw std::runtime_error(std::string("capture failed three consecutive times: ") + error.what());
             }
             std::string reset_error;
-            p->controller.resetForCaptureError(&reset_error);
+            p->controller.resetForCaptureError(reset_error);
             if (!p->controller.hasActive()) {
               throw FatalEncoderError(reset_error.empty() ? "encoder unavailable after capture error"
                                                           : "encoder reset failed after capture error: " + reset_error);

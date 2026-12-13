@@ -360,12 +360,12 @@ EncoderDecision EncoderController::onSubmitFailure(const std::string& error, boo
   return evaluate(failed, forced_idr);
 }
 
-void EncoderController::resetForCaptureError(std::string* error) {
+void EncoderController::resetForCaptureError(std::string& error) {
   if (!encoder_) return;
   std::string err;
   if (state_ == EncoderState::software_active && !encoder_->reset(err)) {
     state_ = EncoderState::failed;
-    if (error) *error = err.empty() ? "software encoder reset failed" : err;
+    error = err.empty() ? "software encoder reset failed" : err;
     encoder_.reset();
   }
 }

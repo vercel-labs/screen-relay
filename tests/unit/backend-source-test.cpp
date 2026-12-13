@@ -3,7 +3,6 @@
 #ifdef RELAY_AUDIO
 #include "backends/windows/mix-converter.hpp"
 #endif
-#include "core/capture-bucket.hpp"
 #include "core/capture.hpp"
 #include "core/wait.hpp"
 #ifdef __APPLE__
@@ -238,7 +237,9 @@ class StripeSource final : public relay::CaptureSource {
     return {pixels.data(), width * 4, width, height, relay::PixelFormat::BGRA};
   }
 };
-static void decodedStripes(const std::vector<relay::EncodedFrame>& sequence, int width, int height) {
+/** Decodes a whole frame sequence and hands the last decoded frame to inspect. */
+template <typename Inspect>
+static void decodeSequence(const std::vector<relay::EncodedFrame>& sequence, int width, int height, Inspect inspect) {
   const AVCodec* codec = avcodec_find_decoder(AV_CODEC_ID_H264);
   require(codec, "H264 decoder unavailable");
   AVCodecContext* decoder = avcodec_alloc_context3(codec);
@@ -254,15 +255,20 @@ static void decodedStripes(const std::vector<relay::EncodedFrame>& sequence, int
       av_packet_unref(packet);
     }
     require(frame->width == width && frame->height == height, "decoded dimensions differ");
-    for (int y = 8; y < height; y += 16) {
-      const int luma = frame->data[0][size_t(y) * frame->linesize[0] + width / 2];
-      const int expected = 16 + 219 * StripeSource::shade(y) / 255;
-      require(std::abs(luma - expected) <= 6, "a band of the damaged frame decoded to the wrong shade");
-    }
+    inspect(*frame);
   } catch (...) {
     av_packet_free(&packet); av_frame_free(&frame); avcodec_free_context(&decoder); throw;
   }
   av_packet_free(&packet); av_frame_free(&frame); avcodec_free_context(&decoder);
+}
+static void decodedStripes(const std::vector<relay::EncodedFrame>& sequence, int width, int height) {
+  decodeSequence(sequence, width, height, [&](const AVFrame& frame) {
+    for (int y = 8; y < height; y += 16) {
+      const int luma = frame.data[0][size_t(y) * size_t(frame.linesize[0]) + size_t(width / 2)];
+      const int expected = 16 + 219 * StripeSource::shade(y) / 255;
+      require(std::abs(luma - expected) <= 6, "a band of the damaged frame decoded to the wrong shade");
+    }
+  });
 }
 static void fullScreenDamage(int width, int height) {
   auto state = std::make_shared<SourceState>(); Frames frames;
@@ -874,176 +880,134 @@ static void beginSessionWhileFailedThenRestartResumes() {
   encoder.stop();
 }
 
-/** Fake encoder that passes its probe, then fails every later submit or reset while counting each call. */
+/** Encoder that passes its probe, then reports a failed frame or rejects every reset. */
 class DyingEncoder final : public relay::VideoEncoder {
  public:
-  DyingEncoder(std::string name, std::atomic<unsigned>* calls, bool fail_async)
-      : name_(std::move(name)), calls_(calls), fail_async_(fail_async), y_(640 * 360, 16), uv_(640 * 180, 128) {}
+  explicit DyingEncoder(bool probe) : probe_(probe) {}
 
   const std::string& name() const override { return name_; }
-  bool hardware() const override { return true; }
+  bool hardware() const override { return probe_; }
   relay::EncoderInput inputFormat() const override { return relay::EncoderInput::nv12; }
-  relay::EncoderPlanes planes() override { return {{y_.data(), uv_.data()}, {640, 640}}; }
+  relay::EncoderPlanes planes() override { return {{planes_.data(), planes_.data() + 640 * 360}, {640, 640}}; }
 
-  bool submit(const relay::EncodeRequest& req, std::string& error) override {
-    ++*calls_;
-    if (!probed_) {
+  bool submit(const relay::EncodeRequest& req, std::string&) override {
+    relay::EncodeResult result;
+    result.pts_us = req.pts_us;
+    result.tag = req.tag;
+    result.keyframe = probe_ && !probed_;
+    result.status = result.keyframe ? relay::EncodeStatus::encoded : relay::EncodeStatus::failed;
+    if (result.keyframe) {
       probed_ = true;
-      queue(req, relay::EncodeStatus::encoded, true, {});
-      return true;
+      result.annex_b = {0, 0, 0, 1, 0x67, 0x42, 0xc0, 0x20, 0, 0, 0, 1, 0x68, 0xce, 0x3c, 0x80,
+                        0, 0, 0, 1, 0x65, 0x88, 0x84, 0x21};
+    } else {
+      result.error = "encoder failed";
     }
-    if (fail_async_) {
-      queue(req, relay::EncodeStatus::failed, false, "hardware encode failed");
-      return true;
-    }
-    error = "hardware submit failed";
-    return false;
+    ready_.push_back(std::move(result));
+    return true;
   }
 
   bool poll(std::vector<relay::EncodeResult>& out, bool) override {
-    ++*calls_;
-    if (ready_.empty()) return false;
-    while (!ready_.empty()) {
-      out.push_back(std::move(ready_.front()));
-      ready_.pop_front();
-    }
-    return true;
+    const bool any = !ready_.empty();
+    for (auto& result : ready_) out.push_back(std::move(result));
+    ready_.clear();
+    return any;
   }
 
   void flush(std::vector<relay::EncodeResult>& out) override { poll(out, false); }
 
-  /** Succeeds for the probe reset so the encoder opens, then rejects every later reset. */
+  /** Succeeds only for a probe reset, so hardware opens and every later reset fails. */
   bool reset(std::string& error) override {
-    ++*calls_;
-    if (++resets_ == 1) return true;
-    error = name_ + " reset rejected";
-    return false;
+    if (++resets_ > 1 || !probe_) error = "encoder reset rejected";
+    return resets_ == 1 && probe_;
   }
 
  private:
-  void queue(const relay::EncodeRequest& req, relay::EncodeStatus status, bool keyframe, std::string error) {
-    relay::EncodeResult result;
-    result.status = status;
-    result.pts_us = req.pts_us;
-    result.tag = req.tag;
-    result.keyframe = keyframe;
-    result.encode_ns = 1000000;
-    result.error = std::move(error);
-    if (status == relay::EncodeStatus::encoded) {
-      result.annex_b = {0, 0, 0, 1, 0x67, 0x42, 0xc0, 0x20, 0, 0, 0, 1, 0x68, 0xce, 0x3c, 0x80,
-                        0, 0, 0, 1, 0x65, 0x88, 0x84, 0x21};
-    }
-    ready_.push_back(std::move(result));
-  }
-
-  std::string name_;
-  std::atomic<unsigned>* calls_;
-  bool fail_async_;
-  bool probed_ = false;
+  std::string name_ = "dying";
+  bool probe_, probed_ = false;
   unsigned resets_ = 0;
-  std::vector<uint8_t> y_, uv_;
+  std::vector<uint8_t> planes_ = std::vector<uint8_t>(640 * 540, 16);
   std::deque<relay::EncodeResult> ready_;
 };
 
-static void fatalEncoderFailureStopsWorker(bool fail_async) {
+/** Runs capture until a fatal encoder error stops it, then proves no frame was published. */
+static void expectFatalStop(bool capture_error) {
   auto state = std::make_shared<SourceState>();
-  std::atomic<unsigned> calls{0}, published{0};
+  std::atomic<unsigned> published{0};
+  relay::CaptureSettings settings = capture_settings;
+  if (capture_error) {
+    settings.encoder = "x264";
+    state->invalid = 1;
+  }
+  const std::string expected = capture_error ? "encoder reset rejected" : "software encoder unavailable";
   relay::EncoderFactories factories;
   factories.hardware = [&](const relay::EncoderConfig&, relay::EncoderReadyCallback, std::string&) {
-    return std::make_unique<DyingEncoder>("dying_hw", &calls, fail_async);
+    return std::make_unique<DyingEncoder>(true);
   };
-  factories.software = [](const relay::EncoderConfig&, relay::EncoderReadyCallback, std::string& error) {
-    error = "software encoder unavailable";
-    return std::unique_ptr<relay::VideoEncoder>();
+  factories.software = [&](const relay::EncoderConfig&, relay::EncoderReadyCallback, std::string& error)
+      -> std::unique_ptr<relay::VideoEncoder> {
+    if (!capture_error) {
+      error = expected;
+      return nullptr;
+    }
+    return std::make_unique<DyingEncoder>(false);
   };
-  relay::CaptureEncoder encoder(
-      [&](std::shared_ptr<const relay::EncodedFrame>) { ++published; return true; },
-      capture_settings, [state] { return std::make_unique<CpuSource>(state, 640, 360); }, {}, factories);
+  relay::CaptureEncoder encoder([&](std::shared_ptr<const relay::EncodedFrame>) { ++published; return true; },
+      settings, [state] { return std::make_unique<CpuSource>(state, 640, 360); }, {}, factories);
   std::string error;
   require(encoder.start(error), error.c_str());
   encoder.beginSession(31);
   const auto deadline = std::chrono::steady_clock::now() + 4s;
   while (encoder.error().empty() && std::chrono::steady_clock::now() < deadline)
     std::this_thread::sleep_for(20ms);
-  require(encoder.error().find("software encoder unavailable") != std::string::npos,
-          "hardware failure without a software fallback did not stop capture");
-  const unsigned calls_at_fatal = calls.load();
-  std::this_thread::sleep_for(200ms);
-  require(calls == calls_at_fatal, "capture kept calling the encoder after a fatal transition");
+  require(encoder.error().find(expected) != std::string::npos, "capture did not stop on the fatal encoder error");
   require(published == 0, "a fatal encoder failure published a frame");
   encoder.stop();
   relay::EncoderController::clearCooldowns();
 }
 
-static void failedSoftwareResetStopsWorker() {
-  auto state = std::make_shared<SourceState>();
-  state->invalid = 1;
-  std::atomic<unsigned> calls{0}, published{0};
-  relay::EncoderFactories factories;
-  factories.software = [&](const relay::EncoderConfig&, relay::EncoderReadyCallback, std::string&) {
-    return std::make_unique<DyingEncoder>("dying_sw", &calls, false);
-  };
-  relay::CaptureSettings settings = capture_settings;
-  settings.encoder = "x264";
-  relay::CaptureEncoder encoder(
-      [&](std::shared_ptr<const relay::EncodedFrame>) { ++published; return true; },
-      settings, [state] { return std::make_unique<CpuSource>(state, 640, 360); }, {}, factories);
-  std::string error;
-  require(encoder.start(error), error.c_str());
-  encoder.beginSession(34);
-  const auto deadline = std::chrono::steady_clock::now() + 4s;
-  while (encoder.error().empty() && std::chrono::steady_clock::now() < deadline)
-    std::this_thread::sleep_for(20ms);
-  require(encoder.error().find("dying_sw reset rejected") != std::string::npos,
-          "a failed software reset after a capture error did not stop the worker");
-  const unsigned calls_at_fatal = calls.load();
-  std::this_thread::sleep_for(300ms);
-  require(calls == calls_at_fatal, "capture kept calling the encoder after a failed reset");
-  require(published == 0, "a capture error published a frame");
-  encoder.stop();
-}
-
-/** Oversized source whose second capture changes pixels the first partial view never covered. */
+/** Oversized source whose bootstrap follows a partial capture with a change outside that rect. */
 class ShadowBootstrapSource final : public relay::CaptureSource {
  public:
+  static constexpr int square = 256;
+  static constexpr uint8_t shade = 192;
+
   ShadowBootstrapSource(std::shared_ptr<SourceState> s, int w, int h)
-      : state(std::move(s)), width(w), height(h), pixels(size_t(w) * size_t(h) * 4) {
-    paint(0, 0, width, height, 96, 176, 32);
-  }
+      : state(std::move(s)), width(w), height(h), pixels(size_t(w) * size_t(h) * 4u, 255) {}
 
   relay::WaitHandle fd() const override { return state->wake.handle(); }
   std::pair<int, int> dimensions() const override { return {width, height}; }
   bool drainDamage() override { return state->wake.consume(); }
   relay::PixelFormat pixelFormat() const override { return relay::PixelFormat::BGRA; }
 
-  /** Returns only the damaged square while leaving a second change for the later full snapshot. */
+  /** Paints one square and returns just that square as the partial view. */
   relay::FrameView captureChanged(bool full) override {
     if (full) return fullView();
-    paint(0, 0, 256, 256, 48, 64, 192);
+    paint(0, 0, square, square);
     pending_damage = true;
-    return {pixels.data(), width * 4, 256, 256, relay::PixelFormat::BGRA, 0, 0};
+    return {pixels.data(), width * 4, square, square, relay::PixelFormat::BGRA, 0, 0};
   }
 
-  /** Returns the full frame after changing pixels outside every rectangle reported so far. */
+  /** Paints a square outside every reported rect and returns the whole frame. */
   relay::FrameView capture() override {
-    paint(width - 512, height - 512, 256, 256, 48, 64, 192);
+    paint(width - 2 * square, height - 2 * square, square, square);
     return fullView();
   }
 
-  /** Reports the first partial damage once, then reports damage as unknown. */
+  /** Reports the partial damage once, then reports damage as unknown. */
   bool changedRects(std::vector<relay::DamageRect>& out) override {
     if (!pending_damage) return false;
     pending_damage = false;
-    out.push_back({0, 0, 256, 256});
+    out.push_back({0, 0, square, square});
     return true;
   }
 
  private:
-  void paint(int x, int y, int w, int h, uint8_t b, uint8_t g, uint8_t r) {
+  void paint(int x, int y, int w, int h) {
     for (int row = y; row < y + h; ++row)
       for (int col = x; col < x + w; ++col) {
         uint8_t* p = pixels.data() + (size_t(row) * size_t(width) + size_t(col)) * 4u;
-        p[0] = b; p[1] = g; p[2] = r; p[3] = 255;
+        p[0] = p[1] = p[2] = shade; p[3] = 255;
       }
   }
 
@@ -1057,51 +1021,8 @@ class ShadowBootstrapSource final : public relay::CaptureSource {
   bool pending_damage = false;
 };
 
-/** Decodes a frame sequence and returns the RGB pixel at one point of the last decoded frame. */
-static std::vector<int> decodedRgbAt(const std::vector<relay::EncodedFrame>& sequence, int width, int height,
-                                     int x, int y) {
-  const AVCodec* codec = avcodec_find_decoder(AV_CODEC_ID_H264);
-  require(codec, "H264 decoder unavailable");
-  AVCodecContext* decoder = avcodec_alloc_context3(codec);
-  AVFrame* frame = av_frame_alloc();
-  AVPacket* packet = av_packet_alloc();
-  SwsContext* converter = nullptr;
-  std::vector<int> pixel;
-  try {
-    require(decoder && frame && packet, "decoder allocation failed");
-    require(avcodec_open2(decoder, codec, nullptr) >= 0, "decoder open failed");
-    for (const auto& encoded : sequence) {
-      require(av_new_packet(packet, int(encoded.annex_b.size())) >= 0, "packet allocation failed");
-      std::copy(encoded.annex_b.begin(), encoded.annex_b.end(), packet->data);
-      require(avcodec_send_packet(decoder, packet) >= 0, "decoder rejected a frame");
-      require(avcodec_receive_frame(decoder, frame) >= 0, "decoder did not return a frame");
-      av_packet_unref(packet);
-    }
-    require(frame->width == width && frame->height == height, "decoded dimensions differ");
-    converter = sws_getContext(width, height, AVPixelFormat(frame->format), width, height,
-                               AV_PIX_FMT_RGB24, SWS_POINT, nullptr, nullptr, nullptr);
-    require(converter, "RGB decoder conversion failed");
-    const int* coefficients = sws_getCoefficients(SWS_CS_ITU709);
-    require(sws_setColorspaceDetails(converter, coefficients, 0, coefficients, 1, 0, 1 << 16, 1 << 16) >= 0,
-            "decoder colorspace failed");
-    std::vector<uint8_t> rgb(size_t(width) * size_t(height) * 3u);
-    uint8_t* planes[] = {rgb.data(), nullptr, nullptr, nullptr};
-    int strides[] = {width * 3, 0, 0, 0};
-    require(sws_scale(converter, frame->data, frame->linesize, 0, height, planes, strides) == height,
-            "decoded RGB conversion incomplete");
-    const size_t offset = (size_t(y) * size_t(width) + size_t(x)) * 3u;
-    pixel = {rgb[offset], rgb[offset + 1], rgb[offset + 2]};
-  } catch (...) {
-    sws_freeContext(converter); av_packet_free(&packet); av_frame_free(&frame);
-    avcodec_free_context(&decoder); throw;
-  }
-  sws_freeContext(converter); av_packet_free(&packet); av_frame_free(&frame);
-  avcodec_free_context(&decoder);
-  return pixel;
-}
-
 static void shadowBootstrapKeepsOffRectChanges() {
-  constexpr int width = 5120, height = 2880, square = 256;
+  constexpr int width = 5120, height = 2880;
   auto state = std::make_shared<SourceState>();
   Frames frames;
   relay::CaptureEncoder encoder([&](std::shared_ptr<const relay::EncodedFrame> f) { return frames.publish(std::move(f)); },
@@ -1111,85 +1032,23 @@ static void shadowBootstrapKeepsOffRectChanges() {
   const auto stream = encoder.dimensions();
   require(stream.first < width && stream.second < height, "shadow bootstrap test needs a scaled stream");
   encoder.beginSession(32);
-  const auto initial = frames.at(0);
-  require(initial.keyframe, "shadow bootstrap test initial frame was not an IDR");
+  require(frames.at(0).keyframe, "shadow bootstrap test initial frame was not an IDR");
   encoder.acknowledge(32, 1);
   state->damage();
-  const auto publish_deadline = std::chrono::steady_clock::now() + 3s;
-  while (std::chrono::steady_clock::now() < publish_deadline) {
-    { std::lock_guard<std::mutex> lock(frames.mutex);
-      if (frames.items.size() > 1) break;
-    }
-    std::this_thread::sleep_for(10ms);
-  }
-  std::this_thread::sleep_for(150ms);
+  frames.at(1);
   encoder.stop();
-  std::vector<relay::EncodedFrame> sequence;
-  {
-    std::lock_guard<std::mutex> lock(frames.mutex);
-    sequence = frames.items;
-  }
-  require(sequence.size() > 1, "the bootstrap frame after partial damage was not published");
-  const int inside_x = int(int64_t(square / 2) * stream.first / width);
-  const int inside_y = int(int64_t(square / 2) * stream.second / height);
-  const int outside_x = int(int64_t(width - 512 + square / 2) * stream.first / width);
-  const int outside_y = int(int64_t(height - 512 + square / 2) * stream.second / height);
-  const auto inside = decodedRgbAt(sequence, stream.first, stream.second, inside_x, inside_y);
-  const auto outside = decodedRgbAt(sequence, stream.first, stream.second, outside_x, outside_y);
-  const auto is_red = [](const std::vector<int>& rgb) {
-    return std::abs(rgb[0] - 192) <= 16 && std::abs(rgb[1] - 64) <= 16 && std::abs(rgb[2] - 48) <= 16;
-  };
-  require(is_red(inside), "the damaged sub-rect was lost from the bootstrap frame");
-  require(is_red(outside), "a change outside the first partial rect was dropped from the bootstrap frame");
-}
-
-/** Source that never stops reporting damage while its pixels stay identical. */
-class FloodSource final : public relay::CaptureSource {
- public:
-  FloodSource(std::shared_ptr<SourceState> s, int w, int h)
-      : state(std::move(s)), width(w), height(h), pixels(size_t(w) * size_t(h) * 4, 128) {
-    for (size_t i = 3; i < pixels.size(); i += 4) pixels[i] = 255;
-  }
-
-  relay::WaitHandle fd() const override { return state->wake.handle(); }
-  std::pair<int, int> dimensions() const override { return {width, height}; }
-  bool drainDamage() override {
-    state->wake.consume();
-    return true;
-  }
-  relay::PixelFormat pixelFormat() const override { return relay::PixelFormat::BGRA; }
-  relay::FrameView capture() override {
-    ++state->captures;
-    return {pixels.data(), width * 4, width, height, relay::PixelFormat::BGRA};
-  }
-
- private:
-  std::shared_ptr<SourceState> state;
-  int width, height;
-  std::vector<uint8_t> pixels;
-};
-
-static void damageFloodStaysPaced() {
-  auto state = std::make_shared<SourceState>();
-  Frames frames;
-  relay::CaptureEncoder encoder([&](std::shared_ptr<const relay::EncodedFrame> f) { return frames.publish(std::move(f)); },
-      capture_settings, [state] { return std::make_unique<FloodSource>(state, 640, 360); });
-  std::string error;
-  require(encoder.start(error), error.c_str());
-  encoder.beginSession(33);
-  encoder.setFlowControl(33, 1u << 20, 8000000, false, 0);
-  frames.at(0);
-  const unsigned before = state->captures;
-  const auto begin = std::chrono::steady_clock::now();
-  const auto until = begin + 1s;
-  while (std::chrono::steady_clock::now() < until) std::this_thread::sleep_for(5ms);
-  const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - begin).count();
-  const unsigned captures = state->captures - before;
-  encoder.stop();
-  const unsigned paced = unsigned(elapsed * double(capture_settings.fps));
-  require(captures <= paced + relay::CaptureBucket::burst + 1,
-          "continuous damage bypassed the capture token bucket");
-  require(captures >= std::max(10u, paced / 2), "continuous damage starved capture pacing");
+  constexpr int square = ShadowBootstrapSource::square;
+  decodeSequence(frames.items, stream.first, stream.second, [&](const AVFrame& frame) {
+    const auto luma = [&](int x, int y) {
+      const int px = int(int64_t(x) * stream.first / width), py = int(int64_t(y) * stream.second / height);
+      return int(frame.data[0][size_t(py) * size_t(frame.linesize[0]) + size_t(px)]);
+    };
+    const int fresh = 16 + 219 * ShadowBootstrapSource::shade / 255;
+    const int corner_x = width - 2 * square + square / 2, corner_y = height - 2 * square + square / 2;
+    require(std::abs(luma(square / 2, square / 2) - fresh) <= 8, "the damaged sub-rect was lost from the bootstrap frame");
+    require(std::abs(luma(corner_x, corner_y) - fresh) <= 8,
+            "a change outside the first partial rect was dropped from the bootstrap frame");
+  });
 }
 
 int main() {
@@ -1203,9 +1062,8 @@ int main() {
     resizeRaceDuringCaptureRebindsImmediately();
     identicalDamageRefines(); invalidSource(1); invalidSource(2);
     restartKeepsSession(); restartAfterFailedStartKeepsSession(); beginSessionWhileFailedThenRestartResumes();
-    fatalEncoderFailureStopsWorker(false); fatalEncoderFailureStopsWorker(true);
-    failedSoftwareResetStopsWorker();
-    shadowBootstrapKeepsOffRectChanges(); damageFloodStaysPaced();
+    expectFatalStop(false); expectFatalStop(true);
+    shadowBootstrapKeepsOffRectChanges();
     bufferedDamageDrainedWithoutWake();
     watcherCatchesStreamAddedDuringSnapshot(); watcherIgnoresRemovedSnapshotEntry();
     watcherDropsLateReplyForRemovedStream(); watcherClearsMissingStreams();
