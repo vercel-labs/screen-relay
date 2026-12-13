@@ -1,3 +1,4 @@
+#include "core/annex-b.hpp"
 #include "server/backend.hpp"
 #include "server/clipboard.hpp"
 #include "server/config.hpp"
@@ -416,13 +417,13 @@ int main() {
     const uint8_t expected[] = {0, 'N', 'S', 'L', '1', 1, 7, 0, 0, 0, 0, 0, 9, 0, 0, 0, 0, 0, 0, 0, 0};
     assert(notice == std::vector<uint8_t>(expected, expected + sizeof(expected)));
   }
+  const auto hex = [](const std::vector<uint8_t>& bytes) {
+    static const char digits[] = "0123456789abcdef";
+    std::string text;
+    for (uint8_t byte : bytes) { text += digits[byte >> 4]; text += digits[byte & 15]; }
+    return text;
+  };
   {
-    const auto hex = [](const std::vector<uint8_t>& bytes) {
-      static const char digits[] = "0123456789abcdef";
-      std::string text;
-      for (uint8_t byte : bytes) { text += digits[byte >> 4]; text += digits[byte & 15]; }
-      return text;
-    };
     std::vector<uint8_t> audio;
     AudioFrame frame;
     frame.capture_us = 0x0001020304050607ULL;
@@ -460,6 +461,223 @@ int main() {
     assert(!trackMask(8, mask) && !trackMask(0xff, mask));
     TrackMask six;
     assert(trackMask(6, six) && !six.video && six.audio && six.release_input);
+  }
+  {
+    std::vector<uint8_t> bytes(nsl1_header_size + 4, 0xaa);
+    writeNsl1Header(bytes.data(), MessageType::track_mask, 0, 0x01020304, 0x05060708, 4);
+    assert(hex(bytes) == "4e534c31010b0000010203040506070800000004aaaaaaaa");
+    Nsl1Header header;
+    assert(parseNsl1Header(bytes.data(), bytes.size(), header));
+    assert(header.type == MessageType::track_mask && header.flags == 0 && header.generation == 0x01020304 &&
+           header.sequence == 0x05060708 && header.length == 4);
+    writeNsl1Header(bytes.data(), MessageType::audio, audio_flag_pcm, 1, 2, 3);
+    assert(hex(std::vector<uint8_t>(bytes.begin(), bytes.begin() + nsl1_header_size)) ==
+           "4e534c3101080001000000010000000200000003");
+    const auto parses = [](const std::vector<uint8_t>& message) {
+      Nsl1Header ignored;
+      return parseNsl1Header(message.data(), message.size(), ignored);
+    };
+    std::vector<uint8_t> valid(nsl1_header_size + 4);
+    writeNsl1Header(valid.data(), MessageType::cursor, 0, 1, 2, 4);
+    assert(parses(valid));
+    assert(!parses(std::vector<uint8_t>(valid.begin(), valid.begin() + nsl1_header_size - 1)));
+    assert(!parses(std::vector<uint8_t>(valid.begin(), valid.end() - 1)));
+    std::vector<uint8_t> longer = valid;
+    longer.push_back(0);
+    assert(!parses(longer));
+    for (size_t i = 0; i < nsl1_header_size; ++i) {
+      auto mutated = valid;
+      mutated[i] = uint8_t(mutated[i] ^ 0x80);
+      assert(parses(mutated) == (i >= 6 && i <= 15));
+    }
+    auto mutated_payload = valid;
+    mutated_payload[nsl1_header_size] ^= 0x80;
+    assert(parses(mutated_payload));
+    assert(!parses({}) && !parseNsl1Header(nullptr, 0, header) && !parseNsl1Header(nullptr, nsl1_header_size, header));
+    uint32_t seed = 0x9e3779b9;
+    const auto next = [&seed] {
+      seed ^= seed << 13;
+      seed ^= seed >> 17;
+      seed ^= seed << 5;
+      return seed;
+    };
+    for (int i = 0; i < 512; ++i) {
+      const auto type = MessageType(1 + next() % 11);
+      const uint16_t flags = uint16_t(next());
+      const uint32_t generation = next() | 1;
+      const uint32_t sequence = next();
+      const uint32_t length = next() % 40;
+      std::vector<uint8_t> message(nsl1_header_size + length, 0x5a);
+      writeNsl1Header(message.data(), type, flags, generation, sequence, length);
+      Nsl1Header parsed;
+      assert(parseNsl1Header(message.data(), message.size(), parsed));
+      assert(parsed.type == type && parsed.flags == flags && parsed.generation == generation &&
+             parsed.sequence == sequence && parsed.length == length);
+    }
+  }
+  {
+    EncodedFrame frame;
+    frame.keyframe = true;
+    frame.width = 64;
+    frame.height = 32;
+    frame.pts_us = 0x0001020304050607LL;
+    frame.annex_b = {0x00, 0x00, 0x00, 0x01, 0x67, 0x42};
+    std::vector<uint8_t> out;
+    assert(frameMessage(out, 0, 5, 0, 1, frame, 64, 32));
+    assert(hex(out) == "4e534c3101010001000000050000000100000012004000200001020304050607000000016742");
+    Nsl1Header header;
+    assert(parseNsl1Header(out.data(), out.size(), header));
+    assert(header.type == MessageType::frame && header.flags == 1 && header.generation == 5 && header.sequence == 1 &&
+           header.length == 18);
+    EncodedFrame delta = frame;
+    delta.keyframe = false;
+    assert(!frameMessage(out, 0, 5, 0, 1, delta, 64, 32));
+    assert(frameMessage(out, 0, 5, 1, 2, delta, 64, 32));
+    EncodedFrame zero = frame;
+    zero.width = 0;
+    assert(!frameMessage(out, 0, 5, 0, 1, zero, 64, 32));
+    EncodedFrame empty = frame;
+    empty.annex_b.clear();
+    assert(!frameMessage(out, 0, 5, 0, 1, empty, 64, 32));
+    assert(!frameMessage(out, 0, 5, 0, 0, frame, 64, 32));
+    assert(!frameMessage(out, 0, 5, 1, 3, frame, 64, 32));
+    assert(!frameMessage(out, 0, 5, 0, 1, frame, 63, 32));
+    assert(!frameMessage(out, 0, 5, 0, 1, frame, 64, 31));
+    for (int i = 0; i < 64; ++i) {
+      const uint32_t generation = 0x1000 + uint32_t(i);
+      const uint32_t sequence = 1 + uint32_t(i);
+      assert(frameMessage(out, 0, generation, sequence - 1, sequence, frame, 640, 480));
+      assert(parseNsl1Header(out.data(), out.size(), header));
+      assert(header.type == MessageType::frame && header.flags == 1 && header.generation == generation &&
+             header.sequence == sequence && header.length == uint32_t(12 + frame.annex_b.size()));
+    }
+    CursorImage cursor;
+    cursor.width = 2;
+    cursor.height = 1;
+    cursor.xhot = 1;
+    cursor.rgba = {0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88};
+    assert(cursorMessage(out, 0, 9, cursor));
+    assert(hex(out) == "4e534c310106000000000009000000000000001000020001000100001122334455667788");
+    assert(parseNsl1Header(out.data(), out.size(), header));
+    assert(header.type == MessageType::cursor && header.flags == 0 && header.generation == 9 && header.sequence == 0 &&
+           header.length == 16);
+    CursorImage blank;
+    assert(cursorMessage(out, 0, 9, blank));
+    assert(out.size() == 28 && hex(std::vector<uint8_t>(out.end() - 8, out.end())) == "0000000000000000");
+    CursorImage outside = cursor;
+    outside.xhot = 2;
+    assert(!cursorMessage(out, 0, 9, outside));
+    CursorImage short_pixels = cursor;
+    short_pixels.rgba.pop_back();
+    assert(!cursorMessage(out, 0, 9, short_pixels));
+    CursorImage wide = cursor;
+    wide.width = uint16_t(CursorImage::max_extent + 1);
+    assert(!cursorMessage(out, 0, 9, wide));
+    CursorImage stray;
+    stray.xhot = 1;
+    assert(!cursorMessage(out, 0, 9, stray));
+    AudioFrame sound;
+    sound.capture_us = 0x0001020304050607ULL;
+    sound.opus = {0xaa, 0xbb};
+    sound.pcm = {0x01, 0x02, 0x03, 0x04};
+    const auto reused = [](auto&& build) {
+      const size_t pre = size_t(LWS_PRE);
+      std::vector<uint8_t> dirty(pre + 4096, 0xaa), clean;
+      build(dirty, pre);
+      build(clean, pre);
+      return dirty == clean && dirty.size() > pre;
+    };
+    assert(reused([&](std::vector<uint8_t>& bytes, size_t pre) { controlReady(bytes, pre, 7, 1280, 720); }));
+    assert(reused([&](std::vector<uint8_t>& bytes, size_t pre) { clipboardNotice(bytes, pre, 9); }));
+    assert(reused([&](std::vector<uint8_t>& bytes, size_t pre) { inputReply(bytes, pre, 7, 3, InputStatus::ok); }));
+    assert(reused([&](std::vector<uint8_t>& bytes, size_t pre) { assert(frameMessage(bytes, pre, 5, 0, 1, frame, 64, 32)); }));
+    assert(reused([&](std::vector<uint8_t>& bytes, size_t pre) { assert(cursorMessage(bytes, pre, 9, cursor)); }));
+    assert(reused([&](std::vector<uint8_t>& bytes, size_t pre) { assert(audioMessage(bytes, pre, 5, 7, AudioFormat::opus, sound)); }));
+    assert(reused([&](std::vector<uint8_t>& bytes, size_t pre) { audioStateMessage(bytes, pre, 3, 0x2b, 0x0102); }));
+    std::vector<uint8_t> reuse;
+    assert(frameMessage(reuse, size_t(LWS_PRE), 5, 0, 1, frame, 64, 32));
+    assert(audioMessage(reuse, size_t(LWS_PRE), 5, 7, AudioFormat::opus, sound));
+    assert(hex(std::vector<uint8_t>(reuse.begin() + LWS_PRE, reuse.end())) ==
+           "4e534c310108000000000005000000070000000a0001020304050607aabb");
+    audioStateMessage(reuse, size_t(LWS_PRE), 3, 0x2b, 0x0102);
+    assert(hex(std::vector<uint8_t>(reuse.begin() + LWS_PRE, reuse.end())) ==
+           "4e534c31010a00000000000300000000000000032b0102");
+    assert(frameMessage(reuse, size_t(LWS_PRE), 5, 0, 1, frame, 64, 32));
+    std::vector<uint8_t> fresh;
+    assert(frameMessage(fresh, size_t(LWS_PRE), 5, 0, 1, frame, 64, 32));
+    assert(reuse == fresh);
+  }
+  {
+    for (unsigned byte = 0; byte < 256; ++byte) {
+      TrackMask mask;
+      const bool known = (byte & ~unsigned(track_video | track_audio | track_release_input)) == 0;
+      assert(trackMask(uint8_t(byte), mask) == known);
+      if (!known) continue;
+      const uint8_t encoded = uint8_t((mask.video ? track_video : 0) | (mask.audio ? track_audio : 0) |
+                                      (mask.release_input ? track_release_input : 0));
+      assert(encoded == byte);
+    }
+    AudioFrame sound;
+    sound.capture_us = 0x0102030405060708ULL;
+    sound.opus = {0x01, 0x02, 0x03};
+    sound.pcm = {0x01, 0x02, 0x03, 0x04};
+    uint32_t seed = 0x2545f491;
+    const auto next = [&seed] {
+      seed ^= seed << 13;
+      seed ^= seed >> 17;
+      seed ^= seed << 5;
+      return seed;
+    };
+    for (int i = 0; i < 128; ++i) {
+      const uint32_t generation = next() | 1;
+      const uint32_t sequence = next() | 1;
+      const uint8_t flags = uint8_t(next());
+      const uint16_t revision = uint16_t(next());
+      std::vector<uint8_t> out;
+      assert(audioMessage(out, 0, generation, sequence, AudioFormat::pcm, sound));
+      Nsl1Header header;
+      assert(parseNsl1Header(out.data(), out.size(), header));
+      assert(header.type == MessageType::audio && header.flags == audio_flag_pcm && header.generation == generation &&
+             header.sequence == sequence && header.length == 12 && out.size() == nsl1_header_size + 12);
+      audioStateMessage(out, 0, generation, flags, revision);
+      assert(parseNsl1Header(out.data(), out.size(), header));
+      assert(header.type == MessageType::audio_state && header.flags == 0 && header.generation == generation &&
+             header.sequence == 0 && header.length == 3 && out.size() == nsl1_header_size + 3);
+      assert(out[20] == flags && u16(out.data() + 21) == revision);
+    }
+  }
+  {
+    std::vector<uint8_t> out;
+    const std::vector<uint8_t> single = {0x00, 0x00, 0x00, 0x02, 0x65, 0x88};
+    assert(appendAnnexB(single.data(), single.size(), 4, out));
+    assert(hex(out) == "000000016588");
+    out.clear();
+    const std::vector<uint8_t> pair = {0x00, 0x00, 0x00, 0x02, 0x65, 0x88, 0x00, 0x00, 0x00, 0x03, 0x41, 0x9a, 0x01};
+    assert(appendAnnexB(pair.data(), pair.size(), 4, out));
+    assert(hex(out) == "00000001658800000001419a01");
+    out.clear();
+    const std::vector<uint8_t> short_prefix = {0x02, 0x65, 0x88};
+    assert(appendAnnexB(short_prefix.data(), short_prefix.size(), 1, out));
+    assert(hex(out) == "000000016588");
+    out.clear();
+    const std::vector<uint8_t> medium_prefix = {0x00, 0x02, 0x65, 0x88};
+    assert(appendAnnexB(medium_prefix.data(), medium_prefix.size(), 2, out));
+    assert(hex(out) == "000000016588");
+    out = {0x00, 0x00, 0x00, 0x01, 0x67};
+    assert(appendAnnexB(single.data(), single.size(), 4, out));
+    assert(hex(out) == "0000000167000000016588");
+    const auto rejected = [](const std::vector<uint8_t>& avcc, int nal_header_length) {
+      std::vector<uint8_t> bytes;
+      return !appendAnnexB(avcc.data(), avcc.size(), nal_header_length, bytes) && bytes.empty();
+    };
+    assert(rejected({0x00, 0x00, 0x00, 0x01, 0x65, 0x00}, 4));
+    assert(rejected({0x00, 0x00, 0x01}, 4));
+    assert(rejected({0x00, 0x00, 0x00, 0x00}, 4));
+    assert(rejected({0x00, 0x00, 0x00, 0x04, 0x65}, 4));
+    assert(rejected({0x02}, 1));
+    assert(rejected(single, 0) && rejected(single, 5));
+    std::vector<uint8_t> untouched;
+    assert(appendAnnexB(nullptr, 0, 4, untouched) && untouched.empty());
   }
   {
     struct Fake final : ClipboardBackend {

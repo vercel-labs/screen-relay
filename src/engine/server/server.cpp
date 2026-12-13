@@ -355,12 +355,6 @@ void Server::evict(lws* wsi, uint16_t code, const char* reason) {
   lws_set_timer_usecs(wsi, 1);
 }
 namespace {
-/// The 20-byte NSL1 envelope of a received message, or false when it is malformed.
-bool envelope(const std::vector<uint8_t>& b, uint32_t& gen, uint32_t& seq, uint16_t& flags) {
-  if (b.size() < 20 || std::memcmp(b.data(), "NSL1", 4) || b[4] != 1 || u32(b.data()+16) != b.size()-20) return false;
-  gen = u32(b.data()+8); seq = u32(b.data()+12); flags = u16(b.data()+6);
-  return gen != 0;
-}
 /** Writes one line to stderr naming the channel and fields of an input event an InputController rejected. */
 void logInvalidInput(const char* channel, const InputEvent& event) {
   std::cerr << "Invalid input on " << channel << ": type=" << unsigned(event.type) << " code=" << event.code
@@ -370,11 +364,11 @@ void logInvalidInput(const char* channel, const InputEvent& event) {
 }  // namespace
 bool Server::controlMessage() {
   const auto& b = control_received;
-  uint32_t gen = 0, seq = 0;
-  uint16_t flags = 0;
-  if (!envelope(b, gen, seq, flags) || flags || b[5] != 3 || b.size() != 36 || !seq || gen != control_generation || replies.size() >= 32) return false;
+  Nsl1Header header;
+  if (!parseNsl1Header(b.data(), b.size(), header) || header.flags || header.type != MessageType::input ||
+      b.size() != nsl1_header_size + 16 || !header.sequence || header.generation != control_generation || replies.size() >= 32) return false;
   auto reply = std::make_shared<ControlReply>();
-  reply->seq = seq; reply->status = input->apply(inputEvent(b.data()+20));
+  reply->seq = header.sequence; reply->status = input->apply(inputEvent(b.data() + nsl1_header_size));
   replies.push_back(reply);
   input->fence(std::make_shared<ReplyFence>(wake, [reply](bool, size_t) { reply->ready.store(true, std::memory_order_release); }));
   lws_callback_on_writable(control); return true;
@@ -382,38 +376,38 @@ bool Server::controlMessage() {
 bool Server::streamMessage(ViewerSlot& slot) {
   if (!slot.sub) return false;
   const auto& b = slot.sub->received;
-  uint32_t gen = 0, seq = 0;
-  uint16_t flags = 0;
-  if (!envelope(b, gen, seq, flags)) return false;
-  if (b[5] == 2) {
-    if (flags || (b.size() != 20 && b.size() != 24)) return false;
-    const uint64_t wait = FlowControl::ackWaitUs(b.data() + 20, b.size() - 20);
-    if (hub.acknowledge(slot.sub, gen, seq, steadyMicros(), wait)) updateSlotFlow(slot);
+  Nsl1Header header;
+  if (!parseNsl1Header(b.data(), b.size(), header)) return false;
+  if (header.type == MessageType::ack) {
+    if (header.flags || (b.size() != nsl1_header_size && b.size() != nsl1_header_size + 4)) return false;
+    const uint64_t wait = FlowControl::ackWaitUs(b.data() + nsl1_header_size, header.length);
+    if (hub.acknowledge(slot.sub, header.generation, header.sequence, steadyMicros(), wait)) updateSlotFlow(slot);
     return true;
   }
-  if (b[5] == 3) {
-    if (b.size() != 36 || seq || flags || !hub.acceptsGeneration(slot.sub, gen)) return false;
+  if (header.type == MessageType::input) {
+    if (b.size() != nsl1_header_size + 16 || header.sequence || header.flags || !hub.acceptsGeneration(slot.sub, header.generation)) return false;
     if (!ownsInput(slot.sub)) return true;
-    const InputEvent event = inputEvent(b.data() + 20);
+    const InputEvent event = inputEvent(b.data() + nsl1_header_size);
     if (input->apply(event) != InputStatus::invalid) return true;
     logInvalidInput("stream", event);
     return false;
   }
-  if (b[5] == message_mic) {
+  if (header.type == MessageType::mic) {
     if (slot.sub->audio_format == AudioFormat::none) return false;
-    const size_t size = b.size() - 20;
-    if (!hub.acceptsGeneration(slot.sub, gen)) return false;
-    if (gen != hub.generationFor(slot.sub)) return true;
-    if (flags > audio_flag_pcm || !size || size > max_mic_bytes || (flags == audio_flag_pcm && size % 2)) return false;
-    (void)hub.writeMic(slot.sub, flags ? AudioFormat::pcm : AudioFormat::opus, b.data() + 20, size);
+    if (!hub.acceptsGeneration(slot.sub, header.generation)) return false;
+    if (header.generation != hub.generationFor(slot.sub)) return true;
+    if (header.flags > audio_flag_pcm || !header.length || header.length > max_mic_bytes ||
+        (header.flags == audio_flag_pcm && header.length % 2)) return false;
+    (void)hub.writeMic(slot.sub, header.flags ? AudioFormat::pcm : AudioFormat::opus, b.data() + nsl1_header_size,
+                       header.length);
     return true;
   }
-  if (b[5] == message_track_mask) {
+  if (header.type == MessageType::track_mask) {
     if (slot.sub->audio_format == AudioFormat::none) return false;
-    if (!hub.acceptsGeneration(slot.sub, gen)) return false;
-    if (gen != hub.generationFor(slot.sub)) return true;
-    if (b.size() != 21 || seq || flags) return false;
-    return trackMessage(slot, b[20]);
+    if (!hub.acceptsGeneration(slot.sub, header.generation)) return false;
+    if (header.generation != hub.generationFor(slot.sub)) return true;
+    if (b.size() != nsl1_header_size + 1 || header.sequence || header.flags) return false;
+    return trackMessage(slot, b[nsl1_header_size]);
   }
   return false;
 }
@@ -555,7 +549,7 @@ int Server::writeSlot(ViewerSlot& slot) {
   auto* wsi = slot.viewer;
   if (!wsi || !slot.sub) return -1;
   updateSlotFlow(slot);
-  std::vector<uint8_t> wire;
+  auto& wire = slot.wire;
   if (slot.sub->audio_format != AudioFormat::none) {
     const auto status = hub.audioStatus(slot.sub);
     const uint32_t current_gen = hub.generationFor(slot.sub);

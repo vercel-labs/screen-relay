@@ -1,3 +1,4 @@
+#include "core/annex-b.hpp"
 #include "core/encoder.hpp"
 #include "core/flow.hpp"
 #include <VideoToolbox/VideoToolbox.h>
@@ -24,13 +25,6 @@ struct VtFrameContext {
   uint64_t bitrate_bps = 0;
   std::chrono::steady_clock::time_point submitted{};
 };
-
-void appendStartCode(std::vector<uint8_t>& out) {
-  out.push_back(0);
-  out.push_back(0);
-  out.push_back(0);
-  out.push_back(1);
-}
 
 /** Sets VUI bitstream_restriction (max_num_reorder_frames=0) on an H.264 SPS so WebCodecs never buffers frame 1. */
 std::vector<uint8_t> patchSpsZeroReorder(const uint8_t* raw, size_t len) {
@@ -277,18 +271,7 @@ bool sampleToAnnexB(CMSampleBufferRef sample, bool& keyframe, std::vector<uint8_
     data = contiguous.data();
   }
 
-  size_t offset = 0;
-  while (offset + size_t(nal_header_length) <= total_length) {
-    uint32_t nal_len = 0;
-    for (int i = 0; i < nal_header_length; ++i) {
-      nal_len = (nal_len << 8) | data[offset + size_t(i)];
-    }
-    offset += size_t(nal_header_length);
-    if (nal_len == 0 || offset + nal_len > total_length) return false;
-    appendStartCode(out);
-    out.insert(out.end(), data + offset, data + offset + nal_len);
-    offset += nal_len;
-  }
+  if (!appendAnnexB(data, total_length, nal_header_length, out)) return false;
   return !out.empty();
 }
 
