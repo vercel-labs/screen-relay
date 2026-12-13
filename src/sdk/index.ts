@@ -98,28 +98,14 @@ function disconnectedResponse(): RelayError {
   return new RelayError('disconnected', 'The connection closed before the response completed.');
 }
 
-/** Turns a completed response into its value, or the error its status and body describe. Only the custom transport refuses a redirect itself, because fetch already fails on one. */
-function finalizeResponse<Result>(status: number, data: Buffer, binary: boolean, refuseRedirects: boolean): Result {
-  if (status < 200 || status >= (refuseRedirects ? 400 : 300)) {
+/** Turns a completed response into its value, or the error its status and body describe. */
+function finishResponse<Result>(status: number, data: Buffer, binary: boolean): Result {
+  if (status < 200 || status >= 300) {
     let detail: { error?: string; index?: number } | null = null;
     try { detail = JSON.parse(data.toString('utf8')); } catch {}
     throw responseError(status, detail);
   }
-  if (status >= 300) throw new RelayError('component_failed', 'Server answered with a redirect; refusing to follow it');
   return decode<Result>(data, binary);
-}
-
-interface TransportFailure {
-  canceled: boolean;
-  timedOut: boolean;
-  fallback: (error: unknown) => RelayError;
-}
-
-/** Maps a transport failure to the SDK error, so both transports report cancellation, deadlines, and network faults alike. */
-function normalizeError(error: unknown, failure: TransportFailure): RelayError {
-  if (failure.canceled) return new RelayError('canceled', 'Request canceled.');
-  if (failure.timedOut) return new RelayError('timeout', 'The request timed out.');
-  return error instanceof RelayError ? error : failure.fallback(error);
 }
 
 /** Reads a fetch response body while keeping it under the shared size cap. */
@@ -169,11 +155,11 @@ function nodeRequest<Result>(server: Server, where: Extract<Plan, { kind: 'node'
       if (timer) clearTimeout(timer);
       run();
     };
-    const fail = (error: unknown) => settle(() => reject(normalizeError(error, {
-      canceled: Boolean(server.signal?.aborted),
-      timedOut: false,
-      fallback: networkError,
-    })));
+    const fail = (error: unknown) => settle(() => {
+      if (server.signal?.aborted) reject(new RelayError('canceled', 'Request canceled.'));
+      else if (error instanceof RelayError) reject(error);
+      else reject(networkError(error));
+    });
     const incomplete = () => fail(disconnectedResponse());
     const transport = base.protocol === 'https:' ? httpsRequest : httpRequest;
     const sent = transport(options, (response) => {
@@ -193,7 +179,9 @@ function nodeRequest<Result>(server: Server, where: Extract<Plan, { kind: 'node'
       response.once('aborted', incomplete);
       response.once('close', () => { if (!response.complete) incomplete(); });
       response.once('end', () => settle(() => {
-        try { resolve(finalizeResponse<Result>(response.statusCode ?? 0, Buffer.concat(chunks, size), binary, true)); }
+        const status = response.statusCode ?? 0;
+        if (status >= 300 && status < 400) return reject(new RelayError('component_failed', 'Server answered with a redirect; refusing to follow it'));
+        try { resolve(finishResponse<Result>(status, Buffer.concat(chunks, size), binary)); }
         catch (error) { reject(error); }
       }));
     });
@@ -221,11 +209,10 @@ async function request<Result>(
     timer = setTimeout(() => { controller.abort(); reject(new RelayError('timeout', 'The request timed out.')); }, server.timeout);
   });
   const fail = (error: unknown, fallback: (error: unknown) => RelayError): never => {
-    throw normalizeError(error, {
-      canceled: Boolean(server.signal?.aborted),
-      timedOut: controller.signal.aborted,
-      fallback,
-    });
+    if (server.signal?.aborted) throw new RelayError('canceled', 'Request canceled.');
+    if (controller.signal.aborted) throw new RelayError('timeout', 'The request timed out.');
+    if (error instanceof RelayError) throw error;
+    throw fallback(error);
   };
   const operation = (async () => {
     const response = await fetch(new URL(path, server.base), {
@@ -235,7 +222,7 @@ async function request<Result>(
     }).catch(error => fail(error, networkError));
     if (response.ok && binary && !response.body) throw new RelayError('protocol_error', 'Missing screenshot body');
     const data = await readResponseBody(response).catch(error => fail(error, disconnectedResponse));
-    return finalizeResponse<Result>(response.status, data, binary, false);
+    return finishResponse<Result>(response.status, data, binary);
   })();
   try { return await Promise.race([operation, deadline]); } finally { clearTimeout(timer); }
 }
@@ -264,28 +251,19 @@ export function createClient(options: ClientOptions = {}): Client {
   let nextEpoch = 0;
   const batchLimitOf = (capabilities: Capabilities): number =>
     integer(capabilities.max_input_batch, 1, MAX_INPUT_BATCH, 'max_input_batch');
-  /** Stores a limit read by the request with this epoch, unless a newer request already stored one. */
-  const cacheBatchLimit = (epoch: number, limit: number): void => {
-    if (epoch < cacheEpoch) return;
-    cacheEpoch = epoch;
-    cachedBatchLimit = Promise.resolve(limit);
-  };
-  /** Records the limit a live capabilities response declares, unless a newer read already cached one. */
-  const rememberBatchLimit = (epoch: number, capabilities: Capabilities): void => {
-    let limit: number;
-    try { limit = batchLimitOf(capabilities); }
-    catch { return; }
-    cacheBatchLimit(epoch, limit);
+  /** Stores a limit read by the request with this epoch, unless a newer request already stored one, and returns it. */
+  const storeBatchLimit = (epoch: number, limit: number): number => {
+    if (epoch >= cacheEpoch) {
+      cacheEpoch = epoch;
+      cachedBatchLimit = Promise.resolve(limit);
+    }
+    return limit;
   };
   /** The engine's batch limit, read once per client and retried by the next call when the read fails. */
   const batchLimit = (): Promise<number> => {
     if (!cachedBatchLimit) {
       const epoch = ++nextEpoch;
-      const pending = request<Capabilities>(server, '/capabilities').then((live) => {
-        const limit = batchLimitOf(live);
-        cacheBatchLimit(epoch, limit);
-        return limit;
-      });
+      const pending = request<Capabilities>(server, '/capabilities').then(live => storeBatchLimit(epoch, batchLimitOf(live)));
       cachedBatchLimit = pending;
       void pending.catch(() => { if (cachedBatchLimit === pending) cachedBatchLimit = undefined; });
     }
@@ -320,7 +298,7 @@ export function createClient(options: ClientOptions = {}): Client {
     async capabilities() {
       const epoch = ++nextEpoch;
       const live = await request<Capabilities>(server, '/capabilities');
-      rememberBatchLimit(epoch, live);
+      try { storeBatchLimit(epoch, batchLimitOf(live)); } catch {}
       return live;
     },
     status: () => request(server, '/metrics'),
