@@ -516,8 +516,8 @@ function clearDeadline() {
 }
 /**
  * Arms the decode deadline for the oldest pending frame while video is active. While video is suspended or resuming it
- * leaves the deadline alone, so a stale frame can neither end the stream nor cancel the resume watchdog. An arriving
- * or decoded frame in the same generation that leaves the oldest pending frame alone keeps the timer it already has.
+ * leaves the deadline alone, so a stale frame can neither end the stream nor cancel the resume watchdog. Frames that
+ * leave the oldest pending frame in the same generation keep the timer it already has.
  */
 function watchPending(current: number) {
   if (audio.video.state !== 'active') return;
@@ -1277,23 +1277,18 @@ function changeAudioSettings(settings: Partial<Omit<AudioSettings, 'output' | 'm
   dispatchAudio({ type: 'settings', settings });
   storeAudioSettings(audio.settings);
 }
-/** The page's one audio graph: its stage, plus the context, the gain that carries volume and the cross-fade, and the gain value it ramps to. */
+/** The page's audio graph: idle, loading its worklet, ready to play, or failed until the next attempt. */
 type AudioGraphState =
   | { kind: 'idle' }
   | { kind: 'loading'; context: AudioContext; gain: GainNode; target: number; ready: Promise<AudioWorkletNode> }
   | { kind: 'ready'; context: AudioContext; gain: GainNode; target: number; playout: AudioWorkletNode }
-  | { kind: 'failed'; reason: string };
+  | { kind: 'failed' };
 /** A graph that exists: loading its worklet, or ready to play. */
 type LiveGraph = Extract<AudioGraphState, { kind: 'loading' | 'ready' }>;
 let audioGraph: AudioGraphState = { kind: 'idle' }, opusDecoder: AudioDecoder | undefined;
 /** The graph in use, or undefined before output starts and while a failed graph waits for the next attempt. */
 function activeGraph(): LiveGraph | undefined {
   return audioGraph.kind === 'loading' || audioGraph.kind === 'ready' ? audioGraph : undefined;
-}
-/** True while the given graph is still the page's graph, whether its worklet is loading or ready. */
-function ownsGraph(graph: LiveGraph): boolean {
-  const current = activeGraph();
-  return current !== undefined && current.context === graph.context;
 }
 /** The playout node once the worklet has loaded. */
 function playoutNode(): AudioWorkletNode | undefined {
@@ -1321,22 +1316,22 @@ function ensureGraph(): LiveGraph | undefined {
       };
       audioGraph = { kind: 'ready', context, gain, target: loading.target, playout };
       renderAudio();
-    }, () => failGraph(loading, context));
+    }, () => failGraph(loading));
     renderAudio();
     return loading;
   } catch (error: any) {
     const reason = error?.message || 'no audio context';
-    audioGraph = { kind: 'failed', reason };
+    audioGraph = { kind: 'failed' };
     dispatchAudio({ type: 'output-failed', reason });
     return undefined;
   }
 }
 /** Closes the context of a graph whose worklet never loaded, so the next attempt starts on a clean one. */
-function failGraph(graph: LiveGraph, context: AudioContext) {
+function failGraph(graph: LiveGraph) {
   if (audioGraph !== graph) return;
   const reason = 'the audio worklet did not load';
-  audioGraph = { kind: 'failed', reason };
-  void context.close().catch(() => {});
+  audioGraph = { kind: 'failed' };
+  void graph.context.close().catch(() => {});
   dispatchAudio({ type: 'output-failed', reason });
 }
 /** Loads the inlined worklet module from a Blob URL and connects the playout ring to the output gain, or rejects. */
@@ -1358,7 +1353,7 @@ function startOutput() {
   if (current.context.state !== 'running') {
     current.context.resume().catch(() => {});
     setTimeout(() => {
-      if (ownsGraph(current) && current.context.state !== 'running' && audible(audio)) dispatchAudio({ type: 'autoplay', autoplay: 'blocked' });
+      if (activeGraph()?.context === current.context && current.context.state !== 'running' && audible(audio)) dispatchAudio({ type: 'autoplay', autoplay: 'blocked' });
     }, AUTOPLAY_CHECK_MS);
   }
   playRtcAudio();
@@ -2032,7 +2027,7 @@ function bindSurface(surface: HTMLElement) {
 }
 bindSurface(canvas);
 bindSurface(video);
-if (typeof ResizeObserver === 'function') new ResizeObserver(() => { canvasMoved(); renderCursor(); }).observe(canvas);
+new ResizeObserver(() => { canvasMoved(); renderCursor(); }).observe(canvas);
 window.addEventListener('scroll', () => { canvasMoved(); renderCursor(); }, { capture: true, passive: true });
 window.addEventListener('blur', () => { release(); pointerPosition = null; renderCursor(); });
 const METRICS_UNAVAILABLE = 'Cgroup CPU (one core): unavailable · Cgroup RAM: unavailable';
@@ -2201,7 +2196,7 @@ function watchDpr() {
   dprQuery = window.matchMedia?.(`(resolution: ${window.devicePixelRatio || 1}dppx)`);
   dprQuery?.addEventListener?.('change', watchDpr);
 }
-window.addEventListener('resize', () => { watchDpr(); renderCursor(); }, { passive: true });
+window.addEventListener('resize', watchDpr);
 const metaButton = document.querySelector('#meta-ctrl')!;
 function applyMeta() {
   metaButton.setAttribute('aria-pressed', String(metaAsCtrl));
@@ -2221,24 +2216,16 @@ panels.scale = document.querySelector('#scale-panel') as HTMLElement;
 panels.clipboard = document.querySelector('#clipboard-panel') as HTMLElement;
 panels.audio = document.querySelector('#audio-panel') as HTMLElement;
 function showPanel(name: string | null, open = panels[name!]?.hidden) {
-  let changed = false;
   for (const [key, panel] of Object.entries(panels)) {
-    const hidden = !(key === name && open);
-    if (panel.hidden !== hidden) changed = true;
-    panel.hidden = hidden;
+    panel.hidden = !(key === name && open);
     toolbar.querySelector(`[data-action="${key}"]`)!.setAttribute('aria-expanded', String(!panel.hidden));
   }
-  if (!changed) return;
-  canvasMoved();
-  renderCursor();
 }
 function setExpanded(open: boolean) {
   actions.hidden = !open;
   toolbar.classList.toggle('open', open);
   toggle.setAttribute('aria-expanded', String(open));
   if (!open) showPanel(null);
-  canvasMoved();
-  renderCursor();
 }
 function applyControl() {
   const button = actions.querySelector('[data-action="control"]') as HTMLElement;
