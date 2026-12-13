@@ -1,11 +1,13 @@
 #include "core/input.hpp"
+#include "core/wait.hpp"
 #include "backends/linux/keycodes.hpp"
 #include <X11/Xlib.h>
 #include <X11/XKBlib.h>
 #include <X11/keysym.h>
 #include <X11/extensions/XTest.h>
+#include <X11/extensions/Xrandr.h>
+#include <atomic>
 #include <chrono>
-#include <condition_variable>
 #include <map>
 #include <mutex>
 #include <set>
@@ -35,7 +37,9 @@ class X11Input final : public InputBackend {
     TimePoint tapped{};
   };
   Display* display = nullptr;
-  uint16_t width = 0, height = 0;
+  std::atomic<uint16_t> width{0}, height{0};
+  int randr_event = 0;
+  bool randr_available = false;
   int columns = 1;
   uint64_t typed = 0;
   std::map<KeySym, KeyCode> layout;
@@ -44,12 +48,13 @@ class X11Input final : public InputBackend {
   std::set<unsigned> held;
   TimePoint bound{}, lastTap{};
   mutable std::mutex mutex;
-  std::condition_variable wake;
+  Wake wake;
   InputQueue queue;
   bool stopping = false;
   std::thread worker;
  public:
   X11Input() {
+    if (!wake.valid()) throw std::runtime_error("creating input wake handle failed");
     display = XOpenDisplay(nullptr);
     if (!display) throw std::runtime_error("X11 input display unavailable; Wayland is unsupported");
     int event, error, major, minor;
@@ -60,17 +65,24 @@ class X11Input final : public InputBackend {
       throw std::runtime_error("input requires the XTest extension");
     }
     width = uint16_t(root_width); height = uint16_t(root_height);
+    if (XRRQueryExtension(display, &randr_event, &error)) {
+      XRRSelectInput(display, RootWindow(display, screen), RRScreenChangeNotifyMask);
+      XFlush(display);
+      randr_available = true;
+    }
     findSpares();
     findModifiers();
     worker = std::thread([this] { run(); });
   }
   ~X11Input() override {
     { std::lock_guard<std::mutex> lock(mutex); stopping = true; }
-    wake.notify_all();
+    wake.signal();
     if (worker.joinable()) worker.join();
     XCloseDisplay(display);
   }
-  std::pair<uint16_t, uint16_t> dimensions() const override { return {width, height}; }
+  std::pair<uint16_t, uint16_t> dimensions() const override {
+    return {width.load(std::memory_order_acquire), height.load(std::memory_order_acquire)};
+  }
   const char* name() const override { return "x11"; }
   std::optional<NativeKey> nativeKey(uint16_t usage) const override {
     const int keycode = hidKeycode(usage);
@@ -123,7 +135,7 @@ class X11Input final : public InputBackend {
   }
   void cancel() override {
     { std::lock_guard<std::mutex> lock(mutex); queue.cancel(); }
-    wake.notify_one();
+    wake.signal();
   }
   void flush() override { post(InputJob{InputJob::Kind::flush}); }
   size_t pending() const override {
@@ -134,12 +146,20 @@ class X11Input final : public InputBackend {
  private:
   void post(InputJob job) {
     { std::lock_guard<std::mutex> lock(mutex); queue.post(std::move(job)); }
-    wake.notify_one();
+    wake.signal();
   }
   void run() {
+    const WaitHandle x11_fd = ConnectionNumber(display);
     std::unique_lock<std::mutex> lock(mutex);
     for (;;) {
-      wake.wait(lock, [this] { return stopping || !queue.empty(); });
+      while (!stopping && queue.empty()) {
+        lock.unlock();
+        refreshDimensions();
+        const WaitReady ready = wait(x11_fd, wake, -1);
+        if (ready.wake) wake.consume();
+        if (ready.source) refreshDimensions();
+        lock.lock();
+      }
       if (stopping) queue.cancel();
       if (queue.empty()) break;
       const InputJob job = queue.take();
@@ -155,7 +175,19 @@ class X11Input final : public InputBackend {
     restoreSpares();
     XSync(display, False);
   }
+  /** Drains queued X events and refreshes the root size after a RandR change. */
+  void refreshDimensions() {
+    while (XPending(display)) {
+      XEvent event; XNextEvent(display, &event);
+      if (!randr_available || event.type != randr_event + RRScreenChangeNotify) continue;
+      XRRUpdateConfiguration(&event);
+      const int screen = DefaultScreen(display);
+      width.store(uint16_t(DisplayWidth(display, screen)), std::memory_order_release);
+      height.store(uint16_t(DisplayHeight(display, screen)), std::memory_order_release);
+    }
+  }
   void apply(const InputJob& job) {
+    refreshDimensions();
     switch (job.kind) {
       case InputJob::Kind::key:
         if (job.press) held.insert(job.code); else held.erase(job.code);
