@@ -12,36 +12,15 @@ T nextNonZero(T& value) {
   return value;
 }
 
-void dropOldestRtcFrame(FlowControl& flow) {
-  flow.bytes -= flow.frames.front().bytes;
-  flow.frames.pop_front();
-}
-
 bool videoActive(ViewerState state) {
   return state == ViewerState::awaiting_idr || state == ViewerState::streaming || state == ViewerState::closing;
 }
+
+bool recoveryExhausted(RecoveryMode mode) {
+  return mode == RecoveryMode::disabled_exhausted || mode == RecoveryMode::exhausted_external ||
+         mode == RecoveryMode::exhausted_virtual;
+}
 }  // namespace
-
-const char* hubStateName(HubState state) {
-  switch (state) {
-    case HubState::stopped: return "stopped";
-    case HubState::idle: return "idle";
-    case HubState::streaming: return "streaming";
-    case HubState::failed: return "failed";
-  }
-  return "unknown";
-}
-
-const char* viewerStateName(ViewerState state) {
-  switch (state) {
-    case ViewerState::disconnected: return "disconnected";
-    case ViewerState::awaiting_idr: return "awaiting_idr";
-    case ViewerState::streaming: return "streaming";
-    case ViewerState::suspended: return "suspended";
-    case ViewerState::closing: return "closing";
-  }
-  return "unknown";
-}
 
 StreamHub::StreamHub(CaptureSettings settings, CaptureSourceFactory factory, WakeCallback wake,
                      EncoderFactories encoder_factories)
@@ -67,19 +46,49 @@ bool StreamHub::start(std::string& error) {
 
 void StreamHub::setRecoveryMode(bool enabled, bool owned_virtual_display) {
   std::lock_guard<std::mutex> lock(mutex_);
-  recovery_enabled_ = enabled;
-  owned_virtual_display_ = owned_virtual_display;
+  if (!enabled) {
+    recovery_mode_ = recoveryExhausted(recovery_mode_) ? RecoveryMode::disabled_exhausted : RecoveryMode::disabled;
+  } else if (recoveryExhausted(recovery_mode_)) {
+    recovery_mode_ = owned_virtual_display ? RecoveryMode::exhausted_virtual : RecoveryMode::exhausted_external;
+  } else {
+    recovery_mode_ = owned_virtual_display ? RecoveryMode::active_virtual : RecoveryMode::active_external;
+  }
 }
 
 void StreamHub::setRecoveryExhausted(bool exhausted) {
   std::lock_guard<std::mutex> lock(mutex_);
-  recovery_exhausted_ = exhausted;
+  switch (recovery_mode_) {
+    case RecoveryMode::disabled:
+      if (exhausted) recovery_mode_ = RecoveryMode::disabled_exhausted;
+      break;
+    case RecoveryMode::disabled_exhausted:
+      if (!exhausted) recovery_mode_ = RecoveryMode::disabled;
+      break;
+    case RecoveryMode::active_external:
+      if (exhausted) recovery_mode_ = RecoveryMode::exhausted_external;
+      break;
+    case RecoveryMode::active_virtual:
+      if (exhausted) recovery_mode_ = RecoveryMode::exhausted_virtual;
+      break;
+    case RecoveryMode::exhausted_external:
+      if (!exhausted) recovery_mode_ = RecoveryMode::active_external;
+      break;
+    case RecoveryMode::exhausted_virtual:
+      if (!exhausted) recovery_mode_ = RecoveryMode::active_virtual;
+      break;
+  }
+}
+
+RecoveryMode StreamHub::recoveryMode() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return recovery_mode_;
 }
 
 bool StreamHub::recoverableFailureLocked(const std::string& error) const {
-  if (error.empty() || !recovery_enabled_ || recovery_exhausted_) return false;
+  const bool active = recovery_mode_ == RecoveryMode::active_external || recovery_mode_ == RecoveryMode::active_virtual;
+  if (error.empty() || !active) return false;
   if (terminalCaptureError(error)) return false;
-  if (displayIdentityError(error) && !owned_virtual_display_) return false;
+  if (displayIdentityError(error) && recovery_mode_ != RecoveryMode::active_virtual) return false;
   return true;
 }
 
@@ -100,10 +109,7 @@ bool StreamHub::restart(std::string& error) {
     audio_pipeline_.resetOutput();
   }
   if (!capture_.restart(error)) return false;
-  uint32_t enc_gen = 0;
-  unsigned window = 1;
-  uint64_t bitrate = settings_.start_bitrate, admit_until = 0;
-  bool paused = false, push_flow = false, request_idr = false;
+  EncoderDirective directive;
   {
     std::lock_guard<std::mutex> lock(mutex_);
     const uint64_t now = steadyMicros();
@@ -119,8 +125,9 @@ bool StreamHub::restart(std::string& error) {
     if (state_ == HubState::failed) state_ = has_video ? HubState::streaming : HubState::idle;
     if (state_ == HubState::streaming && encoder_generation_) {
       active_driver_id_ = driverIdLocked(now);
-      pushDriverFlowLocked(now, active_driver_id_, enc_gen, window, bitrate, paused, admit_until, push_flow);
-      request_idr = true;
+      pushDriverFlowLocked(now, active_driver_id_, directive.flow_generation, directive.window,
+                           directive.bitrate, directive.paused, directive.admit_until, directive.push_flow);
+      directive.request_idr = true;
     }
     if (audio_backend_ && audio_state_ == HubState::failed) {
       audio_state_ = HubState::idle;
@@ -129,8 +136,7 @@ bool StreamHub::restart(std::string& error) {
       bumpAudioRevisionLocked();
     }
   }
-  if (push_flow) capture_.setFlowControl(enc_gen, window, bitrate, paused, admit_until);
-  if (request_idr) capture_.requestKeyframe();
+  applyDirective(directive);
   if (audio_backend_) {
     refreshAudioCapabilities();
     reconcileAudioOutput();
@@ -209,18 +215,11 @@ void StreamHub::dropUnsentLocked(Subscriber& sub) {
   while (!sub.pending.empty()) {
     const uint32_t dropped_seq = sub.pending.back().sequence;
     sub.pending.pop_back();
-    if (!sub.flow.frames.empty() && !sub.flow.frames.back().sent &&
-        sub.flow.frames.back().sequence == dropped_seq) {
-      sub.flow.bytes -= sub.flow.frames.back().bytes;
-      sub.flow.frames.pop_back();
-    }
+    sub.flow.dropBackIfUnsent(dropped_seq);
     if (!sub.wire_to_encoder_seq.empty() && sub.wire_to_encoder_seq.back().first == dropped_seq) {
       sub.wire_to_encoder_seq.pop_back();
     }
-    if (sub.wire_sequence == dropped_seq) {
-      --sub.wire_sequence;
-      sub.flow.last_encoded = sub.wire_sequence;
-    }
+    if (sub.wire_sequence == dropped_seq) --sub.wire_sequence;
   }
 }
 
@@ -250,8 +249,8 @@ void StreamHub::pushDriverFlowLocked(uint64_t now_us, uint64_t driver_id, uint32
   }
 }
 
-StreamHub::VideoExit StreamHub::videoExitLocked(uint64_t now_us, uint64_t prev_driver) {
-  VideoExit exit;
+StreamHub::EncoderDirective StreamHub::videoExitLocked(uint64_t now_us, uint64_t prev_driver) {
+  EncoderDirective directive;
   bool video_remains = false;
   for (const auto& other : subscribers_) {
     if (other && videoActive(other->state)) {
@@ -261,35 +260,48 @@ StreamHub::VideoExit StreamHub::videoExitLocked(uint64_t now_us, uint64_t prev_d
   }
   if (!video_remains) {
     if (state_ == HubState::streaming) {
-      exit.end_generation = encoder_generation_;
-      exit.end_session = true;
+      directive.end_generation = encoder_generation_;
+      directive.end_session = true;
       state_ = HubState::idle;
       active_driver_id_ = 0;
     }
-    return exit;
+    return directive;
   }
   const uint64_t next_driver = driverIdLocked(now_us);
   active_driver_id_ = next_driver;
   if (next_driver != prev_driver && last_encoder_seq_ > 0) {
-    exit.ack_generation = encoder_generation_;
-    exit.ack_sequence = last_encoder_seq_;
+    directive.ack_generation = encoder_generation_;
+    directive.ack_sequence = last_encoder_seq_;
   }
-  pushDriverFlowLocked(now_us, next_driver, exit.flow_generation, exit.window, exit.bitrate, exit.paused,
-                       exit.admit_until, exit.push_flow);
-  return exit;
+  pushDriverFlowLocked(now_us, next_driver, directive.flow_generation, directive.window, directive.bitrate,
+                       directive.paused, directive.admit_until, directive.push_flow);
+  return directive;
 }
 
-void StreamHub::applyVideoExit(const VideoExit& exit) {
-  if (exit.end_session) {
-    if (exit.end_generation) capture_.endSession(exit.end_generation);
+bool StreamHub::requestStalledIdrLocked(Subscriber& sub, uint64_t driver_id, uint64_t now_us) {
+  const bool fresh_episode = sub.keyframe_requested_us == 0 || sub.keyframe_requested_us < sub.awaiting_idr_since_us;
+  if (!fresh_episode && FlowControl::elapsedUs(now_us, sub.keyframe_requested_us) < 2000000) return false;
+  if (sub.id != driver_id && FlowControl::elapsedUs(now_us, last_non_controller_idr_us_) < 2000000) return false;
+  sub.keyframe_requested_us = now_us;
+  if (sub.id != driver_id) last_non_controller_idr_us_ = now_us;
+  return true;
+}
+
+void StreamHub::applyDirective(const EncoderDirective& directive) {
+  if (directive.end_session) {
+    if (directive.end_generation) capture_.endSession(directive.end_generation);
     return;
   }
-  if (exit.ack_generation && exit.ack_sequence) {
-    capture_.acknowledge(exit.ack_generation, exit.ack_sequence);
+  if (directive.start_session) {
+    if (directive.start_generation) capture_.beginSession(directive.start_generation);
+  } else if (directive.ack_generation && directive.ack_sequence) {
+    capture_.acknowledge(directive.ack_generation, directive.ack_sequence);
   }
-  if (exit.push_flow) {
-    capture_.setFlowControl(exit.flow_generation, exit.window, exit.bitrate, exit.paused, exit.admit_until);
+  if (directive.push_flow) {
+    capture_.setFlowControl(directive.flow_generation, directive.window, directive.bitrate, directive.paused,
+                            directive.admit_until);
   }
+  if (directive.request_idr) capture_.requestKeyframe();
 }
 
 std::shared_ptr<StreamHub::Subscriber> StreamHub::attach(SubscriberRole role, uint32_t viewer_generation,
@@ -318,7 +330,7 @@ std::shared_ptr<StreamHub::Subscriber> StreamHub::attach(SubscriberRole role, ui
 }
 
 void StreamHub::detach(uint64_t subscriber_id) {
-  VideoExit exit;
+  EncoderDirective directive;
   bool had_audio = false;
   bool reset = false;
   {
@@ -334,18 +346,18 @@ void StreamHub::detach(uint64_t subscriber_id) {
       (*it)->sinks = {};
       subscribers_.erase(it);
       if (subscriber_id == input_owner_id_) reset = assignInputOwnerLocked(0);
-      exit = videoExitLocked(now, prev_driver);
+      directive = videoExitLocked(now, prev_driver);
       break;
     }
   }
-  applyVideoExit(exit);
+  applyDirective(directive);
   applyInputOwnerMic(reset);
   if (had_audio) reconcileAudioOutput();
 }
 
 void StreamHub::suspendVideo(const std::shared_ptr<Subscriber>& sub) {
   if (!sub) return;
-  VideoExit exit;
+  EncoderDirective directive;
   {
     std::lock_guard<std::mutex> lock(mutex_);
     if (sub->state != ViewerState::awaiting_idr && sub->state != ViewerState::streaming) return;
@@ -356,23 +368,16 @@ void StreamHub::suspendVideo(const std::shared_ptr<Subscriber>& sub) {
     sub->last_write_cursor = false;
     sub->flow.last_encoded = sub->wire_sequence;
     sub->state = ViewerState::suspended;
-    exit = videoExitLocked(now, prev_driver);
+    directive = videoExitLocked(now, prev_driver);
   }
-  applyVideoExit(exit);
+  applyDirective(directive);
 }
 
 void StreamHub::resumeVideo(const std::shared_ptr<Subscriber>& sub) { resumeVideoAt(sub, steadyMicros()); }
 
 void StreamHub::resumeVideoAt(const std::shared_ptr<Subscriber>& sub, uint64_t now) {
   if (!sub) return;
-  bool start_session = false;
-  bool request_idr = false;
-  uint32_t enc_gen = 0;
-  uint32_t ack_enc_gen = 0, ack_enc_seq = 0;
-  unsigned window = 1;
-  uint64_t bitrate = settings_.start_bitrate, admit_until = 0;
-  bool paused = false, push_flow = false;
-
+  EncoderDirective directive;
   {
     std::lock_guard<std::mutex> lock(mutex_);
     if (sub->state != ViewerState::suspended) return;
@@ -385,42 +390,24 @@ void StreamHub::resumeVideoAt(const std::shared_ptr<Subscriber>& sub, uint64_t n
     active_driver_id_ = next_driver;
     if (state_ == HubState::idle) {
       state_ = HubState::streaming;
-      enc_gen = nextNonZero(encoder_generation_);
+      directive.start_generation = nextNonZero(encoder_generation_);
       last_encoder_seq_ = 0;
-      start_session = true;
+      directive.start_session = true;
     } else {
-      enc_gen = encoder_generation_;
-      request_idr = true;
+      directive.request_idr = true;
       if (next_driver != prev_driver && last_encoder_seq_ > 0) {
-        ack_enc_gen = encoder_generation_;
-        ack_enc_seq = last_encoder_seq_;
+        directive.ack_generation = encoder_generation_;
+        directive.ack_sequence = last_encoder_seq_;
       }
     }
-    pushDriverFlowLocked(now, next_driver, enc_gen, window, bitrate, paused, admit_until, push_flow);
+    pushDriverFlowLocked(now, next_driver, directive.flow_generation, directive.window, directive.bitrate,
+                         directive.paused, directive.admit_until, directive.push_flow);
   }
-
-  if (start_session) {
-    capture_.beginSession(enc_gen);
-  } else {
-    if (ack_enc_gen && ack_enc_seq) {
-      capture_.acknowledge(ack_enc_gen, ack_enc_seq);
-    }
-    if (request_idr) {
-      capture_.requestKeyframe();
-    }
-  }
-  if (push_flow) {
-    capture_.setFlowControl(enc_gen, window, bitrate, paused, admit_until);
-  }
+  applyDirective(directive);
 }
 
 bool StreamHub::onFrame(std::shared_ptr<const EncodedFrame> frame) {
-  bool ack_now = false;
-  uint32_t ack_gen = 0, ack_seq = 0;
-  uint32_t flow_gen = 0;
-  unsigned window = 1;
-  uint64_t bitrate = settings_.start_bitrate, admit_until = 0;
-  bool paused = false, push_flow = false;
+  EncoderDirective directive;
   std::vector<std::tuple<RtcSink, uint32_t, uint32_t>> rtc_deliveries;
   bool notify_ws = false;
 
@@ -430,12 +417,14 @@ bool StreamHub::onFrame(std::shared_ptr<const EncodedFrame> frame) {
     const uint64_t now = steadyMicros();
     const uint64_t prev_driver = active_driver_id_;
     const uint64_t driver_id = driverIdLocked(now);
+    bool ack_encoder = false;
+    uint32_t ack_sequence = 0;
     if (driver_id != prev_driver) {
       active_driver_id_ = driver_id;
-      ack_now = last_encoder_seq_ > 0;
-      ack_gen = frame->generation;
-      ack_seq = last_encoder_seq_;
-      pushDriverFlowLocked(now, driver_id, flow_gen, window, bitrate, paused, admit_until, push_flow);
+      ack_encoder = last_encoder_seq_ > 0;
+      ack_sequence = last_encoder_seq_;
+      pushDriverFlowLocked(now, driver_id, directive.flow_generation, directive.window, directive.bitrate,
+                           directive.paused, directive.admit_until, directive.push_flow);
     }
 
     last_encoder_seq_ = frame->sequence;
@@ -453,7 +442,7 @@ bool StreamHub::onFrame(std::shared_ptr<const EncodedFrame> frame) {
         if (sub->wire_to_encoder_seq.size() > FlowControl::max_frames) sub->wire_to_encoder_seq.pop_front();
         const size_t bytes = std::clamp<size_t>(frame->annex_b.size(), 1, FlowControl::max_bytes);
         while (!sub->flow.enqueue(wire_seq, bytes, frame->pts_us, now) && !sub->flow.frames.empty()) {
-          dropOldestRtcFrame(sub->flow);
+          sub->flow.dropOldest();
         }
         sub->flow.sent(wire_seq, now);
         rtc_deliveries.emplace_back(sub->sinks.frame, sub->generation, wire_seq);
@@ -464,14 +453,17 @@ bool StreamHub::onFrame(std::shared_ptr<const EncodedFrame> frame) {
       if (sub->state == ViewerState::awaiting_idr && !frame->keyframe) continue;
       const uint32_t next_seq = sub->wire_sequence + 1;
       if (!sub->flow.enqueue(next_seq, frame->annex_b.size(), frame->pts_us, now)) {
-        if (sub->id == driver_id && sub->id == input_owner_id_) {
+        if (frame->annex_b.empty() || frame->annex_b.size() > FlowControl::max_bytes ||
+            next_seq != sub->flow.last_encoded + 1) {
           sub->failed = true;
           sub->state = ViewerState::closing;
           notify_ws = true;
         } else {
+          const bool first_stall = sub->state != ViewerState::awaiting_idr;
           dropUnsentLocked(*sub);
           sub->state = ViewerState::awaiting_idr;
-          sub->awaiting_idr_since_us = now;
+          if (first_stall) sub->awaiting_idr_since_us = now;
+          if (requestStalledIdrLocked(*sub, driver_id, now)) directive.request_idr = true;
         }
         continue;
       }
@@ -486,15 +478,17 @@ bool StreamHub::onFrame(std::shared_ptr<const EncodedFrame> frame) {
     }
 
     if (!driver_enqueued) {
-      ack_now = true;
-      ack_gen = frame->generation;
-      ack_seq = frame->sequence;
+      ack_encoder = true;
+      ack_sequence = frame->sequence;
+    }
+    if (ack_encoder) {
+      directive.ack_generation = frame->generation;
+      directive.ack_sequence = ack_sequence;
     }
   }
 
   for (const auto& [sink, generation, sequence] : rtc_deliveries) sink(frame, generation, sequence);
-  if (ack_now) capture_.acknowledge(ack_gen, ack_seq);
-  if (push_flow) capture_.setFlowControl(flow_gen, window, bitrate, paused, admit_until);
+  applyDirective(directive);
   if (notify_ws && wake_) wake_();
   return true;
 }
@@ -521,16 +515,14 @@ void StreamHub::onCursor(uint32_t encoder_gen, CursorImage&& cursor) {
 
 void StreamHub::onResize(int, int) {
   bool streaming = false;
-  uint32_t enc_gen = 0;
-  unsigned window = 1;
-  uint64_t bitrate = settings_.start_bitrate, admit_until = 0;
-  bool paused = false, push_flow = false;
+  EncoderDirective directive;
   {
     std::lock_guard<std::mutex> lock(mutex_);
     streaming = state_ == HubState::streaming;
     if (streaming) {
       encoder_generation_ = nextNonZero(encoder_generation_);
-      enc_gen = encoder_generation_;
+      directive.start_generation = encoder_generation_;
+      directive.start_session = true;
       last_encoder_seq_ = 0;
       const uint64_t now = steadyMicros();
       for (auto& sub : subscribers_) {
@@ -550,13 +542,11 @@ void StreamHub::onResize(int, int) {
         sub->keyframe_requested_us = now;
       }
       active_driver_id_ = driverIdLocked(now);
-      pushDriverFlowLocked(now, active_driver_id_, enc_gen, window, bitrate, paused, admit_until, push_flow);
+      pushDriverFlowLocked(now, active_driver_id_, directive.flow_generation, directive.window,
+                           directive.bitrate, directive.paused, directive.admit_until, directive.push_flow);
     }
   }
-  if (streaming) {
-    capture_.beginSession(enc_gen);
-    if (push_flow) capture_.setFlowControl(enc_gen, window, bitrate, paused, admit_until);
-  }
+  if (streaming) applyDirective(directive);
   if (wake_) wake_();
 }
 
@@ -581,12 +571,7 @@ void StreamHub::notifyClipboard() {
 void StreamHub::updateFlow(const std::shared_ptr<Subscriber>& sub, uint64_t now_us,
                            const std::optional<FlowControl::TransportSample>& sample,
                            unsigned& out_window, uint64_t& out_deadline_us, uint32_t& out_lowat) {
-  uint32_t enc_gen = 0;
-  uint32_t ack_enc_gen = 0, ack_enc_seq = 0;
-  unsigned window = 1;
-  uint64_t bitrate = settings_.start_bitrate, admit_until = 0;
-  bool paused = false, push_flow = false, request_idr = false;
-
+  EncoderDirective directive;
   const std::string capture_error = capture_.error();
   {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -603,51 +588,36 @@ void StreamHub::updateFlow(const std::shared_ptr<Subscriber>& sub, uint64_t now_
     out_lowat = sub->flow.notsentLowat();
     out_deadline_us = sub->flow.serviceDeadlineUs(now_us, sub->flow_timer_due_us);
     const bool recovering = recoverableFailureLocked(capture_error);
+    const uint64_t driver_id = driverIdLocked(now_us);
     if (!recovering && sub->state == ViewerState::awaiting_idr && sub->awaiting_idr_since_us) {
       const uint64_t idr_due = sub->awaiting_idr_since_us + FlowControl::timeout_us;
       out_deadline_us = out_deadline_us ? std::min(out_deadline_us, idr_due) : idr_due;
-      if (sub->keyframe_requested_us < sub->awaiting_idr_since_us &&
-          now_us - std::min(now_us, last_non_controller_idr_us_) >= 2000000 &&
-          now_us - std::min(now_us, sub->keyframe_requested_us) >= 2000000) {
-        sub->keyframe_requested_us = now_us;
-        last_non_controller_idr_us_ = now_us;
-        request_idr = true;
-      }
+      if (requestStalledIdrLocked(*sub, driver_id, now_us)) directive.request_idr = true;
     }
-    const uint64_t next_driver = driverIdLocked(now_us);
-    if (next_driver != active_driver_id_) {
-      active_driver_id_ = next_driver;
+    if (driver_id != active_driver_id_) {
+      active_driver_id_ = driver_id;
       if (state_ == HubState::streaming && last_encoder_seq_ > 0) {
-        ack_enc_gen = encoder_generation_;
-        ack_enc_seq = last_encoder_seq_;
+        directive.ack_generation = encoder_generation_;
+        directive.ack_sequence = last_encoder_seq_;
       }
-      pushDriverFlowLocked(now_us, next_driver, enc_gen, window, bitrate, paused, admit_until, push_flow);
+      pushDriverFlowLocked(now_us, driver_id, directive.flow_generation, directive.window, directive.bitrate,
+                           directive.paused, directive.admit_until, directive.push_flow);
     } else if (sub->id == active_driver_id_) {
       if (sub->sinks.frame && !healthyRtcOwnerLocked(*sub, now_us) && state_ == HubState::streaming) {
-        ack_enc_gen = encoder_generation_;
-        ack_enc_seq = last_encoder_seq_;
+        directive.ack_generation = encoder_generation_;
+        directive.ack_sequence = last_encoder_seq_;
       }
-      pushDriverFlowLocked(now_us, active_driver_id_, enc_gen, window, bitrate, paused, admit_until, push_flow);
+      pushDriverFlowLocked(now_us, active_driver_id_, directive.flow_generation, directive.window,
+                           directive.bitrate, directive.paused, directive.admit_until, directive.push_flow);
     }
   }
-
-  if (ack_enc_gen && ack_enc_seq) {
-    capture_.acknowledge(ack_enc_gen, ack_enc_seq);
-  }
-  if (push_flow) {
-    capture_.setFlowControl(enc_gen, window, bitrate, paused, admit_until);
-  }
-  if (request_idr) capture_.requestKeyframe();
+  applyDirective(directive);
 }
 
 bool StreamHub::acknowledge(const std::shared_ptr<Subscriber>& sub, uint32_t viewer_generation, uint32_t sequence,
                             uint64_t now_us, uint64_t wait_us) {
   bool accepted = false;
-  uint32_t ack_enc_gen = 0, ack_enc_seq = 0;
-  uint32_t flow_gen = 0;
-  unsigned window = 1;
-  uint64_t bitrate = settings_.start_bitrate, admit_until = 0;
-  bool paused = false, push_flow = false;
+  EncoderDirective directive;
   {
     std::lock_guard<std::mutex> lock(mutex_);
     if (!sub || sub->state == ViewerState::disconnected || sub->state == ViewerState::suspended ||
@@ -657,7 +627,7 @@ bool StreamHub::acknowledge(const std::shared_ptr<Subscriber>& sub, uint32_t vie
         return frame.sequence == sequence && frame.sent;
       });
       if (it == sub->flow.frames.end()) return false;
-      while (sub->flow.frames.front().sequence != sequence) dropOldestRtcFrame(sub->flow);
+      while (sub->flow.frames.front().sequence != sequence) sub->flow.dropOldest();
     }
     accepted = sub->flow.ack(sequence, now_us, wait_us);
     if (accepted) {
@@ -671,23 +641,22 @@ bool StreamHub::acknowledge(const std::shared_ptr<Subscriber>& sub, uint32_t vie
       if (next_driver != active_driver_id_) {
         active_driver_id_ = next_driver;
         if (state_ == HubState::streaming && last_encoder_seq_ > 0) {
-          ack_enc_gen = encoder_generation_;
-          ack_enc_seq = last_encoder_seq_;
+          directive.ack_generation = encoder_generation_;
+          directive.ack_sequence = last_encoder_seq_;
         }
-        pushDriverFlowLocked(now_us, next_driver, flow_gen, window, bitrate, paused, admit_until, push_flow);
+        pushDriverFlowLocked(now_us, next_driver, directive.flow_generation, directive.window,
+                             directive.bitrate, directive.paused, directive.admit_until, directive.push_flow);
       } else if (sub->id == active_driver_id_ && mapped > 0) {
-        ack_enc_gen = encoder_generation_;
-        ack_enc_seq = mapped;
-        if (sub->sinks.frame) pushDriverFlowLocked(now_us, active_driver_id_, flow_gen, window, bitrate, paused, admit_until, push_flow);
+        directive.ack_generation = encoder_generation_;
+        directive.ack_sequence = mapped;
+        if (sub->sinks.frame) {
+          pushDriverFlowLocked(now_us, active_driver_id_, directive.flow_generation, directive.window,
+                               directive.bitrate, directive.paused, directive.admit_until, directive.push_flow);
+        }
       }
     }
   }
-  if (ack_enc_gen && ack_enc_seq) {
-    capture_.acknowledge(ack_enc_gen, ack_enc_seq);
-  }
-  if (push_flow) {
-    capture_.setFlowControl(flow_gen, window, bitrate, paused, admit_until);
-  }
+  applyDirective(directive);
   return accepted;
 }
 
@@ -940,7 +909,7 @@ void StreamHub::applyInputOwnerMic(bool reset) {
 
 void StreamHub::setInputOwner(uint64_t subscriber_id) {
   bool reset = false;
-  VideoExit exit;
+  EncoderDirective directive;
   {
     std::lock_guard<std::mutex> lock(mutex_);
     if (subscriber_id == input_owner_id_) return;
@@ -953,14 +922,14 @@ void StreamHub::setInputOwner(uint64_t subscriber_id) {
         (next_driver != prev_driver || driver_released || next_driver == subscriber_id)) {
       active_driver_id_ = next_driver;
       if ((next_driver != prev_driver || driver_released) && last_encoder_seq_ > 0) {
-        exit.ack_generation = encoder_generation_;
-        exit.ack_sequence = last_encoder_seq_;
+        directive.ack_generation = encoder_generation_;
+        directive.ack_sequence = last_encoder_seq_;
       }
-      pushDriverFlowLocked(now, next_driver, exit.flow_generation, exit.window, exit.bitrate, exit.paused,
-                           exit.admit_until, exit.push_flow);
+      pushDriverFlowLocked(now, next_driver, directive.flow_generation, directive.window, directive.bitrate,
+                           directive.paused, directive.admit_until, directive.push_flow);
     }
   }
-  applyVideoExit(exit);
+  applyDirective(directive);
   applyInputOwnerMic(reset);
   if (wake_) wake_();
 }

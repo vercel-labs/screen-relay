@@ -24,11 +24,15 @@ enum class ViewerState : uint8_t { disconnected, awaiting_idr, streaming, suspen
 /** Explicit lifecycle of the engine virtual microphone. */
 enum class MicState : uint8_t { unavailable, idle, demanded, live };
 
-/** Returns a stable lowercase name for a HubState value. */
-const char* hubStateName(HubState state);
-
-/** Returns a stable lowercase name for a ViewerState value. */
-const char* viewerStateName(ViewerState state);
+/** Explicit recovery posture for capture failures; the display flavor and the exhaustion bit both survive being disabled, so any call order behaves like the old flags did. */
+enum class RecoveryMode : uint8_t {
+  disabled,
+  disabled_exhausted,
+  active_external,
+  active_virtual,
+  exhausted_external,
+  exhausted_virtual
+};
 
 /** Role of a subscriber attached to StreamHub. */
 enum class SubscriberRole : uint8_t { controller, watch, rtc };
@@ -114,8 +118,10 @@ class StreamHub {
   bool restart(std::string& error);
   /** Configures whether recoverable capture errors defer viewer timeouts while external recovery runs. */
   void setRecoveryMode(bool enabled, bool owned_virtual_display);
-  /** Marks recovery as exhausted so capture failures disconnect viewers immediately. */
+  /** Marks recovery as exhausted so capture failures disconnect viewers immediately, or clears it to resume the display flavor it was set with. */
   void setRecoveryExhausted(bool exhausted);
+  /** Reports the recovery posture, which keeps the display flavor across exhaustion. */
+  RecoveryMode recoveryMode() const;
   /** Stops the capture and encode worker and clears all subscribers; transitions to stopped. */
   void stop();
 
@@ -225,8 +231,10 @@ class StreamHub {
   void pushDriverFlowLocked(uint64_t now_us, uint64_t driver_id, uint32_t& enc_gen, unsigned& window,
                             uint64_t& bitrate, bool& paused, uint64_t& admit_until, bool& should_push) const;
 
-  /** Post-exit video decision carried out after the caller releases the lock. */
-  struct VideoExit {
+  /** Encoder session change decided under the hub lock and carried out once the caller releases it. */
+  struct EncoderDirective {
+    bool start_session = false;
+    uint32_t start_generation = 0;
     bool end_session = false;
     uint32_t end_generation = 0;
     uint32_t ack_generation = 0, ack_sequence = 0;
@@ -234,11 +242,14 @@ class StreamHub {
     unsigned window = 1;
     uint64_t bitrate = 0, admit_until = 0;
     bool paused = false, push_flow = false;
+    bool request_idr = false;
   };
+  /** Applies one directive to the encoder, outside the lock, in the order a session, an acknowledgement, flow limits and an IDR request must run. */
+  void applyDirective(const EncoderDirective& directive);
   /** Decides under the lock whether a subscriber exit ends video or hands the driver to the remaining video subscribers. */
-  VideoExit videoExitLocked(uint64_t now_us, uint64_t prev_driver);
-  /** Applies a VideoExit after the lock is released: endSession, or acknowledge plus setFlowControl. */
-  void applyVideoExit(const VideoExit& exit);
+  EncoderDirective videoExitLocked(uint64_t now_us, uint64_t prev_driver);
+  /** Asks the encoder for an IDR on behalf of one stalled subscriber, rate-limiting the driver by its own last request and other viewers globally. */
+  bool requestStalledIdrLocked(Subscriber& sub, uint64_t driver_id, uint64_t now_us);
 
   bool recoverableFailureLocked(const std::string& error) const;
   CaptureSettings settings_;
@@ -246,9 +257,7 @@ class StreamHub {
   CaptureEncoder capture_;
   mutable std::mutex mutex_;
   HubState state_ = HubState::stopped;
-  bool recovery_enabled_ = false;
-  bool owned_virtual_display_ = false;
-  bool recovery_exhausted_ = false;
+  RecoveryMode recovery_mode_ = RecoveryMode::disabled;
   uint32_t encoder_generation_ = 0;
   uint32_t last_encoder_seq_ = 0;
   uint64_t active_driver_id_ = 0;
