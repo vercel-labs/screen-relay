@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <limits>
 #include <string>
 
 namespace relay {
@@ -83,13 +84,23 @@ inline constexpr uint64_t surfaceMacroblocks(int width, int height) {
   return mb_w * mb_h;
 }
 
+inline constexpr uint8_t h264_level_unsupported = 0xFF;
+
+/** Multiplies frame macroblocks by fps, saturating at the uint64 maximum instead of wrapping around. */
+inline constexpr uint64_t macroblocksPerSecond(uint64_t frame_macroblocks, unsigned fps) {
+  const uint64_t rate = fps ? uint64_t(fps) : 1u;
+  return frame_macroblocks > std::numeric_limits<uint64_t>::max() / rate
+      ? std::numeric_limits<uint64_t>::max()
+      : frame_macroblocks * rate;
+}
+
 /** Returns the minimum ITU-T H.264 Annex A level_idc required for width x height at fps. */
 inline constexpr uint8_t h264LevelIdc(int width, int height, unsigned fps) {
   if (width <= 0 || height <= 0) return 0;
   const uint64_t mb_w = (uint64_t(width) + 15u) / 16u;
   const uint64_t mb_h = (uint64_t(height) + 15u) / 16u;
   const uint64_t frame_mb = mb_w * mb_h;
-  const uint64_t mbps = frame_mb * (fps ? uint64_t(fps) : 1u);
+  const uint64_t mbps = macroblocksPerSecond(frame_mb, fps);
   const uint64_t max_axis = mb_w > mb_h ? mb_w : mb_h;
 
   struct Entry {
@@ -116,7 +127,7 @@ inline constexpr uint8_t h264LevelIdc(int width, int height, unsigned fps) {
       return entry.idc;
     }
   }
-  return 62;
+  return h264_level_unsupported;
 }
 
 /** Reports whether even width x height fits all axis, macroblock, macroblock-rate, and H.264 level bounds. */
@@ -127,7 +138,7 @@ inline constexpr bool fitsSurfaceBudget(int width, int height, const SurfaceBudg
   if (width > budget.max_dimension || height > budget.max_dimension) return false;
   const unsigned safe_fps = budget.fps ? budget.fps : 60u;
   const uint64_t frame_mb = surfaceMacroblocks(width, height);
-  const uint64_t mbps = frame_mb * uint64_t(safe_fps);
+  const uint64_t mbps = macroblocksPerSecond(frame_mb, safe_fps);
   if (frame_mb > budget.max_macroblocks || mbps > budget.max_macroblocks_per_sec) return false;
   return h264LevelIdc(width, height, safe_fps) <= budget.max_h264_level_idc;
 }
@@ -152,7 +163,7 @@ inline SurfacePlan planSurface(int source_width, int source_height, const Surfac
     plan.stream_height = h;
     plan.shift = shift;
     plan.frame_macroblocks = surfaceMacroblocks(w, h);
-    plan.macroblocks_per_sec = plan.frame_macroblocks * uint64_t(safe_fps);
+    plan.macroblocks_per_sec = macroblocksPerSecond(plan.frame_macroblocks, safe_fps);
     plan.h264_level_idc = h264LevelIdc(w, h, safe_fps);
     return plan;
   };
@@ -166,7 +177,7 @@ inline SurfacePlan planSurface(int source_width, int source_height, const Surfac
   }
 
   const uint64_t even_mb = surfaceMacroblocks(even_w, even_h);
-  const uint64_t even_mbps = even_mb * uint64_t(safe_fps);
+  const uint64_t even_mbps = macroblocksPerSecond(even_mb, safe_fps);
   const bool level_exceeded = even_mb > budget.max_macroblocks ||
                               even_mbps > budget.max_macroblocks_per_sec ||
                               h264LevelIdc(even_w, even_h, safe_fps) > budget.max_h264_level_idc;

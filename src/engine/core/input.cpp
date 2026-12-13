@@ -3,11 +3,14 @@
 namespace relay {
 namespace {
 constexpr int pixelCoordinate(uint16_t normalized, uint16_t extent) {
+  if (extent <= 1) return 0;
   return int((uint64_t(normalized) * (extent - 1) + 32767) / 65535);
 }
 static_assert(pixelCoordinate(0, 1280) == 0 && pixelCoordinate(65535, 1280) == 1279 &&
               pixelCoordinate(10248, 1280) == 200 && pixelCoordinate(40992, 1280) == 800 &&
-              pixelCoordinate(65535, 720) == 719 && pixelCoordinate(36459, 720) == 400);
+              pixelCoordinate(65535, 720) == 719 && pixelCoordinate(36459, 720) == 400 &&
+              pixelCoordinate(0, 0) == 0 && pixelCoordinate(65535, 0) == 0 &&
+              pixelCoordinate(0, 1) == 0 && pixelCoordinate(65535, 1) == 0);
 bool counted(InputJob::Kind kind) {
   return kind == InputJob::Kind::key || kind == InputJob::Kind::text || kind == InputJob::Kind::button ||
          kind == InputJob::Kind::motion || kind == InputJob::Kind::scroll;

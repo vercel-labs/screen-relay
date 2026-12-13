@@ -1,8 +1,11 @@
 #include "core/input.hpp"
 #include <algorithm>
 #include <cstdio>
+#include <deque>
 #include <memory>
 #include <optional>
+#include <random>
+#include <set>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -40,10 +43,11 @@ class FakeBackend final : public relay::InputBackend {
   size_t pending() const override { return 0; }
   void cancel() override { cancelled = true; }
   void flush() override { calls.push_back({Call::Kind::flush}); }
-  std::pair<uint16_t, uint16_t> dimensions() const override { return {1280, 720}; }
+  std::pair<uint16_t, uint16_t> dimensions() const override { return {width, height}; }
   const char* name() const override { return "fake"; }
   std::vector<std::shared_ptr<relay::InputFence>> fences;
   bool cancelled = false;
+  uint16_t width = 1280, height = 720;
 };
 
 struct Fixture {
@@ -281,14 +285,225 @@ void countsCancelledRecords() {
   require(1 - mark->dropped == 0, "a cancelled wheel record reported more applied records than it posted");
   require(queue.pending() == 0 && queue.empty(), "a cancelled record stayed counted");
 }
+
+void mapsDegenerateExtents() {
+  Fixture f;
+  for (uint16_t extent : {uint16_t(0), uint16_t(1), uint16_t(2), uint16_t(3), uint16_t(720), uint16_t(1080),
+                          uint16_t(1280), uint16_t(2160), uint16_t(3840), uint16_t(65535)}) {
+    f.backend.width = extent;
+    f.backend.height = extent;
+    const auto coordinate = [&f](uint16_t normalized) {
+      f.backend.calls.clear();
+      require(f.input.apply(at(3, normalized, normalized)) == relay::InputStatus::ok, "a sampled pointer move was rejected");
+      require(f.backend.calls.size() == 2 && f.backend.calls[0].kind == Call::Kind::move &&
+              f.backend.calls[1].kind == Call::Kind::flush, "a sampled pointer move did not reach the backend");
+      return f.backend.calls[0].x;
+    };
+    require(coordinate(0) == 0, "normalized coordinate 0 did not map to pixel 0");
+    const uint32_t step = extent <= 3 || extent == 1280 ? 1u : 257u;
+    int previous = 0;
+    for (uint32_t value = 0; value <= 65535; value += step) {
+      const int pixel = coordinate(uint16_t(value));
+      require(pixel >= previous, "pointer coordinates were not monotonic");
+      require(pixel >= 0 && (extent == 0 || pixel < int(extent)), "a pointer coordinate left the surface");
+      previous = pixel;
+    }
+    require(coordinate(65535) == (extent <= 1 ? 0 : int(extent) - 1),
+            "normalized coordinate 65535 did not map to the last pixel");
+  }
+}
+
+struct Completion final : relay::InputFence {
+  size_t completions = 0, dropped = 0;
+  bool applied = false;
+  void complete(bool value, size_t lost) override { ++completions; applied = value; dropped = lost; }
+};
+
+bool countedJob(relay::InputJob::Kind kind) {
+  return kind == relay::InputJob::Kind::key || kind == relay::InputJob::Kind::text || kind == relay::InputJob::Kind::button ||
+         kind == relay::InputJob::Kind::motion || kind == relay::InputJob::Kind::scroll;
+}
+
+bool droppableJob(relay::InputJob::Kind kind) {
+  return kind == relay::InputJob::Kind::text || kind == relay::InputJob::Kind::motion || kind == relay::InputJob::Kind::scroll;
+}
+
+struct QueueEntry {
+  relay::InputJob job;
+  uint64_t unit = 0;
+  size_t dropped = 0;
+  size_t order = 0;
+};
+
+/** Reference model of the InputQueue contract: record units, unit-cancelling, and fence drop counts. */
+class QueueModel {
+ public:
+  void post(relay::InputJob job) {
+    QueueEntry entry{std::move(job), 0, 0, ++order};
+    if (entry.job.kind == relay::InputJob::Kind::flush) {
+      if (open) { entry.unit = open; open = 0; }
+    } else if (countedJob(entry.job.kind)) {
+      if (!open) { open = ++next; ++records; ++posted; }
+      entry.unit = open;
+    }
+    entries.push_back(std::move(entry));
+  }
+  bool empty() const { return entries.empty(); }
+  bool recordOpen() const { return open != 0; }
+  size_t pending() const { return records; }
+  size_t unitsPosted() const { return posted; }
+  size_t unitsClosed() const { return closed; }
+  size_t unitsCancelled() const { return cancelled; }
+  const std::deque<QueueEntry>& queued() const { return entries; }
+
+  QueueEntry take() {
+    QueueEntry entry = std::move(entries.front());
+    entries.pop_front();
+    resolved.insert(entry.order);
+    if (entry.job.kind == relay::InputJob::Kind::flush && entry.unit) { --records; ++closed; }
+    return entry;
+  }
+
+  size_t cancel() {
+    size_t dropped = 0;
+    uint64_t seen = 0;
+    for (auto entry = entries.begin(); entry != entries.end();) {
+      if (entry->job.kind == relay::InputJob::Kind::fence) {
+        entry->dropped += dropped;
+        dropped = 0; seen = 0;
+        ++entry;
+        continue;
+      }
+      if (!droppableJob(entry->job.kind)) { ++entry; continue; }
+      if (entry->unit != seen) { seen = entry->unit; ++dropped; ++cancelled; }
+      resolved.insert(entry->order);
+      entry = entries.erase(entry);
+    }
+    return dropped;
+  }
+
+  bool resolvedBefore(size_t order_value) const {
+    for (size_t value = 1; value < order_value; ++value) {
+      if (!resolved.count(value)) return false;
+    }
+    return true;
+  }
+
+ private:
+  std::deque<QueueEntry> entries;
+  std::set<size_t> resolved;
+  uint64_t next = 0, open = 0;
+  size_t order = 0, records = 0, posted = 0, closed = 0, cancelled = 0;
+};
+
+relay::InputJob randomJob(std::mt19937& rng) {
+  static constexpr relay::InputJob::Kind kinds[] = {
+      relay::InputJob::Kind::key, relay::InputJob::Kind::text, relay::InputJob::Kind::button,
+      relay::InputJob::Kind::motion, relay::InputJob::Kind::scroll, relay::InputJob::Kind::locks,
+      relay::InputJob::Kind::flush, relay::InputJob::Kind::fence};
+  relay::InputJob job{kinds[rng() % (sizeof(kinds) / sizeof(kinds[0]))]};
+  switch (job.kind) {
+    case relay::InputJob::Kind::key:
+      job.code = rng() % 232;
+      job.press = (rng() & 1u) != 0;
+      break;
+    case relay::InputJob::Kind::text:
+      job.codepoint = 0x20 + rng() % 0x2000;
+      break;
+    case relay::InputJob::Kind::button:
+      job.number = 1 + rng() % 3;
+      job.press = (rng() & 1u) != 0;
+      break;
+    case relay::InputJob::Kind::motion:
+      job.x = int(rng() % 1280);
+      job.y = int(rng() % 720);
+      break;
+    case relay::InputJob::Kind::scroll:
+      job.number = rng() % 2;
+      job.notches = int(rng() % 21) - 10;
+      break;
+    case relay::InputJob::Kind::locks:
+    case relay::InputJob::Kind::flush:
+      break;
+    case relay::InputJob::Kind::fence:
+      job.fence = std::make_shared<Completion>();
+      break;
+  }
+  return job;
+}
+
+void completesFenceOnceAfterPriorWork(const relay::InputJob& actual, const QueueEntry& expected) {
+  require(actual.kind == relay::InputJob::Kind::fence && actual.fence && actual.fence.get() == expected.job.fence.get(),
+          "take returned the wrong fence");
+  actual.complete();
+  const auto mark = std::static_pointer_cast<Completion>(actual.fence);
+  require(mark->completions == 1, "a fence completed off the worker or more than once");
+  require(mark->dropped == expected.dropped && mark->applied == (expected.dropped == 0),
+          "a fence reported the wrong applied or dropped counts");
+}
+
+void honorsQueueContract() {
+  for (uint32_t seed : {7u, 20261213u}) {
+    relay::InputQueue queue;
+    QueueModel model;
+    std::mt19937 rng(seed);
+    for (int step = 0; step < 4000; ++step) {
+      const uint32_t choice = rng() % 100;
+      const bool can_cancel = !model.recordOpen();
+      if (choice < 60 || (model.empty() && queue.empty()) || (choice >= 88 && !can_cancel)) {
+        relay::InputJob job = randomJob(rng);
+        if (job.kind == relay::InputJob::Kind::fence && model.recordOpen()) job.kind = relay::InputJob::Kind::flush;
+        model.post(job);
+        queue.post(std::move(job));
+      } else if (choice < 88) {
+        require(!model.empty(), "the reference queue drained before the input queue");
+        require(!queue.empty(), "the input queue drained before the reference queue");
+        const QueueEntry expected = model.take();
+        const relay::InputJob actual = queue.take();
+        require(actual.kind == expected.job.kind, "take returned the wrong job kind");
+        require(actual.code == expected.job.code && actual.codepoint == expected.job.codepoint &&
+                actual.number == expected.job.number && actual.x == expected.job.x && actual.y == expected.job.y &&
+                actual.notches == expected.job.notches && actual.press == expected.job.press,
+                "take returned the wrong job payload");
+        if (actual.kind == relay::InputJob::Kind::fence) {
+          require(model.resolvedBefore(expected.order), "a fence was taken before the work posted before it");
+          completesFenceOnceAfterPriorWork(actual, expected);
+        }
+      } else {
+        const size_t dropped = model.cancel();
+        queue.cancel();
+        require(dropped <= model.unitsPosted(), "cancel counted more units than were posted");
+        for (const auto& entry : model.queued()) {
+          if (entry.job.kind != relay::InputJob::Kind::fence) continue;
+          const auto mark = std::static_pointer_cast<Completion>(entry.job.fence);
+          require(mark && mark->completions == 0, "cancel completed a fence off the worker");
+        }
+      }
+      require(queue.empty() == model.empty(), "queue emptiness diverged from the contract");
+      require(queue.pending() == model.pending(), "pending() diverged from the contract");
+      require(model.unitsClosed() + model.pending() == model.unitsPosted(), "queue units were lost or double counted");
+    }
+    while (!model.empty()) {
+      require(!queue.empty(), "the input queue drained before the reference queue");
+      const QueueEntry expected = model.take();
+      const relay::InputJob actual = queue.take();
+      require(actual.kind == expected.job.kind, "a drained job had the wrong kind");
+      if (actual.kind == relay::InputJob::Kind::fence) completesFenceOnceAfterPriorWork(actual, expected);
+    }
+    require(queue.empty() && queue.pending() == model.pending(), "the queue did not drain");
+    require(model.unitsClosed() + model.pending() == model.unitsPosted(), "drained queue units were lost");
+    require(model.unitsCancelled() <= model.unitsPosted(), "cancel counted units that were never posted");
+  }
+}
 }
 
 int main() {
   try {
     rejectsInvalidEvents(); acceptsBoundaryValues(); mapsCoordinates(); pointerEventsMoveFirst();
     dedupesHeldInput(); sharesNativeKey(); releasesAllHeldInput(); resetsLocks(); typesText(); reportsUnsupportedUsage();
-    fencesAfterWork(); cancelsQueuedWork(); countsCancelledRecords();
-    std::puts("input: validation, coordinates, dedupe, release-all, locks, text, fences, cancel counting and unsupported usages passed");
+    fencesAfterWork(); cancelsQueuedWork(); countsCancelledRecords(); mapsDegenerateExtents(); honorsQueueContract();
+    std::puts("input: validation, coordinates, dedupe, release-all, locks, text, fences, cancel counting, degenerate "
+              "extents and randomized queue contracts passed");
     return 0;
   } catch (const std::exception& error) {
     std::fprintf(stderr, "input: %s\n", error.what());
