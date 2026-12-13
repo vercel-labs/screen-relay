@@ -81,6 +81,24 @@ inline void scaleRgbaRect(const uint8_t* src, int src_stride, const RgbaScaleTab
   }
 }
 
+/** Returns the slice of a scale table covering a destination rectangle, so only those pixels are scaled. */
+inline RgbaScaleTable scaleTableForRect(const RgbaScaleTable& table, const DamageRect& rect) {
+  const int64_t left = std::clamp<int64_t>(int64_t(rect.x), 0, int64_t(table.dst_width));
+  const int64_t top = std::clamp<int64_t>(int64_t(rect.y), 0, int64_t(table.dst_height));
+  const int64_t right = std::clamp<int64_t>(int64_t(rect.x) + int64_t(rect.width), left, int64_t(table.dst_width));
+  const int64_t bottom = std::clamp<int64_t>(int64_t(rect.y) + int64_t(rect.height), top, int64_t(table.dst_height));
+  RgbaScaleTable slice;
+  slice.src_width = table.src_width;
+  slice.src_height = table.src_height;
+  slice.dst_width = int(right - left);
+  slice.dst_height = int(bottom - top);
+  slice.x0.assign(table.x0.begin() + ptrdiff_t(left), table.x0.begin() + ptrdiff_t(right));
+  slice.x1.assign(table.x1.begin() + ptrdiff_t(left), table.x1.begin() + ptrdiff_t(right));
+  slice.y0.assign(table.y0.begin() + ptrdiff_t(top), table.y0.begin() + ptrdiff_t(bottom));
+  slice.y1.assign(table.y1.begin() + ptrdiff_t(top), table.y1.begin() + ptrdiff_t(bottom));
+  return slice;
+}
+
 /** Scales an entire 4-byte-per-pixel BGRA/ARGB frame into dst using exact area averaging. */
 inline void scaleRgbaFrame(const uint8_t* src, int src_stride, int src_w, int src_h,
                            uint8_t* dst, int dst_stride, int dst_w, int dst_h) {

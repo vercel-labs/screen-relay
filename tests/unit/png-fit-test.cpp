@@ -1,8 +1,10 @@
+#include "core/image-crop.hpp"
 #include "core/png-fit.hpp"
 #include <zlib.h>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 #include <vector>
 
 namespace {
@@ -53,6 +55,7 @@ DecodedPng decodePng(const std::vector<uint8_t>& png) {
     pos += 12 + len;
   }
   require(saw_ihdr && saw_iend && !idat.empty(), "missing PNG chunks");
+  require(out.width > 0 && out.height > 0, "invalid PNG dimensions");
 
   const size_t row_rgb = size_t(out.width) * 3u;
   const size_t raw_size = size_t(out.height) * (row_rgb + 1u);
@@ -98,6 +101,146 @@ size_t filterZeroSize(const relay::FrameView& view) {
   std::vector<uint8_t> buf(out);
   require(compress2(buf.data(), &out, raw.data(), uLong(raw.size()), Z_DEFAULT_COMPRESSION) == Z_OK, "baseline zlib failed");
   return size_t(out);
+}
+
+uint64_t randomState = 0x243f6a8885a308d3ULL;
+
+uint64_t nextRandom() {
+  randomState ^= randomState >> 12;
+  randomState ^= randomState << 25;
+  randomState ^= randomState >> 27;
+  return randomState * 0x2545F4914F6CDD1DULL;
+}
+
+void fillUiFrame(uint8_t* pixels, int stride, int width, int height, relay::PixelFormat format) {
+  for (int y = 0; y < height; ++y) {
+    for (int x = 0; x < width; ++x) {
+      const bool strip = ((y / 6) % 3) == 0 && ((x / 5) % 2) == 0;
+      const bool panel = x > width / 4 && x < width / 2 && y > height / 3 && y < height * 2 / 3;
+      uint8_t r = uint8_t((x * 3 + y * 5) & 0xff);
+      uint8_t g = uint8_t((x * 7 + y * 2) & 0xff);
+      uint8_t b = uint8_t((x + y * 4) & 0xff);
+      if (strip) {
+        r = 235;
+        g = 238;
+        b = 245;
+      }
+      if (panel) {
+        r = 42;
+        g = 45;
+        b = 52;
+      }
+      uint8_t* p = pixels + size_t(y) * size_t(stride) + size_t(x) * 4u;
+      if (format == relay::PixelFormat::BGRA) {
+        p[0] = b;
+        p[1] = g;
+        p[2] = r;
+        p[3] = 255;
+      } else {
+        p[0] = 255;
+        p[1] = r;
+        p[2] = g;
+        p[3] = b;
+      }
+    }
+  }
+}
+
+void fillNoiseFrame(uint8_t* pixels, int stride, int width, int height) {
+  for (int y = 0; y < height; ++y) {
+    for (int x = 0; x < width; ++x) {
+      const uint64_t value = nextRandom();
+      uint8_t* p = pixels + size_t(y) * size_t(stride) + size_t(x) * 4u;
+      p[0] = uint8_t(value);
+      p[1] = uint8_t(value >> 8);
+      p[2] = uint8_t(value >> 16);
+      p[3] = 255;
+    }
+  }
+}
+
+void requireSamePixels(const relay::FrameView& view, const DecodedPng& decoded, const char* message) {
+  require(decoded.width == view.width && decoded.height == view.height, message);
+  const bool bgra = view.format == relay::PixelFormat::BGRA;
+  for (int y = 0; y < view.height; ++y) {
+    const uint8_t* src = view.data + size_t(y) * size_t(view.stride);
+    const uint8_t* got = decoded.rgb.data() + size_t(y) * size_t(view.width) * 3u;
+    for (int x = 0; x < view.width; ++x) {
+      const uint8_t* p = src + size_t(x) * 4u;
+      const uint8_t* q = got + size_t(x) * 3u;
+      require(q[0] == p[bgra ? 2 : 1] && q[1] == p[bgra ? 1 : 2] && q[2] == p[bgra ? 0 : 3], message);
+    }
+  }
+}
+
+uint8_t referencePaeth(int left, int above, int upper_left) {
+  const int p = left + above - upper_left;
+  const int pa = std::abs(p - left);
+  const int pb = std::abs(p - above);
+  const int pc = std::abs(p - upper_left);
+  if (pa <= pb && pa <= pc) return uint8_t(left);
+  return pb <= pc ? uint8_t(above) : uint8_t(upper_left);
+}
+
+size_t referenceCompactPngSize(const relay::FrameView& view) {
+  const size_t rgb_row = size_t(view.width) * 3u;
+  const size_t out_row = rgb_row + 1u;
+  std::vector<uint8_t> curr(rgb_row), prev(rgb_row, 0);
+  std::vector<uint8_t> sub(rgb_row), up(rgb_row), paeth(rgb_row);
+  std::vector<uint8_t> filtered(size_t(view.height) * out_row);
+  const bool bgra = view.format == relay::PixelFormat::BGRA;
+  for (int y = 0; y < view.height; ++y) {
+    const uint8_t* src = view.data + size_t(y) * size_t(view.stride);
+    for (int x = 0; x < view.width; ++x) {
+      const uint8_t* pixel = src + size_t(x) * 4u;
+      curr[size_t(x) * 3u] = pixel[bgra ? 2 : 1];
+      curr[size_t(x) * 3u + 1u] = pixel[bgra ? 1 : 2];
+      curr[size_t(x) * 3u + 2u] = pixel[bgra ? 0 : 3];
+    }
+    uint64_t sad_none = 0, sad_sub = 0, sad_up = 0, sad_paeth = 0;
+    for (size_t i = 0; i < rgb_row; ++i) {
+      const int left = i >= 3 ? curr[i - 3] : 0;
+      const int upper_left = i >= 3 ? prev[i - 3] : 0;
+      const uint8_t none_value = curr[i];
+      const uint8_t sub_value = uint8_t((int(curr[i]) - left) & 0xff);
+      const uint8_t up_value = uint8_t((int(curr[i]) - int(prev[i])) & 0xff);
+      const uint8_t paeth_value = uint8_t((int(curr[i]) - int(referencePaeth(left, prev[i], upper_left))) & 0xff);
+      sub[i] = sub_value;
+      up[i] = up_value;
+      paeth[i] = paeth_value;
+      sad_none += uint64_t(std::abs(int(int8_t(none_value))));
+      sad_sub += uint64_t(std::abs(int(int8_t(sub_value))));
+      sad_up += uint64_t(std::abs(int(int8_t(up_value))));
+      sad_paeth += uint64_t(std::abs(int(int8_t(paeth_value))));
+    }
+    uint8_t type = 0;
+    const uint8_t* chosen = curr.data();
+    uint64_t best = sad_none;
+    if (sad_sub < best) {
+      best = sad_sub;
+      type = 1;
+      chosen = sub.data();
+    }
+    if (sad_up < best) {
+      best = sad_up;
+      type = 2;
+      chosen = up.data();
+    }
+    if (sad_paeth < best) {
+      type = 4;
+      chosen = paeth.data();
+    }
+    uint8_t* out = filtered.data() + size_t(y) * out_row;
+    out[0] = type;
+    std::memcpy(out + 1, chosen, rgb_row);
+    std::swap(prev, curr);
+  }
+  uLongf compressed_size = compressBound(uLong(filtered.size()));
+  std::vector<uint8_t> compressed(compressed_size);
+  require(compress2(compressed.data(), &compressed_size, filtered.data(), uLong(filtered.size()),
+                    Z_BEST_COMPRESSION) == Z_OK,
+          "reference zlib encode failed");
+  return size_t(compressed_size) + 57u;
 }
 }  // namespace
 
@@ -174,6 +317,118 @@ int main() {
             "scaled PNG dimensions invalid");
     const auto decoded = decodePng(res.png);
     require(decoded.width == res.width && decoded.height == res.height, "decoded scaled PNG mismatch");
+  }
+
+  {
+    const int w = 1920, h = 1080;
+    std::vector<uint8_t> ui(size_t(w) * size_t(h) * 4u);
+    fillUiFrame(ui.data(), w * 4, w, h, PixelFormat::BGRA);
+    const FrameView view{ui.data(), w * 4, w, h, PixelFormat::BGRA, 0, 0};
+    const size_t reference = referenceCompactPngSize(view);
+    const auto res = encodeBoundedPng(view, reference);
+    require(res.ok() && res.state != PngFitState::encoded_scaled,
+            "a frame that fits at full resolution must never scale");
+    require(res.width == w && res.height == h && res.png.size() <= reference, "full-resolution frame size mismatch");
+    requireSamePixels(view, decodePng(res.png), "full-resolution UI frame must round-trip exactly");
+  }
+
+  {
+    const int w = 200, h = 150;
+    std::vector<uint8_t> noise(size_t(w) * size_t(h) * 4u);
+    fillNoiseFrame(noise.data(), w * 4, w, h);
+    const FrameView view{noise.data(), w * 4, w, h, PixelFormat::BGRA, 0, 0};
+    const auto res = encodeBoundedPng(view, 4096);
+    require(res.ok(), "a narrow frame must still fit a tight cap by shrinking");
+    require(res.width <= w && res.height <= h, "a narrow frame must never be upscaled");
+    require(res.width < w && res.height < h, "a narrow frame with a tight cap must shrink");
+    require(res.png.size() <= 4096, "narrow frame exceeded the cap");
+    const auto decoded = decodePng(res.png);
+    require(decoded.width == res.width && decoded.height == res.height, "decoded narrow PNG mismatch");
+  }
+
+  {
+    const int w = 200, h = 1200;
+    std::vector<uint8_t> noise(size_t(w) * size_t(h) * 4u);
+    fillNoiseFrame(noise.data(), w * 4, w, h);
+    const FrameView view{noise.data(), w * 4, w, h, PixelFormat::BGRA, 0, 0};
+    const auto res = encodeBoundedPng(view, 200u * 1024u);
+    require(res.ok(), "a tall narrow frame must fit by shrinking height");
+    require(res.width <= w && res.height <= h, "a tall narrow frame must never be upscaled");
+    require(res.height < h, "a tall narrow frame must shrink height");
+    require(res.png.size() <= 200u * 1024u, "tall narrow frame exceeded the cap");
+    const auto decoded = decodePng(res.png);
+    require(decoded.width == res.width && decoded.height == res.height, "decoded tall narrow PNG mismatch");
+  }
+
+  {
+    const int stride = 3840 * 4;
+    const int w = 3840, h = 2160;
+    std::vector<uint8_t> frame(size_t(stride) * size_t(h));
+    fillUiFrame(frame.data(), stride, w, h, PixelFormat::ARGB);
+    const CropRect rect{2140, 1180, 320, 240};
+    const FrameView view{frame.data() + size_t(rect.y) * size_t(stride) + size_t(rect.x) * 4u, stride, rect.width,
+                         rect.height, PixelFormat::ARGB, 0, 0};
+    require(size_t(view.stride) > size_t(view.width) * 8u, "the strided view must exceed the old stride bound");
+    const auto res = encodeBoundedPng(view, 8u * 1024u * 1024u);
+    require(res.ok() && res.state == PngFitState::encoded_fast, "strided crop encode failed");
+    requireSamePixels(view, decodePng(res.png), "strided crop must round-trip exactly");
+  }
+
+  {
+    const int w = 37, h = 23;
+    std::vector<uint8_t> argb(size_t(w) * size_t(h) * 4u);
+    fillUiFrame(argb.data(), w * 4, w, h, PixelFormat::ARGB);
+    const FrameView view{argb.data(), w * 4, w, h, PixelFormat::ARGB, 0, 0};
+    const auto res = encodeBoundedPng(view, 1024);
+    require(res.ok() && res.width == w && res.height == h, "a tiny frame must encode at full size");
+    requireSamePixels(view, decodePng(res.png), "tiny ARGB frame must round-trip exactly");
+  }
+
+  for (int iteration = 0; iteration < 24; ++iteration) {
+    const int w = 2 + int(nextRandom() % 96) * 2;
+    const int h = 2 + int(nextRandom() % 40) * 2;
+    const int slack = int(nextRandom() % 640);
+    const int stride = w * 4 + slack;
+    const PixelFormat format = (iteration & 1) ? PixelFormat::ARGB : PixelFormat::BGRA;
+    const size_t cap = 1024u + size_t(nextRandom() % 6000u);
+    std::vector<uint8_t> frame(size_t(stride) * size_t(h), 0xa5);
+    if ((iteration % 3) == 2) fillNoiseFrame(frame.data(), stride, w, h);
+    else fillUiFrame(frame.data(), stride, w, h, format);
+    const FrameView view{frame.data(), stride, w, h, format, 0, 0};
+    const auto res = encodeBoundedPng(view, cap);
+    require(res.ok(), "property frame should encode");
+    require(res.png.size() <= cap, "property PNG exceeded the cap");
+    require(res.width > 0 && res.height > 0, "property PNG has empty dimensions");
+    require(res.width <= w && res.height <= h, "property PNG must never be upscaled");
+    const auto decoded = decodePng(res.png);
+    require(decoded.width == res.width && decoded.height == res.height, "decoded property dimensions mismatch");
+    if (res.state != PngFitState::encoded_scaled) {
+      require(res.width == w && res.height == h, "an unscaled property PNG keeps full size");
+      requireSamePixels(view, decoded, "property PNG must round-trip exactly");
+    }
+  }
+
+  {
+    const int src_w = 3840, src_h = 2160;
+    std::vector<uint8_t> source(size_t(src_w) * size_t(src_h) * 4u);
+    fillUiFrame(source.data(), src_w * 4, src_w, src_h, PixelFormat::BGRA);
+    RgbaScaleTable table;
+    table.build(src_w, src_h, 1920, 1080);
+    std::vector<uint8_t> full(1920u * 1080u * 4u);
+    scaleRgbaRect(source.data(), src_w * 4, table, full.data(), 1920 * 4, {0, 0, 1920, 1080});
+    const DamageRect rects[] = {{1180, 620, 320, 240}, {0, 0, 1920, 1080}, {1919, 1079, 1, 1}, {1913, 7, 5, 9}};
+    for (const auto& rect : rects) {
+      const RgbaScaleTable slice = scaleTableForRect(table, rect);
+      require(slice.dst_width == rect.width && slice.dst_height == rect.height, "roi slice dimensions mismatch");
+      std::vector<uint8_t> part(size_t(rect.width) * size_t(rect.height) * 4u);
+      scaleRgbaRect(source.data(), src_w * 4, slice, part.data(), rect.width * 4, {0, 0, rect.width, rect.height});
+      for (int y = 0; y < rect.height; ++y) {
+        require(std::memcmp(part.data() + size_t(y) * size_t(rect.width) * 4u,
+                            full.data() + (size_t(y + rect.y) * 1920u + size_t(rect.x)) * 4u,
+                            size_t(rect.width) * 4u) == 0,
+                "roi scaling must match full-frame scaling");
+      }
+    }
   }
 
   std::puts("png fit state machine checks passed");

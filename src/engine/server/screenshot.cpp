@@ -2,8 +2,9 @@
 #include "backend.hpp"
 #include "server.hpp"
 #include "core/capture-source.hpp"
+#include "core/image-scale.hpp"
 #include "core/png-fit.hpp"
-#include "core/scaled-capture.hpp"
+#include "core/surface-budget.hpp"
 #include <libwebsockets.h>
 #include <cstdio>
 #include <memory>
@@ -19,32 +20,54 @@ void require(bool ok, const char* error) {
 
 struct Resources {
   std::unique_ptr<CaptureSource> source;
+  SurfacePlan plan;
+  RgbaScaleTable table;
+  std::vector<uint8_t> roi_pixels;
   int width = 0, height = 0;
 
   void init(const Backend& backend, unsigned fps, double stream_scale) {
-    source = fitCaptureSourceToBudget(backend.capture(), fps, stream_scale);
+    source = backend.capture();
+    if (!source) throw std::runtime_error("capture source unavailable");
     const auto dimensions = source->dimensions();
-    width = dimensions.first;
-    height = dimensions.second;
+    const SurfaceBudget budget = SurfaceBudget::forFps(fps);
+    const double effective_scale = source->handlesStreamScale() ? 1.0 : stream_scale;
+    plan = planSurface(dimensions.first, dimensions.second, budget, SurfaceScaleMode::exact, effective_scale);
+    if (!plan.ok()) throw std::runtime_error(surfacePlanError(dimensions.first, dimensions.second, budget.fps,
+                                                             effective_scale));
+    if (plan.scaled()) table.build(plan.source_width, plan.source_height, plan.stream_width, plan.stream_height);
+    width = plan.stream_width;
+    height = plan.stream_height;
   }
 
   bool changed() const { return source && source->pollChange() != SourceChange::none; }
 
+  /** Returns the requested region as a cropped strided view of the raw frame, or as a scaled ROI buffer. */
+  FrameView region(const FrameView& image, const CropRect& rect, bool whole_frame) {
+    if (!plan.scaled()) {
+      if (whole_frame) return {image.data, image.stride, image.width, image.height, image.format};
+      return {image.data + size_t(rect.y) * size_t(image.stride) + size_t(rect.x) * 4u, image.stride, rect.width,
+              rect.height, image.format};
+    }
+    const DamageRect roi = whole_frame ? DamageRect{0, 0, width, height}
+                                       : DamageRect{rect.x, rect.y, rect.width, rect.height};
+    const RgbaScaleTable slice = scaleTableForRect(table, roi);
+    roi_pixels.resize(size_t(slice.dst_width) * size_t(slice.dst_height) * 4u);
+    scaleRgbaRect(image.data, image.stride, slice, roi_pixels.data(), slice.dst_width * 4,
+                  {0, 0, slice.dst_width, slice.dst_height});
+    return {roi_pixels.data(), slice.dst_width * 4, slice.dst_width, slice.dst_height, image.format};
+  }
+
   std::vector<uint8_t> capture(const CropRect& rect) {
     source->drainDamage();
-    const auto image = source->capture();
-    require(image.data && image.width == width && image.height == height && image.stride >= width * 4 &&
-            image.stride <= width * 8 && (image.format == PixelFormat::BGRA || image.format == PixelFormat::ARGB),
+    const FrameView image = source->capture();
+    require(image.data && image.width == plan.source_width && image.height == plan.source_height &&
+                image.stride >= plan.source_width * 4 &&
+                (image.format == PixelFormat::BGRA || image.format == PixelFormat::ARGB),
             "unsupported screenshot frame");
-    std::vector<uint8_t> cropped;
-    FrameView view = image;
-    const bool whole_frame = rect.empty() || (rect.x == 0 && rect.y == 0 && rect.width == image.width &&
-                                              rect.height == image.height);
-    if (!whole_frame) {
-      require(validCrop(rect, image.width, image.height), "region is outside the captured frame");
-      cropped = cropBgra(image.data, size_t(image.stride), rect);
-      view = FrameView{cropped.data(), rect.width * 4, rect.width, rect.height, image.format};
-    }
+    const bool whole_frame = rect.empty() ||
+                             (rect.x == 0 && rect.y == 0 && rect.width == width && rect.height == height);
+    if (!whole_frame) require(validCrop(rect, width, height), "region is outside the captured frame");
+    const FrameView view = region(image, rect, whole_frame);
     auto encoded = encodeBoundedPng(view, max_png_bytes);
     if (!encoded.ok()) throw std::runtime_error(encoded.error);
     if (encoded.state == PngFitState::encoded_scaled) {
