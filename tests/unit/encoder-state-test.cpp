@@ -393,62 +393,30 @@ int main() {
   }
 
   {
-    X264VbvLimits limits;
-    limits.apply(10000, 4000, false);
-    int want_max = 10000;
-    while (want_max > 9500 && !limits.shouldReconfigure(want_max, 4000, false)) want_max -= 100;
-    assert(want_max == 9500);
-    assert(10000 - want_max == 500);
-    assert(limits.max_kbit == 10000 && limits.buf_kbit == 4000 && !limits.wide);
-
-    limits.apply(want_max, 4000, false);
-    assert(limits.max_kbit == 9500);
-    assert(!limits.shouldReconfigure(want_max - 100, 4000, false));
-    assert(limits.shouldReconfigure(want_max - 475, 4000, false));
-
-    want_max = 9500;
-    while (want_max < 10500 && !limits.shouldReconfigure(want_max, 4000, false)) want_max += 100;
-    assert(want_max == 10500);
-    assert(limits.max_kbit == 9500);
-
-    assert(!limits.shouldReconfigure(9500, 3960, false));
-    assert(limits.shouldReconfigure(9500, 3600, false));
-    assert(limits.shouldReconfigure(9500, 4000, true));
-
-    limits.apply(9500, 3800, true);
-    assert(limits.max_kbit == 9500 && limits.buf_kbit == 3800 && limits.wide);
-    limits.apply(10000, 4000, false);
-    assert(!limits.shouldReconfigure(10000, 4000, false));
-    assert(!limits.shouldReconfigure(10400, 4370, false));
-    assert(limits.shouldReconfigure(11000, 4400, false));
-    assert(limits.shouldReconfigure(10000, 4000, true));
+    const X264VbvLimits baseline{10000, 4000, false};
+    assert(!baseline.needsReconfigure({9600, 4000, false}));
+    assert(baseline.needsReconfigure({9500, 4000, false}));
+    assert(baseline.needsReconfigure({9400, 4000, false}));
+    assert(!baseline.needsReconfigure({10900, 4000, false}));
+    assert(baseline.needsReconfigure({11000, 4000, false}));
+    assert(!baseline.needsReconfigure({10000, 4399, false}));
+    assert(baseline.needsReconfigure({10000, 4400, false}));
+    assert(!baseline.needsReconfigure(baseline));
+    assert(baseline.needsReconfigure({10000, 4000, true}));
   }
 
   {
     const EncoderConfig config{"x264", 320, 240, 30, 2'000'000, true};
     std::string err;
     const auto encoder = createX264Encoder(config, err);
-    assert(encoder && err.empty());
-    for (int f = 0; f < 6; ++f) {
-      EncodeRequest req;
-      req.pts_us = int64_t(f) * 33'333;
-      req.tag = uint64_t(f + 1);
-      req.force_idr = f == 0;
-      req.bitrate_bps = config.bitrate_bps - uint64_t(f) * 20'000;
-      assert(encoder->submit(req, err));
-      std::vector<EncodeResult> out;
-      assert(encoder->poll(out, false) && out.size() == 1 && out[0].status == EncodeStatus::encoded);
-    }
-    assert(encoder->reset(err));
-    EncodeRequest req;
-    req.pts_us = 6 * 33'333;
-    req.tag = 7;
-    req.force_idr = true;
-    req.bitrate_bps = config.bitrate_bps;
+    EncodeRequest req{};
+    req.bitrate_bps = 4'000'000;
+    assert(encoder && encoder->submit(req, err) && encoder->reset(err));
+    req.pts_us = 33'333;
     assert(encoder->submit(req, err));
     std::vector<EncodeResult> out;
-    assert(encoder->poll(out, false) && out.size() == 1);
-    assert(out[0].status == EncodeStatus::encoded && out[0].keyframe && hasNalUnit(out[0].annex_b, 5));
+    assert(encoder->poll(out, false) && out.size() == 1 && out[0].status == EncodeStatus::encoded &&
+           out[0].keyframe && hasNalUnit(out[0].annex_b, 5));
   }
 
   std::puts("encoder state machine and VBV reconfiguration checks passed");

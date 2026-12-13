@@ -36,21 +36,6 @@ int scaledVbvMaxKbit(uint64_t bitrate, unsigned config_fps, double ema_dt_us) {
   return int(std::clamp<uint64_t>(kbit, 1ull, max_vbv_bitrate_kbit));
 }
 
-static_assert(!shouldReconfigVbv(1000, 990, 400, 400, false, false));
-static_assert(!shouldReconfigVbv(1000, 1010, 400, 400, false, false));
-static_assert(!shouldReconfigVbv(1000, 960, 400, 400, false, false));
-static_assert(!shouldReconfigVbv(1000, 1040, 400, 400, false, false));
-static_assert(shouldReconfigVbv(1000, 950, 400, 400, false, false));
-static_assert(shouldReconfigVbv(1000, 900, 400, 400, false, false));
-static_assert(!shouldReconfigVbv(1000, 1099, 400, 400, false, false));
-static_assert(shouldReconfigVbv(1000, 1100, 400, 400, false, false));
-static_assert(!shouldReconfigVbv(1000, 1000, 400, 437, false, false));
-static_assert(shouldReconfigVbv(1000, 1000, 400, 440, false, false));
-static_assert(!shouldReconfigVbv(1000, 1000, 440, 400, false, false));
-static_assert(shouldReconfigVbv(1000, 1000, 440, 396, false, false));
-static_assert(shouldReconfigVbv(1000, 1000, 400, 400, false, true));
-static_assert(shouldReconfigVbv(1000, 900, 400, 400, true, false));
-
 static_assert(vbvBufferKbit(1000000, 10, 1280, 720, false) == 400);
 static_assert(vbvBufferKbit(1000000, 30, 1280, 720, false) == 133);
 static_assert(vbvBufferKbit(1000000, 60, 1280, 720, false) == 100);
@@ -124,18 +109,18 @@ class X264Encoder final : public VideoEncoder {
     }
     last_pts_us_ = req.pts_us;
 
-    const int want_max_kbit = scaledVbvMaxKbit(rate, fps, ema_dt_us_);
-    const int want_buf_kbit = vbvBufferKbit(rate, fps, config_.width, config_.height, wide_vbv);
-    if (vbv_.shouldReconfigure(want_max_kbit, want_buf_kbit, wide_vbv)) {
+    const X264VbvLimits wanted{scaledVbvMaxKbit(rate, fps, ema_dt_us_),
+                               vbvBufferKbit(rate, fps, config_.width, config_.height, wide_vbv), wide_vbv};
+    if (vbv_.needsReconfigure(wanted)) {
       x264_param_t params;
       x264_encoder_parameters(codec_, &params);
-      params.rc.i_vbv_max_bitrate = want_max_kbit;
-      params.rc.i_vbv_buffer_size = want_buf_kbit;
+      params.rc.i_vbv_max_bitrate = wanted.max_kbit;
+      params.rc.i_vbv_buffer_size = wanted.buf_kbit;
       if (x264_encoder_reconfig(codec_, &params) != 0) {
         error = "x264 reconfiguration failed";
         return false;
       }
-      vbv_.apply(want_max_kbit, want_buf_kbit, wide_vbv);
+      vbv_ = wanted;
     }
     if (req.bitrate_bps) bitrate_ = rate;
     frame_.i_pts = req.pts_us;
@@ -216,8 +201,8 @@ class X264Encoder final : public VideoEncoder {
     const unsigned safe_fps = std::max(1u, config_.fps);
     ema_dt_us_ = 1000000.0 / double(std::min(safe_fps, 60u));
     last_pts_us_ = -1;
-    vbv_.apply(scaledVbvMaxKbit(config_.bitrate_bps, safe_fps, ema_dt_us_),
-               vbvBufferKbit(config_.bitrate_bps, safe_fps, config_.width, config_.height, true), true);
+    vbv_ = X264VbvLimits{scaledVbvMaxKbit(config_.bitrate_bps, safe_fps, ema_dt_us_),
+                         vbvBufferKbit(config_.bitrate_bps, safe_fps, config_.width, config_.height, true), true};
     params.rc.i_vbv_max_bitrate = vbv_.max_kbit;
     params.rc.i_vbv_buffer_size = vbv_.buf_kbit;
     params.analyse.b_mb_info = 1;

@@ -21,20 +21,17 @@ std::array<int, 3> reference(double b, double g, double r) {
 
 using Convert = bool (*)(const uint8_t*, int, uint8_t*, int, uint8_t*, int, int, int);
 
-void check(Convert convert, bool argb, int width, int height, int pattern) {
+/// Fills a strided source buffer with test pixels stored in BGRA or ARGB channel order.
+std::vector<uint8_t> makeSource(int width, int height, int stride, bool argb, int pattern) {
   const int bo = argb ? 3 : 0, go = argb ? 2 : 1, ro = argb ? 1 : 2, ao = argb ? 0 : 3;
-  const int sourceStride = width * 4 + 13;
-  const int yStride = width + 7, uvStride = width + 5;
-  std::vector<uint8_t> source(sourceStride * height + 2, guard);
-  std::vector<uint8_t> y(yStride * height + 2, guard);
-  std::vector<uint8_t> uv(uvStride * height / 2 + 2, guard);
-  std::mt19937 rng(0x709 + width + pattern + argb);
+  std::vector<uint8_t> source(size_t(stride) * height + 2, guard);
+  std::mt19937 rng(0x709 + width + pattern);
   const std::array<std::array<uint8_t, 3>, 8> colors{{
       {{0, 0, 0}}, {{255, 255, 255}}, {{0, 0, 255}}, {{0, 255, 0}},
       {{255, 0, 0}}, {{255, 255, 0}}, {{255, 0, 255}}, {{0, 255, 255}}}};
   for (int row = 0; row < height; ++row) {
     for (int x = 0; x < width; ++x) {
-      auto* pixel = source.data() + 1 + row * sourceStride + x * 4;
+      auto* pixel = source.data() + 1 + row * stride + x * 4;
       for (int c = 0; c < 3; ++c) {
         const int channel = c == 0 ? bo : c == 1 ? go : ro;
         pixel[channel] = pattern < 8 ? colors[pattern][c] :
@@ -43,6 +40,16 @@ void check(Convert convert, bool argb, int width, int height, int pattern) {
       pixel[ao] = rng() % 256;
     }
   }
+  return source;
+}
+
+void check(Convert convert, bool argb, int width, int height, int pattern) {
+  const int bo = argb ? 3 : 0, go = argb ? 2 : 1, ro = argb ? 1 : 2;
+  const int sourceStride = width * 4 + 13;
+  const int yStride = width + 7, uvStride = width + 5;
+  std::vector<uint8_t> source = makeSource(width, height, sourceStride, argb, pattern);
+  std::vector<uint8_t> y(yStride * height + 2, guard);
+  std::vector<uint8_t> uv(uvStride * height / 2 + 2, guard);
   const auto original = source;
   assert(convert(source.data() + 1, sourceStride, y.data() + 1, yStride,
                  uv.data() + 1, uvStride, width, height));
@@ -75,25 +82,10 @@ void check(Convert convert, bool argb, int width, int height, int pattern) {
 }
 /// Converts the same pixels stored as BGRA and as ARGB and requires byte-identical Y and UV planes.
 void checkEquivalentLayouts(int width, int height) {
-  const int sourceStride = width * 4 + 13;
-  const int yStride = width + 7, uvStride = width + 5;
-  std::vector<uint8_t> bgra(sourceStride * height + 2, guard);
-  std::vector<uint8_t> argb(sourceStride * height + 2, guard);
-  std::mt19937 rng(0x4c0d + width);
-  for (int row = 0; row < height; ++row) {
-    for (int x = 0; x < width; ++x) {
-      auto* b = bgra.data() + 1 + row * sourceStride + x * 4;
-      auto* a = argb.data() + 1 + row * sourceStride + x * 4;
-      b[0] = uint8_t(rng() % 256);
-      b[1] = uint8_t(rng() % 256);
-      b[2] = uint8_t(rng() % 256);
-      b[3] = uint8_t(rng() % 256);
-      a[0] = b[3];
-      a[1] = b[2];
-      a[2] = b[1];
-      a[3] = b[0];
-    }
-  }
+  const int sourceStride = width * 4 + 13, yStride = width + 7, uvStride = width + 5;
+  const auto bgra = makeSource(width, height, sourceStride, false, 9);
+  const auto argb = makeSource(width, height, sourceStride, true, 9);
+  assert(bgra != argb);
   std::vector<uint8_t> bgraY(yStride * height + 2, guard), argbY(yStride * height + 2, guard);
   std::vector<uint8_t> bgraUv(uvStride * height / 2 + 2, guard), argbUv(uvStride * height / 2 + 2, guard);
   assert(relay::bgraToNv12(bgra.data() + 1, sourceStride, bgraY.data() + 1, yStride,
