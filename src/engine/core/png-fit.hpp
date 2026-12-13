@@ -326,9 +326,14 @@ inline uint32_t crcOf(const uint8_t* bytes, size_t size) {
   return uint32_t(crc);
 }
 
-/** Compresses filtered rows into a complete RGB24 PNG no larger than max_bytes, reusing out's capacity. */
+/**
+ * Compresses filtered rows into a complete RGB24 PNG no larger than max_bytes, reusing out's capacity.
+ * When measure_oversized is set the buffer holds the whole compressed stream and actual_bytes receives the
+ * exact PNG size an oversized attempt would have produced.
+ */
 inline PngEncodeOutcome encodeFilteredPng(const std::vector<uint8_t>& filtered, int width, int height, int level,
-                                          size_t max_bytes, std::vector<uint8_t>& out, std::string& error) {
+                                          size_t max_bytes, std::vector<uint8_t>& out, std::string& error,
+                                          bool measure_oversized = false, size_t* actual_bytes = nullptr) {
   constexpr size_t signature_size = 8;
   constexpr size_t ihdr_chunk = 25;
   constexpr size_t idat_header = 8;
@@ -336,8 +341,8 @@ inline PngEncodeOutcome encodeFilteredPng(const std::vector<uint8_t>& filtered, 
   constexpr size_t iend_chunk = 12;
   constexpr size_t overhead = signature_size + ihdr_chunk + idat_header + crc_size + iend_chunk;
   const size_t idat_data = signature_size + ihdr_chunk + idat_header;
-  const size_t capacity = std::min<size_t>(size_t(compressBound(uLong(filtered.size()))),
-                                           max_bytes - overhead + 1u);
+  const size_t bound = size_t(compressBound(uLong(filtered.size())));
+  const size_t capacity = measure_oversized ? bound : std::min<size_t>(bound, max_bytes - overhead + 1u);
   out.resize(idat_data + capacity + crc_size + iend_chunk);
   uint8_t* bytes = out.data();
   static const uint8_t signature[signature_size] = {137, 80, 78, 71, 13, 10, 26, 10};
@@ -365,6 +370,7 @@ inline PngEncodeOutcome encodeFilteredPng(const std::vector<uint8_t>& filtered, 
     return PngEncodeOutcome::oversized;
   }
   const size_t total = idat_data + size_t(compressed) + crc_size + iend_chunk;
+  if (actual_bytes) *actual_bytes = total;
   if (total > max_bytes) return PngEncodeOutcome::oversized;
   write32(bytes + idat_length, uint32_t(compressed));
   const size_t crc_pos = idat_data + size_t(compressed);
@@ -412,8 +418,11 @@ inline PngFitResult encodeBoundedPng(const FrameView& view, size_t max_bytes = 8
   }
 
   png_detail::buildFilteredRgb(view, true, work, filtered);
+  size_t estimate = filtered.size();
   for (const int level : {Z_DEFAULT_COMPRESSION, Z_BEST_COMPRESSION}) {
-    outcome = png_detail::encodeFilteredPng(filtered, view.width, view.height, level, max_bytes, result.png, error);
+    const bool measure = level == Z_BEST_COMPRESSION;
+    outcome = png_detail::encodeFilteredPng(filtered, view.width, view.height, level, max_bytes, result.png, error,
+                                            measure, measure ? &estimate : nullptr);
     if (outcome == png_detail::PngEncodeOutcome::failed) {
       result.error = error;
       return result;
@@ -427,7 +436,6 @@ inline PngFitResult encodeBoundedPng(const FrameView& view, size_t max_bytes = 8
   const int floor_h = view.height >= min_frame_height ? min_frame_height : 2;
   int cur_w = view.width;
   int cur_h = view.height;
-  size_t estimate = filtered.size();
   std::vector<uint8_t> scaled_rgba;
   for (int attempt = 0; attempt < 4; ++attempt) {
     const double ratio = std::clamp(std::sqrt(double(max_bytes) * 0.85 / double(estimate)), 0.35, 0.85);
@@ -440,7 +448,9 @@ inline PngFitResult encodeBoundedPng(const FrameView& view, size_t max_bytes = 8
     scaleRgbaFrame(view.data, view.stride, view.width, view.height, scaled_rgba.data(), cur_w * 4, cur_w, cur_h);
     const FrameView scaled{scaled_rgba.data(), cur_w * 4, cur_w, cur_h, view.format};
     png_detail::buildFilteredRgb(scaled, false, work, filtered);
-    outcome = png_detail::encodeFilteredPng(filtered, cur_w, cur_h, Z_BEST_COMPRESSION, max_bytes, result.png, error);
+    const bool measure = attempt < 3;
+    outcome = png_detail::encodeFilteredPng(filtered, cur_w, cur_h, Z_BEST_COMPRESSION, max_bytes, result.png, error,
+                                            measure, measure ? &estimate : nullptr);
     if (outcome == png_detail::PngEncodeOutcome::failed) {
       result.error = error;
       return result;
@@ -448,7 +458,6 @@ inline PngFitResult encodeBoundedPng(const FrameView& view, size_t max_bytes = 8
     if (outcome == png_detail::PngEncodeOutcome::fit) {
       return fitted(PngFitState::encoded_scaled, cur_w, cur_h);
     }
-    estimate = filtered.size();
   }
 
   result.png.clear();

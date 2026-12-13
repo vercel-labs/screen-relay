@@ -159,6 +159,42 @@ void fillNoiseFrame(uint8_t* pixels, int stride, int width, int height) {
   }
 }
 
+uint32_t grainHash(uint32_t value) {
+  value ^= value >> 16;
+  value *= 0x7feb352du;
+  value ^= value >> 15;
+  value *= 0x846ca68bu;
+  value ^= value >> 16;
+  return value;
+}
+
+void fillGrainyUiFrame(uint8_t* pixels, int stride, int width, int height) {
+  for (int y = 0; y < height; ++y) {
+    for (int x = 0; x < width; ++x) {
+      const int grain = int(grainHash(uint32_t(y) * 65537u + uint32_t(x)) % 3u) - 1;
+      int r = ((x + y * 2) >> 8) + 96;
+      int g = ((x * 2 + y) >> 8) + 104;
+      int b = ((x + y * 3) >> 8) + 120;
+      if (x > width / 8 && x < width / 2 && y > height / 6 && y < height * 3 / 4) {
+        const bool header = y < height / 6 + 36;
+        r = header ? 44 : 248;
+        g = header ? 48 : 249;
+        b = header ? 56 : 250;
+      }
+      if (x > width * 3 / 5 && x < width * 4 / 5 && y > height / 3 && y < height * 2 / 3) {
+        r = 36 + grain / 2;
+        g = 40 + grain / 2;
+        b = 48 + grain / 2;
+      }
+      uint8_t* p = pixels + size_t(y) * size_t(stride) + size_t(x) * 4u;
+      p[0] = uint8_t(b + grain);
+      p[1] = uint8_t(g + grain);
+      p[2] = uint8_t(r + grain);
+      p[3] = 255;
+    }
+  }
+}
+
 void requireSamePixels(const relay::FrameView& view, const DecodedPng& decoded, const char* message) {
   require(decoded.width == view.width && decoded.height == view.height, message);
   const bool bgra = view.format == relay::PixelFormat::BGRA;
@@ -330,6 +366,25 @@ int main() {
             "a frame that fits at full resolution must never scale");
     require(res.width == w && res.height == h && res.png.size() <= reference, "full-resolution frame size mismatch");
     requireSamePixels(view, decodePng(res.png), "full-resolution UI frame must round-trip exactly");
+  }
+
+  {
+    const int w = 1280, h = 720;
+    std::vector<uint8_t> ui(size_t(w) * size_t(h) * 4u);
+    fillGrainyUiFrame(ui.data(), w * 4, w, h);
+    const FrameView view{ui.data(), w * 4, w, h, PixelFormat::BGRA, 0, 0};
+    const size_t reference = referenceCompactPngSize(view);
+    const size_t cap = reference * 85u / 100u;
+    require(reference * 4u < size_t(h) * (size_t(w) * 3u + 1u),
+            "grainy UI frame must compress well below a quarter of its raw size");
+    require(cap >= 1024u, "grainy UI frame cap must stay a supported size");
+    const auto res = encodeBoundedPng(view, cap);
+    require(res.ok() && res.state == PngFitState::encoded_scaled, "grainy UI frame just over the cap must scale");
+    require(res.png.size() <= cap, "scaled grainy UI frame exceeded the cap");
+    require(res.width >= w * 70 / 100 && res.height >= h * 70 / 100,
+            "grainy UI frame just over the cap must keep most of its detail");
+    const auto decoded = decodePng(res.png);
+    require(decoded.width == res.width && decoded.height == res.height, "decoded grainy UI PNG mismatch");
   }
 
   {
