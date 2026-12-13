@@ -73,6 +73,36 @@ void check(Convert convert, bool argb, int width, int height, int pattern) {
   assert(y.front() == guard && y.back() == guard);
   assert(uv.front() == guard && uv.back() == guard);
 }
+/// Converts the same pixels stored as BGRA and as ARGB and requires byte-identical Y and UV planes.
+void checkEquivalentLayouts(int width, int height) {
+  const int sourceStride = width * 4 + 13;
+  const int yStride = width + 7, uvStride = width + 5;
+  std::vector<uint8_t> bgra(sourceStride * height + 2, guard);
+  std::vector<uint8_t> argb(sourceStride * height + 2, guard);
+  std::mt19937 rng(0x4c0d + width);
+  for (int row = 0; row < height; ++row) {
+    for (int x = 0; x < width; ++x) {
+      auto* b = bgra.data() + 1 + row * sourceStride + x * 4;
+      auto* a = argb.data() + 1 + row * sourceStride + x * 4;
+      b[0] = uint8_t(rng() % 256);
+      b[1] = uint8_t(rng() % 256);
+      b[2] = uint8_t(rng() % 256);
+      b[3] = uint8_t(rng() % 256);
+      a[0] = b[3];
+      a[1] = b[2];
+      a[2] = b[1];
+      a[3] = b[0];
+    }
+  }
+  std::vector<uint8_t> bgraY(yStride * height + 2, guard), argbY(yStride * height + 2, guard);
+  std::vector<uint8_t> bgraUv(uvStride * height / 2 + 2, guard), argbUv(uvStride * height / 2 + 2, guard);
+  assert(relay::bgraToNv12(bgra.data() + 1, sourceStride, bgraY.data() + 1, yStride,
+                           bgraUv.data() + 1, uvStride, width, height));
+  assert(relay::argbToNv12(argb.data() + 1, sourceStride, argbY.data() + 1, yStride,
+                           argbUv.data() + 1, uvStride, width, height));
+  assert(argbY == bgraY);
+  assert(argbUv == bgraUv);
+}
 }  // namespace
 
 int main() {
@@ -82,6 +112,7 @@ int main() {
       for (int pattern = 0; pattern < 10; ++pattern) check(convert, argb, width, 6, pattern);
     }
   }
+  for (int width : {16, 18, 30, 1280}) checkEquivalentLayouts(width, 6);
   uint8_t value = guard;
   for (const auto convert : {relay::bgraToNv12, relay::argbToNv12}) {
     for (const auto dimensions : {std::array<int, 2>{0, 2}, {2, 0}, {3, 2}, {2, 3}, {-2, 2}}) {
@@ -95,5 +126,5 @@ int main() {
     assert(!convert(&value, 8, &value, 2, &value, 1, 2, 2));
   }
   assert(value == guard);
-  std::cout << "NV12 BGRA/ARGB BT.709 colors, box chroma, random pixels, tails, strides and guards passed\n";
+  std::cout << "NV12 BGRA/ARGB BT.709 colors, box chroma, random pixels, tails, strides, guards and matching layouts passed\n";
 }
