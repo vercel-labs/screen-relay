@@ -34,7 +34,10 @@ class ScaledCaptureSource final : public CaptureSource {
   bool drainDamage() override { return inner_->drainDamage(); }
   PixelFormat pixelFormat() const override { return format_; }
   bool cursorSupported() const override { return inner_->cursorSupported(); }
-  bool stale() const override { return inner_->stale(); }
+  SourceChange pollChange() override { return inner_->pollChange(); }
+
+  /** Detaches the wrapped source so a caller can re-fit it against a new surface budget. */
+  std::unique_ptr<CaptureSource> releaseInner() { return std::move(inner_); }
 
   std::optional<CursorImage> cursor(bool force) override {
     auto raw = inner_->cursor(force);
@@ -173,6 +176,7 @@ inline std::unique_ptr<CaptureSource> fitCaptureSourceToBudget(std::unique_ptr<C
                                                                double stream_scale = 1.0,
                                                                SurfacePlan* out_plan = nullptr) {
   if (!source) throw std::runtime_error("capture source unavailable");
+  if (auto* scaled = dynamic_cast<ScaledCaptureSource*>(source.get())) source = scaled->releaseInner();
   const auto dims = source->dimensions();
   const SurfaceBudget budget = SurfaceBudget::forFps(fps);
   const double effective_scale = source->handlesStreamScale() ? 1.0 : stream_scale;

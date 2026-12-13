@@ -49,7 +49,8 @@ StreamHub::StreamHub(CaptureSettings settings, CaptureSourceFactory factory, Wak
       capture_([this](std::shared_ptr<const EncodedFrame> frame) { return onFrame(std::move(frame)); },
                settings_, std::move(factory),
                [this](uint32_t gen, CursorImage&& cursor) { onCursor(gen, std::move(cursor)); },
-               std::move(encoder_factories)) {}
+               std::move(encoder_factories),
+               [this](int w, int h) { onResize(w, h); }) {}
 
 StreamHub::~StreamHub() { stop(); }
 
@@ -479,7 +480,7 @@ bool StreamHub::onFrame(std::shared_ptr<const EncodedFrame> frame) {
       sub->state = ViewerState::streaming;
       sub->awaiting_idr_since_us = 0;
       sub->wire_to_encoder_seq.emplace_back(next_seq, frame->sequence);
-      sub->pending.push_back(ViewerPacket{next_seq, frame});
+      sub->pending.push_back(ViewerPacket{next_seq, frame, sub->generation});
       notify_ws = true;
       if (sub->id == driver_id) driver_enqueued = true;
     }
@@ -516,6 +517,47 @@ void StreamHub::onCursor(uint32_t encoder_gen, CursorImage&& cursor) {
   }
   for (const auto& [generation, sink] : rtc_deliveries) sink(generation, cursor);
   if (notify_ws && wake_) wake_();
+}
+
+void StreamHub::onResize(int, int) {
+  bool streaming = false;
+  uint32_t enc_gen = 0;
+  unsigned window = 1;
+  uint64_t bitrate = settings_.start_bitrate, admit_until = 0;
+  bool paused = false, push_flow = false;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    streaming = state_ == HubState::streaming;
+    if (streaming) {
+      encoder_generation_ = nextNonZero(encoder_generation_);
+      enc_gen = encoder_generation_;
+      last_encoder_seq_ = 0;
+      const uint64_t now = steadyMicros();
+      for (auto& sub : subscribers_) {
+        if (!sub || !videoActive(sub->state) || sub->failed) continue;
+        if (!sub->sinks.frame) {
+          sub->previous_generation = sub->generation;
+          sub->generation = nextNonZero(sub->generation);
+          sub->wire_sequence = 0;
+          sub->last_sent_sequence = 0;
+          resetVideoLocked(*sub);
+        } else {
+          resetVideoLocked(*sub);
+          sub->flow.last_encoded = sub->wire_sequence;
+        }
+        sub->state = ViewerState::awaiting_idr;
+        sub->awaiting_idr_since_us = now;
+        sub->keyframe_requested_us = now;
+      }
+      active_driver_id_ = driverIdLocked(now);
+      pushDriverFlowLocked(now, active_driver_id_, enc_gen, window, bitrate, paused, admit_until, push_flow);
+    }
+  }
+  if (streaming) {
+    capture_.beginSession(enc_gen);
+    if (push_flow) capture_.setFlowControl(enc_gen, window, bitrate, paused, admit_until);
+  }
+  if (wake_) wake_();
 }
 
 void StreamHub::notifyClipboard() {
@@ -619,6 +661,7 @@ bool StreamHub::acknowledge(const std::shared_ptr<Subscriber>& sub, uint32_t vie
     }
     accepted = sub->flow.ack(sequence, now_us, wait_us);
     if (accepted) {
+      sub->previous_generation = 0;
       uint32_t mapped = 0;
       while (!sub->wire_to_encoder_seq.empty() && sub->wire_to_encoder_seq.front().first <= sequence) {
         mapped = sub->wire_to_encoder_seq.front().second;
@@ -646,6 +689,17 @@ bool StreamHub::acknowledge(const std::shared_ptr<Subscriber>& sub, uint32_t vie
     capture_.setFlowControl(flow_gen, window, bitrate, paused, admit_until);
   }
   return accepted;
+}
+
+uint32_t StreamHub::generationFor(const std::shared_ptr<Subscriber>& sub) const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return sub ? sub->generation : 0;
+}
+
+bool StreamHub::acceptsGeneration(const std::shared_ptr<Subscriber>& sub, uint32_t gen) const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (!sub) return false;
+  return gen == sub->generation || (sub->previous_generation && gen == sub->previous_generation);
 }
 
 void StreamHub::requestKeyframe() {
@@ -683,10 +737,14 @@ bool StreamHub::popOutbound(const std::shared_ptr<Subscriber>& sub, std::optiona
   return true;
 }
 
-bool StreamHub::markSent(const std::shared_ptr<Subscriber>& sub, uint32_t sequence, uint64_t now_us) {
+bool StreamHub::markSent(const std::shared_ptr<Subscriber>& sub, uint32_t sequence, uint64_t now_us,
+                         uint32_t viewer_generation) {
   std::lock_guard<std::mutex> lock(mutex_);
   if (!sub || sub->state == ViewerState::disconnected) return false;
-  return sub->flow.sent(sequence, now_us);
+  if (viewer_generation && sub->generation != viewer_generation) return true;
+  if (!sub->flow.sent(sequence, now_us)) return false;
+  sub->last_sent_sequence = sequence;
+  return true;
 }
 
 bool StreamHub::timedOut(const std::shared_ptr<Subscriber>& sub, uint64_t now_us) const {

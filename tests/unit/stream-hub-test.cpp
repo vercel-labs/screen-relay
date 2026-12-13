@@ -18,6 +18,43 @@ using hub_test::waitPacket;
 
 using namespace std::chrono_literals;
 
+/** Mutable state shared by every ResizingSource the capture worker builds, so a rebind reports new dimensions. */
+struct ResizeState {
+  relay::Wake wake;
+  std::pair<int, int> dimensions{640, 360};
+  relay::SourceChange pending = relay::SourceChange::none;
+  void damage() { wake.signal(); }
+};
+
+/** Capture source whose surface can change size and signal a rebind, used to drive a dynamic resize. */
+class ResizingSource final : public relay::CaptureSource {
+ public:
+  explicit ResizingSource(std::shared_ptr<ResizeState> state) : state_(std::move(state)) { resetPixels(); }
+  relay::WaitHandle fd() const override { return state_->wake.handle(); }
+  std::pair<int, int> dimensions() const override { return state_->dimensions; }
+  bool drainDamage() override { return state_->wake.consume(); }
+  relay::PixelFormat pixelFormat() const override { return relay::PixelFormat::BGRA; }
+  relay::SourceChange pollChange() override {
+    const relay::SourceChange change = state_->pending;
+    state_->pending = relay::SourceChange::none;
+    return change;
+  }
+  relay::FrameView capture() override {
+    const int width = state_->dimensions.first, height = state_->dimensions.second;
+    if (pixels_.size() != size_t(width) * size_t(height) * 4) resetPixels();
+    return {pixels_.data(), width * 4, width, height, relay::PixelFormat::BGRA};
+  }
+
+ private:
+  void resetPixels() {
+    const int width = state_->dimensions.first, height = state_->dimensions.second;
+    pixels_.assign(size_t(width) * size_t(height) * 4, 0x40);
+    for (size_t i = 3; i < pixels_.size(); i += 4) pixels_[i] = 255;
+  }
+  std::shared_ptr<ResizeState> state_;
+  std::vector<uint8_t> pixels_;
+};
+
 void require(bool condition, const char* message) {
   if (!condition) {
     std::fprintf(stderr, "stream-hub-test failed: %s\n", message);
@@ -612,6 +649,58 @@ int main() {
     hub.detach(ctrl.sub->id);
     hub.detach(viewer.sub->id);
     require(hub.state() == HubState::idle, "the input handoff did not release the hub");
+  }
+
+  {
+    auto resize_state = std::make_shared<ResizeState>();
+    StreamHub resize_hub(CaptureSettings{60, 1000000, 8000000, 40000000, "auto"},
+                         [resize_state] { return std::make_unique<ResizingSource>(resize_state); }, [] {});
+    std::string resize_err;
+    require(resize_hub.start(resize_err), "resize hub start failed");
+    auto viewer = resize_hub.attach(SubscriberRole::watch, 200, false);
+    require(viewer != nullptr, "resize viewer attach failed");
+    ViewerPacket first;
+    require(waitPacket(resize_hub, viewer, first), "resize viewer did not receive the initial IDR");
+    require(first.frame && first.frame->width == 640 && first.frame->height == 360,
+            "resize viewer first frame must be 640x360");
+    const uint32_t old_generation = first.generation;
+    require(old_generation == 200, "resize viewer generation mismatch");
+    require(resize_hub.markSent(viewer, first.sequence, nowUs()), "markSent resize first frame failed");
+    require(resize_hub.acknowledge(viewer, old_generation, first.sequence, nowUs(), 0), "ack resize first frame failed");
+
+    resize_state->dimensions = {960, 540};
+    resize_state->pending = SourceChange::rebind;
+    resize_state->damage();
+
+    ViewerPacket resized;
+    bool got = false;
+    const auto deadline = std::chrono::steady_clock::now() + 3000ms;
+    while (!got && std::chrono::steady_clock::now() < deadline) {
+      ViewerPacket next;
+      if (!waitPacket(resize_hub, viewer, next)) continue;
+      if (next.generation == old_generation) {
+        resize_hub.markSent(viewer, next.sequence, nowUs());
+        resize_hub.acknowledge(viewer, next.generation, next.sequence, nowUs(), 0);
+        continue;
+      }
+      resized = next;
+      got = true;
+    }
+    require(got, "resize viewer did not receive a frame on the new generation");
+    require(resized.frame && resized.frame->keyframe, "first frame after resize must be an IDR");
+    require(resized.frame->width == 960 && resized.frame->height == 540, "resized frame must be 960x540");
+    require(resized.sequence == 1, "resize must reset the wire sequence");
+    require(resized.generation != old_generation, "resize must bump the viewer generation");
+    require(resize_hub.acceptsGeneration(viewer, old_generation),
+            "the previous generation must be accepted before the first new ACK");
+    require(resize_hub.markSent(viewer, resized.sequence, nowUs()), "markSent resized frame failed");
+    require(resize_hub.acknowledge(viewer, resized.generation, resized.sequence, nowUs(), 0),
+            "ack resized frame failed");
+    require(!resize_hub.acceptsGeneration(viewer, old_generation),
+            "the previous generation must be rejected after the new ACK");
+    resize_hub.detach(viewer->id);
+    require(resize_hub.state() == HubState::idle, "resize hub did not return to idle");
+    resize_hub.stop();
   }
 
   hub.stop();

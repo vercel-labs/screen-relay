@@ -23,10 +23,21 @@ class SyntheticSource final : public relay::CaptureSource {
     fillSolid(40, 120, 200);
   }
 
-  bool stale_ = false;
   bool handles_scale_ = false;
-  bool stale() const override { return stale_; }
+  relay::SourceChange change_ = relay::SourceChange::none;
+  relay::SourceChange pollChange() override { return change_; }
   bool handlesStreamScale() const override { return handles_scale_; }
+
+  void resize(int w, int h) {
+    width_ = w;
+    height_ = h;
+    pixels_.assign(size_t(w) * size_t(h) * 4u, 0);
+    sub_pixels_.clear();
+    has_sub_rect_ = false;
+    has_override_damage_ = false;
+    no_damage_ = false;
+    fillSolid(40, 120, 200);
+  }
 
   void fillSolid(uint8_t b, uint8_t g, uint8_t r) {
     for (size_t i = 0; i < pixels_.size(); i += 4) {
@@ -274,10 +285,45 @@ int main() {
   }
 
   {
-    auto raw = std::make_unique<SyntheticSource>(640, 480);
-    raw->stale_ = true;
+    auto raw = std::make_unique<SyntheticSource>(5120, 2880);
+    auto* raw_ptr = raw.get();
+    raw->change_ = SourceChange::rebind;
     auto fitted = fitCaptureSourceToBudget(std::move(raw), 60);
-    require(fitted->stale(), "a fitted source forwards staleness");
+    require(fitted.get() != raw_ptr, "a rebinding source must still be wrapped");
+    require(fitted->pollChange() == SourceChange::rebind, "a fitted source forwards a geometry change");
+  }
+  {
+    auto raw = std::make_unique<SyntheticSource>(5120, 2880);
+    auto* raw_ptr = raw.get();
+    raw->change_ = SourceChange::replace;
+    auto fitted = fitCaptureSourceToBudget(std::move(raw), 60);
+    require(fitted.get() != raw_ptr, "a retired source must still be wrapped");
+    require(fitted->pollChange() == SourceChange::replace, "a fitted source forwards retirement");
+  }
+  {
+    auto raw = std::make_unique<SyntheticSource>(5120, 2880);
+    auto* raw_ptr = raw.get();
+    SurfacePlan plan;
+    auto fitted = fitCaptureSourceToBudget(std::move(raw), 60, 1.0, &plan);
+    require(fitted.get() != raw_ptr && plan.scaled(), "5K source must be wrapped before re-fitting");
+    raw_ptr->resize(2560, 1440);
+    SurfacePlan refit;
+    auto resized = fitCaptureSourceToBudget(std::move(fitted), 60, 1.0, &refit);
+    require(resized.get() == raw_ptr, "re-fitting a wrapped source must unwrap it before planning");
+    require(refit.state == SurfaceFitState::native && !refit.scaled(), "a shrunk source must plan from its new size");
+    require(resized->dimensions() == std::make_pair(2560, 1440), "a re-fitted source must report the new dimensions");
+  }
+  {
+    auto raw = std::make_unique<SyntheticSource>(5120, 2880);
+    auto* raw_ptr = raw.get();
+    auto fitted = fitCaptureSourceToBudget(std::move(raw), 60);
+    raw_ptr->resize(6016, 3384);
+    SurfacePlan plan;
+    auto resized = fitCaptureSourceToBudget(std::move(fitted), 60, 1.0, &plan);
+    require(resized.get() != raw_ptr && plan.scaled() && plan.source_width == 6016,
+            "a grown source must be re-wrapped for its new size");
+    require(resized->dimensions() == std::make_pair(plan.stream_width, plan.stream_height),
+            "a re-wrapped source must report the new stream dimensions");
   }
 
   {

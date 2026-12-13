@@ -96,9 +96,11 @@ Every message starts with this 20-byte header.
 | 4 | 1 byte | Version: `1`. |
 | 5 | 1 byte | Message type from the table below. |
 | 6 | 2 bytes | Flags: zero except bit 0, which marks a keyframe on a video frame and PCM16 on an audio message. |
-| 8 | 4 bytes | Nonzero generation, incremented for each connection. |
+| 8 | 4 bytes | Nonzero generation, incremented for each connection and for each mid-stream display resize. |
 | 12 | 4 bytes | Sequence; meaning depends on message type. |
 | 16 | 4 bytes | Payload length in bytes. |
+
+A mid-stream display resize starts a new generation that begins with a keyframe at the new dimensions and sequence 1. In-flight input messages stamped with the immediately preceding generation are still accepted until the viewer acknowledges the new generation.
 
 | Type | Direction | Payload and sequence |
 | ---: | --- | --- |

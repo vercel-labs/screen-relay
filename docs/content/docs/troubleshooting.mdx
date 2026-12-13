@@ -105,7 +105,7 @@ To confirm, compare the frame rate in the viewer's **Stream statistics**, which 
 | --- | --- |
 | `Screen capture permission is missing` or `Accessibility permission is missing` | Enable **Screen & System Audio Recording** and **Accessibility** under **System Settings > Privacy & Security** for the app that starts screen-relay, such as your terminal. Restart that app, then run `screen-relay doctor`. See [macOS](/docs/macos#grant-permissions). |
 | `Display N not found; active displays:` | Pass an ID from the list in the error with `--output`. See [macOS](/docs/macos#choose-a-display). |
-| `The display changed ... restart screen-relay to stream it` | The display's size or position changed. Run `screen-relay up` again. |
+| `The display changed ... restart screen-relay to stream it` | The captured display was disconnected or replaced. Reconnect it and run `screen-relay up` again. On macOS, changing the display's resolution or scaling mode reconfigures the stream in place and needs no restart, so only a vanished display stops the session. On a backend without dynamic resize, any display change still stops the stream. |
 
 ## Wayland
 
