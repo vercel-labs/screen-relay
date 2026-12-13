@@ -1,6 +1,7 @@
 #include "encoder.hpp"
 #include "cpu-budget.hpp"
 #include "flow.hpp"
+#include "surface-budget.hpp"
 #include <x264.h>
 #include <algorithm>
 #include <chrono>
@@ -14,12 +15,14 @@ constexpr float encoder_crf = 10;
 constexpr uint64_t max_vbv_buffer_kbit = (FlowControl::max_bytes * 8ull) / 2000ull;
 constexpr uint64_t max_vbv_bitrate_kbit = 400000ull;
 
-/** Computes x264 VBV buffer size in kbit with a time-based floor so high FPS never starves keyframes or motion. */
-constexpr int vbvBufferKbit(uint64_t bitrate, unsigned fps, bool wide) {
+/** Computes x264 VBV buffer size in kbit from frame time and frame resolution so high FPS and high-DPI surfaces never starve keyframes or motion. */
+constexpr int vbvBufferKbit(uint64_t bitrate, unsigned fps, int width, int height, bool wide) {
   const uint64_t safe_fps = fps ? fps : 1u;
   const uint64_t per_frame = (wide ? 8ull : 4ull) * bitrate / (1000ull * safe_fps);
   const uint64_t time_floor = bitrate * (wide ? 250ull : 100ull) / 1000000ull;
-  const uint64_t bounded = std::max(per_frame, time_floor);
+  const uint64_t macroblocks = surfaceMacroblocks(width, height);
+  const uint64_t macroblock_floor = macroblocks * (wide ? 32ull : 16ull) / 1000ull;
+  const uint64_t bounded = std::max({per_frame, time_floor, macroblock_floor});
   return int(std::clamp<uint64_t>(bounded, 1ull, max_vbv_buffer_kbit));
 }
 
@@ -32,19 +35,24 @@ int scaledVbvMaxKbit(uint64_t bitrate, unsigned config_fps, double ema_dt_us) {
   return int(std::clamp<uint64_t>(kbit, 1ull, max_vbv_bitrate_kbit));
 }
 
-static_assert(vbvBufferKbit(1000000, 10, false) == 400);
-static_assert(vbvBufferKbit(1000000, 30, false) == 133);
-static_assert(vbvBufferKbit(1000000, 60, false) == 100);
-static_assert(vbvBufferKbit(250000, 60, false) == 25);
-static_assert(vbvBufferKbit(1000000, 10, true) == 800);
-static_assert(vbvBufferKbit(1000000, 30, true) == 266);
-static_assert(vbvBufferKbit(250000, 60, true) == 62);
-static_assert(vbvBufferKbit(1000000, 120, false) == 100);
-static_assert(vbvBufferKbit(1000000, 120, true) == 250);
-static_assert(vbvBufferKbit(1000000, 240, false) == 100);
-static_assert(vbvBufferKbit(1000000, 240, true) == 250);
-static_assert(vbvBufferKbit(62500, 120, false) == 6);
-static_assert(vbvBufferKbit(62500, 120, true) == 15);
+static_assert(vbvBufferKbit(1000000, 10, 1280, 720, false) == 400);
+static_assert(vbvBufferKbit(1000000, 30, 1280, 720, false) == 133);
+static_assert(vbvBufferKbit(1000000, 60, 1280, 720, false) == 100);
+static_assert(vbvBufferKbit(250000, 60, 1280, 720, false) == 57);
+static_assert(vbvBufferKbit(1000000, 10, 1280, 720, true) == 800);
+static_assert(vbvBufferKbit(1000000, 30, 1280, 720, true) == 266);
+static_assert(vbvBufferKbit(250000, 60, 1280, 720, true) == 115);
+static_assert(vbvBufferKbit(1000000, 120, 1280, 720, false) == 100);
+static_assert(vbvBufferKbit(1000000, 120, 1280, 720, true) == 250);
+static_assert(vbvBufferKbit(1000000, 240, 1280, 720, false) == 100);
+static_assert(vbvBufferKbit(1000000, 240, 1280, 720, true) == 250);
+static_assert(vbvBufferKbit(62500, 120, 1280, 720, false) == 57);
+static_assert(vbvBufferKbit(62500, 120, 1280, 720, true) == 115);
+static_assert(vbvBufferKbit(1000000, 60, 3424, 1830, false) == 393);
+static_assert(vbvBufferKbit(1000000, 60, 3424, 1830, true) == 787);
+static_assert(vbvBufferKbit(2700000, 60, 3424, 1830, true) == 787);
+static_assert(vbvBufferKbit(8000000, 60, 3424, 1830, false) == 800);
+static_assert(vbvBufferKbit(8000000, 60, 3424, 1830, true) == 2000);
 
 /** Synchronous CPU x264 encoder configured for zero-latency Constrained Baseline Annex B output. */
 class X264Encoder final : public VideoEncoder {
@@ -101,7 +109,7 @@ class X264Encoder final : public VideoEncoder {
     last_pts_us_ = req.pts_us;
 
     const int want_max_kbit = scaledVbvMaxKbit(rate, fps, ema_dt_us_);
-    const int want_buf_kbit = vbvBufferKbit(rate, fps, wide_vbv);
+    const int want_buf_kbit = vbvBufferKbit(rate, fps, config_.width, config_.height, wide_vbv);
     const bool max_changed = std::abs(want_max_kbit - vbv_max_kbit_) * 10 > std::max(1, vbv_max_kbit_);
     if (rate != bitrate_ || wide_vbv != wide_vbv_ || want_buf_kbit != vbv_buf_kbit_ || max_changed) {
       x264_param_t params;
@@ -196,7 +204,7 @@ class X264Encoder final : public VideoEncoder {
     ema_dt_us_ = 1000000.0 / double(std::min(safe_fps, 60u));
     last_pts_us_ = -1;
     vbv_max_kbit_ = scaledVbvMaxKbit(config_.bitrate_bps, safe_fps, ema_dt_us_);
-    vbv_buf_kbit_ = vbvBufferKbit(config_.bitrate_bps, safe_fps, true);
+    vbv_buf_kbit_ = vbvBufferKbit(config_.bitrate_bps, safe_fps, config_.width, config_.height, true);
     params.rc.i_vbv_max_bitrate = vbv_max_kbit_;
     params.rc.i_vbv_buffer_size = vbv_buf_kbit_;
     params.analyse.b_mb_info = 1;

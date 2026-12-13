@@ -100,6 +100,27 @@ class ScriptedEncoder final : public relay::VideoEncoder {
   std::deque<relay::EncodeResult> ready_;
 };
 
+/** Fills an NV12 surface with scrolling high-contrast text bands to stress x264 rate control at 3K. */
+void fillScrollingText(const relay::EncoderPlanes& planes, int width, int height, int scroll_y) {
+  for (int y = 0; y < height; ++y) {
+    uint8_t* row = planes.data[0] + size_t(y) * size_t(planes.stride[0]);
+    const int source_y = y + scroll_y;
+    const bool text_band = (source_y % 32) >= 6 && (source_y % 32) < 22;
+    std::memset(row, 240, size_t(width));
+    if (!text_band) continue;
+    const int x0 = width / 5;
+    const int x1 = width * 3 / 4;
+    for (int x = x0; x < x1; ++x) {
+      const uint32_t cell = uint32_t((source_y / 32) * 997 + (x / 12) * 31);
+      const uint32_t hval = (cell * 2654435761u) ^ uint32_t((source_y % 32) * 131 + (x % 12) * 17);
+      if (x % 12 >= 2 && x % 12 <= 9 && ((hval >> 11) & 3) == 0 && (cell % 4) != 0) row[x] = 28;
+    }
+  }
+  for (int y = 0; y < height / 2; ++y) {
+    std::memset(planes.data[1] + size_t(y) * size_t(planes.stride[1]), 128, size_t(width));
+  }
+}
+
 relay::EncoderConfig baseConfig(const std::string& pref = "auto") {
   return {pref, 640, 360, 60, 8000000, true};
 }
@@ -339,6 +360,35 @@ int main() {
     const uint64_t avg_p = p_bytes / uint64_t(frames - 1);
     assert(idr_bytes >= 50'000);
     assert(avg_p >= 12'000);
+  }
+
+  {
+    EncoderController retina_ctrl;
+    EncoderConfig retina{"x264", 3424, 1830, 60, 8'000'000, true};
+    retina_ctrl.open(retina, {});
+    auto& enc = retina_ctrl.active();
+    unsigned keyframes = 0;
+    for (int f = 0; f < 45; ++f) {
+      fillScrollingText(enc.planes(), retina.width, retina.height, f * 45);
+      EncodeRequest req;
+      req.pts_us = int64_t(f + 1) * 16'667;
+      req.tag = uint64_t(f + 1);
+      req.force_idr = (f == 0 || f == 20 || f == 35);
+      req.bitrate_bps = f < 15 ? 8'000'000 : (f < 30 ? 2'700'000 : 1'000'000);
+      std::string err;
+      assert(enc.submit(req, err));
+      std::vector<EncodeResult> out;
+      assert(enc.poll(out, false) && out.size() == 1);
+      assert(out[0].status == EncodeStatus::encoded);
+      assert(out[0].annex_b.size() > 4);
+      assert(out[0].annex_b[0] == 0 && out[0].annex_b[1] == 0 && out[0].annex_b[2] == 0 &&
+             out[0].annex_b[3] == 1);
+      if (out[0].keyframe) {
+        assert(hasNalUnit(out[0].annex_b, 5));
+        ++keyframes;
+      }
+    }
+    assert(keyframes == 3);
   }
 
   std::puts("encoder state machine checks passed");

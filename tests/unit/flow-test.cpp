@@ -586,5 +586,85 @@ int main() {
     assert(blocked == 0 && captured >= 3 * fps - 2);
   }
 
+  FlowControl sparse;
+  for (uint32_t seq = 1; seq <= 36; ++seq) {
+    const uint64_t sent = 100000 + uint64_t(seq - 1) * 16667;
+    assert(sparse.enqueue(seq, 3000, sent, sent) && sparse.sent(seq, sent));
+    assert(sparse.ack(seq, sent + 10000));
+  }
+  assert(sparse.sample_app_limited);
+  assert(sparse.goodput_bps > 1400000 && sparse.goodput_bps < 1500000);
+  const uint64_t scroll = 100000 + 35 * 16667 + 10000;
+  for (uint32_t seq = 37; seq <= 56; ++seq) assert(sparse.enqueue(seq, 40000, scroll, scroll) && sparse.sent(seq, scroll));
+  sparse.update(scroll + 500000);
+  assert(sparse.target_bitrate == 6000000 && sparse.recovery_bitrate == 8000000);
+
+  FlowControl burst_link;
+  for (uint32_t seq = 1; seq <= 46; ++seq) {
+    const uint64_t sent = 100000 + uint64_t(seq - 1) * 16667;
+    assert(burst_link.enqueue(seq, 12500, sent, sent) && burst_link.sent(seq, sent));
+  }
+  for (uint32_t seq = 1; seq <= 40; ++seq) {
+    const uint64_t sent = 100000 + uint64_t(seq - 1) * 16667;
+    assert(burst_link.ack(seq, sent + 250000));
+  }
+  assert(!burst_link.sample_app_limited && burst_link.target_bitrate == 8000000);
+  assert(burst_link.goodput_bps > 5000000 && burst_link.goodput_bps < 6500000);
+  burst_link.update(1266680);
+  assert(burst_link.target_bitrate > 5300000 && burst_link.target_bitrate < 5500000);
+
+  FlowControl slow_link;
+  slow_link.configure(1000000, 8000000, 40000000, 60);
+  std::deque<std::pair<uint32_t, uint64_t>> slow_pending;
+  uint64_t slow_completion = 0, slow_cut = 0;
+  uint32_t slow_seq = 0;
+  for (uint64_t slow_now = 100000; slow_now <= 8000000 && !slow_cut; slow_now += 16667) {
+    while (!slow_pending.empty() && slow_pending.front().second <= slow_now) {
+      assert(slow_link.ack(slow_pending.front().first, slow_pending.front().second));
+      slow_pending.pop_front();
+    }
+    if (slow_link.target_bitrate < 8000000) { slow_cut = slow_link.target_bitrate; break; }
+    const size_t wire_bytes = size_t(slow_link.target_bitrate / 8 / 60);
+    slow_completion = std::max(slow_completion, slow_now) + uint64_t(wire_bytes) * 8000000 / 1500000;
+    assert(slow_link.enqueue(++slow_seq, wire_bytes, slow_now, slow_now) && slow_link.sent(slow_seq, slow_now));
+    slow_pending.emplace_back(slow_seq, slow_completion + 400000);
+  }
+  assert(!slow_link.sample_app_limited);
+  assert(slow_link.goodput_bps > 1400000 && slow_link.goodput_bps < 1700000);
+  assert(slow_cut > slow_link.min_bitrate && slow_cut < 1600000);
+
+  FlowControl recovering;
+  assert(recovering.enqueue(1, 100000, 1, 1) && recovering.enqueue(2, 100000, 1, 1));
+  assert(recovering.sent(1, 1) && recovering.sent(2, 1));
+  recovering.update(500001);
+  assert(recovering.target_bitrate == 6000000 && recovering.recovery_bitrate == 8000000);
+  assert(recovering.ack(1, 600001) && recovering.ack(2, 600002));
+  uint32_t recover_seq = 2;
+  uint64_t recovery_step = 0, recover_now = 600100;
+  for (; recover_now <= 6000000 && !recovery_step; recover_now += 16667) {
+    assert(recovering.enqueue(++recover_seq, 20000, recover_now, recover_now) && recovering.sent(recover_seq, recover_now));
+    assert(recovering.ack(recover_seq, recover_now + 10000));
+    if (recovering.target_bitrate > 6000000) recovery_step = recovering.target_bitrate;
+  }
+  assert(recovery_step >= 7400000 && recovery_step <= 8000000);
+  for (; recover_now <= 8000000 && recovering.target_bitrate < 8000000; recover_now += 16667) {
+    assert(recovering.enqueue(++recover_seq, 20000, recover_now, recover_now) && recovering.sent(recover_seq, recover_now));
+    assert(recovering.ack(recover_seq, recover_now + 10000));
+  }
+  assert(recovering.target_bitrate == 8000000 && recovering.recovery_bitrate == 0);
+
+  FlowControl sub_cadence;
+  sub_cadence.configure(1000000, 8000000, 40000000, 60);
+  uint32_t sub_seq = 0;
+  for (uint64_t now = 100000; now <= 4000000; now += 10000) {
+    if ((now - 100000) % 30000 == 0) {
+      assert(sub_cadence.enqueue(++sub_seq, 20000, now, now) && sub_cadence.sent(sub_seq, now));
+      assert(sub_cadence.ack(sub_seq, now + 5000));
+    } else {
+      sub_cadence.update(now);
+    }
+  }
+  assert(sub_cadence.target_bitrate > 8000000);
+
   std::cout << "flow policy checks passed\n";
 }

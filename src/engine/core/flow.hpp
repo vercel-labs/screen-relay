@@ -67,8 +67,13 @@ struct FlowControl {
   /** Smoothed send-to-acknowledgement time; reported by /metrics only. */
   double ack_rtt_us = 0;
   unsigned window = 1;
-  uint64_t sample_start_us = 0, sample_bytes = 0, sample_acks = 0, previous_sent_us = 0;
+  uint64_t sample_start_us = 0, sample_first_ack_us = 0, sample_last_ack_us = 0,
+      sample_bytes = 0, sample_acks = 0, previous_sent_us = 0;
+  /** Set when an acknowledgement arrives while the sender's queue was short, so the sample measures demand rather than the path. */
+  bool sample_app_limited = false;
   uint64_t last_decrease_us = 0, last_increase_us = 0;
+  /** Bitrate the first congestion cut fell from; probing climbs back to it before the ordinary headroom probe resumes. */
+  uint64_t recovery_bitrate = 0;
   /** Rate measured over the last busy sample; reported by /metrics, and caps a cut. */
   double goodput_bps = 0;
   unsigned frame_rate = 60;
@@ -205,9 +210,13 @@ struct FlowControl {
     // Sample continuous demand only: idle gaps and tiny updates are not capacity evidence.
     if (!transport_available) {
       if (previous_sent_us && frame.sent_us - previous_sent_us > 3 * frameIntervalUs()) {
-        sample_start_us = sample_bytes = sample_acks = 0;
+        sample_start_us = sample_first_ack_us = sample_last_ack_us = sample_bytes = sample_acks = 0;
+        sample_app_limited = false;
       }
+      if (frames.size() <= 1 || bytes < std::min<uint64_t>(target_bitrate / 80, 65536)) sample_app_limited = true;
       if (!sample_start_us) sample_start_us = frame.sent_us;
+      if (!sample_first_ack_us) sample_first_ack_us = now;
+      sample_last_ack_us = now;
       previous_sent_us = frame.sent_us;
       sample_bytes += frame.bytes; ++sample_acks;
     }
@@ -251,7 +260,9 @@ struct FlowControl {
     if (!transport_available) return;
     transport = {}; transport_available = false; delivery_rate_bps = last_transport_update_us = 0;
     delivery_samples.clear();
-    sample_start_us = sample_bytes = sample_acks = previous_sent_us = 0;
+    sample_start_us = sample_first_ack_us = sample_last_ack_us = sample_bytes = sample_acks = previous_sent_us = 0;
+    sample_app_limited = false;
+    recovery_bitrate = 0;
     goodput_bps = 0;
     updateWindow();
   }
@@ -291,23 +302,40 @@ struct FlowControl {
       network.forget(now, standingWindowUs());
     }
     const bool busy = sample_start_us && sample_acks >= 8 && sample_bytes >= 65536;
-    const uint64_t interval = sample_start_us ? now - std::min(now, sample_start_us) : 0;
-    if (busy && interval >= 500000) goodput_bps = double(sample_bytes) * 8000000.0 / interval;
+    const uint64_t send_span = sample_start_us
+        ? previous_sent_us - std::min(previous_sent_us, sample_start_us) + frameIntervalUs()
+        : 0;
+    const uint64_t ack_span = sample_first_ack_us
+        ? sample_last_ack_us - std::min(sample_last_ack_us, sample_first_ack_us) + frameIntervalUs()
+        : 0;
+    const uint64_t delivery_span = std::max(send_span, ack_span);
+    const uint64_t idle_span = sample_last_ack_us ? now - std::min(now, sample_last_ack_us) : 0;
+    if (busy && delivery_span >= 500000) goodput_bps = double(sample_bytes) * 8000000.0 / double(delivery_span);
     const Pressure state = networkPressure(now);
     if (frames.size() >= 2 && bytes >= std::min<uint64_t>(target_bitrate / 80, 65536) &&
         state >= Pressure::congested &&
         now - last_decrease_us >= 500000) {
       uint64_t next = target_bitrate * 3 / 4;
-      if (busy && interval >= 500000) next = std::min(next, uint64_t(goodput_bps * 0.9));
+      if (!sample_app_limited && busy && delivery_span >= 500000) next = std::min(next, uint64_t(goodput_bps * 0.9));
+      recovery_bitrate = recovery_bitrate ? std::min<uint64_t>(recovery_bitrate, target_bitrate) : target_bitrate;
       target_bitrate = std::max<uint64_t>(min_bitrate, next); last_decrease_us = now;
       last_increase_us = now;
-    } else if (busy && interval >= 1000000 && state == Pressure::clear &&
+    } else if (busy && delivery_span >= 1000000 && state == Pressure::clear &&
                now - last_increase_us >= 1000000 && now - last_decrease_us >= 2000000) {
       // CRF can emit far below its cap; prompt ACKs of sustained demand permit a probe.
-      target_bitrate = std::min<uint64_t>(max_bitrate, target_bitrate + target_bitrate / 10);
+      if (recovery_bitrate && target_bitrate < recovery_bitrate) {
+        const uint64_t step = std::max<uint64_t>(target_bitrate / 4, (recovery_bitrate - target_bitrate) / 2);
+        target_bitrate = std::min(recovery_bitrate, target_bitrate + step);
+        if (target_bitrate >= recovery_bitrate) recovery_bitrate = 0;
+      } else {
+        target_bitrate = std::min<uint64_t>(max_bitrate, target_bitrate + target_bitrate / 10);
+      }
       last_increase_us = now;
     }
-    if (interval >= 1000000) { sample_start_us = now; sample_bytes = sample_acks = 0; }
+    if (delivery_span >= 1000000 || idle_span >= 1000000) {
+      sample_start_us = sample_first_ack_us = sample_last_ack_us = sample_bytes = sample_acks = 0;
+      sample_app_limited = false;
+    }
   }
   void update(uint64_t now) {
     updateWindow();
