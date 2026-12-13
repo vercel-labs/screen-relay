@@ -366,7 +366,7 @@ bool Server::controlMessage() {
   const auto& b = control_received;
   Nsl1Header header;
   if (!parseNsl1Header(b.data(), b.size(), header) || header.flags || header.type != MessageType::input ||
-      b.size() != nsl1_header_size + 16 || !header.sequence || header.generation != control_generation || replies.size() >= 32) return false;
+      header.length != 16 || !header.sequence || header.generation != control_generation || replies.size() >= 32) return false;
   auto reply = std::make_shared<ControlReply>();
   reply->seq = header.sequence; reply->status = input->apply(inputEvent(b.data() + nsl1_header_size));
   replies.push_back(reply);
@@ -379,13 +379,13 @@ bool Server::streamMessage(ViewerSlot& slot) {
   Nsl1Header header;
   if (!parseNsl1Header(b.data(), b.size(), header)) return false;
   if (header.type == MessageType::ack) {
-    if (header.flags || (b.size() != nsl1_header_size && b.size() != nsl1_header_size + 4)) return false;
+    if (header.flags || (header.length && header.length != 4)) return false;
     const uint64_t wait = FlowControl::ackWaitUs(b.data() + nsl1_header_size, header.length);
     if (hub.acknowledge(slot.sub, header.generation, header.sequence, steadyMicros(), wait)) updateSlotFlow(slot);
     return true;
   }
   if (header.type == MessageType::input) {
-    if (b.size() != nsl1_header_size + 16 || header.sequence || header.flags || !hub.acceptsGeneration(slot.sub, header.generation)) return false;
+    if (header.length != 16 || header.sequence || header.flags || !hub.acceptsGeneration(slot.sub, header.generation)) return false;
     if (!ownsInput(slot.sub)) return true;
     const InputEvent event = inputEvent(b.data() + nsl1_header_size);
     if (input->apply(event) != InputStatus::invalid) return true;
@@ -406,7 +406,7 @@ bool Server::streamMessage(ViewerSlot& slot) {
     if (slot.sub->audio_format == AudioFormat::none) return false;
     if (!hub.acceptsGeneration(slot.sub, header.generation)) return false;
     if (header.generation != hub.generationFor(slot.sub)) return true;
-    if (b.size() != nsl1_header_size + 1 || header.sequence || header.flags) return false;
+    if (header.length != 1 || header.sequence || header.flags) return false;
     return trackMessage(slot, b[nsl1_header_size]);
   }
   return false;

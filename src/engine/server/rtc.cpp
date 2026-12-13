@@ -86,24 +86,26 @@ rtc::binary eventMessage(MessageType type, uint32_t generation, uint32_t sequenc
   return message;
 }
 
-/** Parses a message received on the events channel, requiring one type, no flags, and an exact payload length. */
-bool eventHeader(const rtc::binary& message, MessageType type, size_t payload, Nsl1Header& header) {
-  if (!parseNsl1Header(reinterpret_cast<const uint8_t*>(message.data()), message.size(), header)) return false;
-  return header.type == type && !header.flags && header.length == payload;
+/** Parses a message received on the events channel, requiring one type and no flags. */
+bool eventHeader(const rtc::binary& message, MessageType type, Nsl1Header& header) {
+  return parseNsl1Header(reinterpret_cast<const uint8_t*>(message.data()), message.size(), header) &&
+         header.type == type && !header.flags;
 }
 
 std::optional<RtcAck> parseAck(const rtc::binary& message) {
-  if (message.size() != nsl1_header_size && message.size() != nsl1_header_size + 4) return std::nullopt;
   Nsl1Header header;
-  const size_t payload = message.size() - nsl1_header_size;
-  if (!eventHeader(message, MessageType::ack, payload, header) || !header.sequence) return std::nullopt;
-  const uint32_t wait_us = payload ? u32(reinterpret_cast<const uint8_t*>(message.data()) + nsl1_header_size) : 0;
+  if (!eventHeader(message, MessageType::ack, header) || !header.sequence || (header.length && header.length != 4)) {
+    return std::nullopt;
+  }
+  const uint32_t wait_us = header.length ? u32(reinterpret_cast<const uint8_t*>(message.data()) + nsl1_header_size) : 0;
   return RtcAck{header.generation, header.sequence, wait_us};
 }
 
 std::optional<RtcSession::RtcTrackMask> parseTrackMask(const rtc::binary& message) {
   Nsl1Header header;
-  if (!eventHeader(message, MessageType::track_mask, 1, header) || header.sequence) return std::nullopt;
+  if (!eventHeader(message, MessageType::track_mask, header) || header.length != 1 || header.sequence) {
+    return std::nullopt;
+  }
   const uint8_t mask = std::to_integer<uint8_t>(message[nsl1_header_size]);
   const uint8_t known = track_video | track_audio | track_release_input;
   if (mask & ~known) return std::nullopt;
