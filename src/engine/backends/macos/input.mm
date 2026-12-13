@@ -22,8 +22,10 @@ namespace relay {
 namespace {
 /// Tap that receives every posted event.
 constexpr CGEventTapLocation eventTap = kCGHIDEventTap;
-/// Sign that turns a positive relay notch into a line step down or right; flip it if the VM scrolls backwards.
+/// Sign that turns a positive relay notch into a scroll down or right; flip it if the VM scrolls backwards.
 constexpr int scrollSign = -1;
+/// Pixels sent per wheel notch on macOS (10 CoreGraphics lines at the default 10 px/line scale).
+constexpr int pixelsPerNotch = 100;
 /// Points of cursor travel still counted as the same click position.
 constexpr double clickSlop = 5;
 /// Modifier flag a held key contributes to every posted event.
@@ -258,10 +260,10 @@ class MacInput final : public InputBackend {
     send(mouseEvent(type, position, button, count, state));
   }
   void applyScroll(unsigned axis, int notches, CGEventFlags state) {
-    const int32_t amount = scrollSign * notches;
+    const int32_t amount = scrollSign * notches * pixelsPerNotch;
     CGEventRef event = axis == 0
-        ? CGEventCreateScrollWheelEvent2(source, kCGScrollEventUnitLine, 1, amount, 0, 0)
-        : CGEventCreateScrollWheelEvent2(source, kCGScrollEventUnitLine, 2, 0, amount, 0);
+        ? CGEventCreateScrollWheelEvent2(source, kCGScrollEventUnitPixel, 1, amount, 0, 0)
+        : CGEventCreateScrollWheelEvent2(source, kCGScrollEventUnitPixel, 2, 0, amount, 0);
     send(withFlags(event, state));
   }
   void applyLocks(CGEventFlags state) {
