@@ -4,7 +4,7 @@ import { test } from 'node:test';
 import { createContext, runInContext } from 'node:vm';
 
 function viewer({ devicePixelRatio = 1, storage, decode = true, deferDecode = false, fetch = async () => ({ ok: false, status: 401 }), navigator, hash = '', rtc, audio } = {}) {
-  const listeners = {}, windowListeners = {}, elements = {}, sockets = [], trace = [], animationFrames = new Map(), timers = [], intervals = new Map();
+  const listeners = {}, windowListeners = {}, windowListenerOptions = {}, elements = {}, sockets = [], trace = [], animationFrames = new Map(), timers = [], intervals = new Map();
   const decodeQueue = [];
   let now = 0, nextAnimationFrame = 1, nextInterval = 1;
   const element = () => {
@@ -35,19 +35,21 @@ function viewer({ devicePixelRatio = 1, storage, decode = true, deferDecode = fa
   class Socket {
     static OPEN = 1;
     static CLOSING = 2;
-    constructor(url, protocols) { this.url = String(url); this.protocols = [...protocols]; this.readyState = Socket.OPEN; this.events = []; this.inputs = []; this.waits = []; this.masks = []; this.mic = []; sockets.push(this); }
+    constructor(url, protocols) { this.url = String(url); this.protocols = [...protocols]; this.readyState = Socket.OPEN; this.events = []; this.acks = []; this.inputs = []; this.waits = []; this.masks = []; this.mic = []; sockets.push(this); }
     send(data) {
       const offset = data instanceof ArrayBuffer ? 0 : data.byteOffset;
       const length = data instanceof ArrayBuffer ? data.byteLength : data.byteLength;
       const view = new DataView(data instanceof ArrayBuffer ? data : data.buffer, offset, length), type = view.getUint8(5);
       if (type === 2 && this.failAck === view.getUint32(12)) throw new Error('send failed');
       this.events.push([type, view.getUint32(12)]);
-      if (type === 2) { trace.push(['ack', view.getUint32(12)]); this.waits.push(length > 20 ? view.getUint32(20) : 0); }
+      if (type === 2) { trace.push(['ack', view.getUint32(12)]); this.waits.push(length > 20 ? view.getUint32(20) : 0); this.acks.push({ generation: view.getUint32(8), sequence: view.getUint32(12) }); }
       if (type === 11) this.masks.push(view.getUint8(20));
       if (type === 9) this.mic.push(length - 20);
       if (type === 3) {
         const event = view.getUint8(20);
-        this.inputs.push(event === 6 ? { event, axis: view.getUint16(22), delta: view.getInt32(24) } : { event, code: view.getUint16(22), modifiers: view.getUint16(34) });
+        this.inputs.push(event === 6 ? { event, axis: view.getUint16(22), delta: view.getInt32(24) }
+          : event === 3 ? { event, code: view.getUint16(22), modifiers: view.getUint16(34), x: view.getUint16(28), y: view.getUint16(30) }
+            : { event, code: view.getUint16(22), modifiers: view.getUint16(34) });
       }
     }
     close() { this.events.push('close'); this.readyState = Socket.CLOSING; }
@@ -71,7 +73,7 @@ function viewer({ devicePixelRatio = 1, storage, decode = true, deferDecode = fa
   };
   document.activeElement = document.body;
   const context = createContext({
-    document, window: { devicePixelRatio, VideoDecoder: Decoder, EncodedVideoChunk: true, addEventListener: (name, callback) => { windowListeners[name] = callback; } },
+    document, window: { devicePixelRatio, VideoDecoder: Decoder, EncodedVideoChunk: true, addEventListener: (name, callback, options) => { windowListeners[name] = callback; windowListenerOptions[name] = options; } },
     location: { protocol: 'http:', hostname: 'localhost', host: 'localhost', href: 'http://localhost/', hash, pathname: '/', search: '' },
     history: { replaceState() {} },
     URL, URLSearchParams, AbortSignal, AbortController, WebSocket: Socket, VideoDecoder: Decoder,
@@ -88,14 +90,16 @@ function viewer({ devicePixelRatio = 1, storage, decode = true, deferDecode = fa
     fetch, localStorage: storage, ...rtc?.globals, ...audio?.globals,
   });
   runInContext(readFileSync('dist/viewer/viewer.js', 'utf8'), context);
-  const frame = (seq, width = 1280, height = 720, payloadLength = 8, stamp = seq, generation = 1) => runInContext(`(() => {
-    const data = new ArrayBuffer(${32 + payloadLength}), view = new DataView(data);
+  const buildFrame = runInContext(`(seq, width, height, payloadLength, stamp, generation) => {
+    const data = new ArrayBuffer(32 + payloadLength), view = new DataView(data);
     view.setUint32(0, 0x4e534c31); view.setUint8(4, 1); view.setUint8(5, 1);
-    view.setUint16(6, ${seq === 1 ? 1 : 0}); view.setUint32(8, ${generation}); view.setUint32(12, ${seq});
-    view.setUint32(16, ${12 + payloadLength}); view.setUint16(20, ${width}); view.setUint16(22, ${height});
-    view.setBigUint64(24, ${stamp}n); new Uint8Array(data, 32).set([0, 0, 1, 103, 66, 0, 30, 0]);
-    relayViewer.socket.onmessage({ data });
-  })()`, context);
+    view.setUint16(6, seq === 1 ? 1 : 0); view.setUint32(8, generation); view.setUint32(12, seq);
+    view.setUint32(16, 12 + payloadLength); view.setUint16(20, width); view.setUint16(22, height);
+    view.setBigUint64(24, BigInt(stamp)); new Uint8Array(data, 32).set([0, 0, 1, 103, 66, 0, 30, 0]);
+    return data;
+  }`, context);
+  const deliver = runInContext('(data) => relayViewer.socket.onmessage({ data })', context);
+  const frame = (seq, width = 1280, height = 720, payloadLength = 8, stamp = seq, generation = 1) => deliver(buildFrame(seq, width, height, payloadLength, stamp, generation));
   const tick = (time) => {
     now = time;
     assert.equal(animationFrames.size, 1);
@@ -116,7 +120,7 @@ function viewer({ devicePixelRatio = 1, storage, decode = true, deferDecode = fa
     callback?.();
   };
   const timersAfter = (mark) => { const end = timers.length; for (let index = mark; index < end; index++) runTimer(index); };
-  return { context, document, listeners, windowListeners, sockets, trace, frame, tick, refresh, hudTick: async () => { for (const callback of [...intervals.values()]) await callback(); }, intervalCount: () => intervals.size, timerCount: () => timers.length, timersAfter, runTimer, setTime: (time) => { now = time; }, decodeAll: () => { while (decodeQueue.length) decodeQueue.shift()(); } };
+  return { context, document, listeners, windowListeners, windowListenerOptions, sockets, trace, frame, tick, refresh, hudTick: async () => { for (const callback of [...intervals.values()]) await callback(); }, intervalCount: () => intervals.size, timerCount: () => timers.length, timersAfter, runTimer, setTime: (time) => { now = time; }, decodeAll: () => { while (decodeQueue.length) decodeQueue.shift()(); }, decodeNext: () => decodeQueue.shift()?.() };
 }
 
 const traced = (app, type) => app.trace.filter((event) => event[0] === type).map((event) => event[1]);
@@ -417,6 +421,73 @@ test('line and page deltas from Firefox become notches', () => {
   assert.deepEqual(wheelSteps(app), [[0, 120], [0, 240]]);
 });
 
+test('a pointer move reuses the measured canvas box until a scroll or resize moves it', () => {
+  const app = viewer();
+  takeControl(app);
+  const canvas = app.document.querySelector('#screen'), stage = app.document.querySelector('#stage');
+  let measured = 0, left = 0, top = 0;
+  const box = canvas.getBoundingClientRect;
+  canvas.getBoundingClientRect = () => { measured++; const rect = box(); return { ...rect, left, top, right: left + rect.width, bottom: top + rect.height }; };
+  const writes = [];
+  canvas.style = new Proxy(canvas.style, { set(target, name, value) { writes.push([name, value]); target[name] = value; return true; } });
+  const move = (clientX, clientY) => canvas.handlers.pointermove({ clientX, clientY, pointerType: 'mouse' });
+  const moves = () => app.sockets.at(-1).inputs.filter(({ event }) => event === 3);
+
+  move(100, 200);
+  const afterFirst = measured;
+  for (let step = 1; step <= 9; step++) move(100 + step * 40, 200 + step * 20);
+  assert.ok(measured <= 1, `ten pointer moves measured the canvas box ${measured} times`);
+  assert.equal(measured, afterFirst);
+  assert.deepEqual(writes, []);
+  assert.equal(moves().length, 10);
+  assert.deepEqual([moves()[0].x, moves()[0].y], [Math.round(100 / 1279 * 65535), Math.round(200 / 719 * 65535)]);
+  assert.deepEqual([moves().at(-1).x, moves().at(-1).y], [Math.round(460 / 1279 * 65535), Math.round(380 / 719 * 65535)]);
+
+  assert.deepEqual({ ...app.windowListenerOptions.scroll }, { capture: true, passive: true });
+  assert.deepEqual({ ...app.windowListenerOptions.resize }, { passive: true });
+
+  measured = 0; left = -320; top = -180;
+  app.windowListeners.scroll({ target: stage });
+  assert.equal(measured, 1, 'a scroll inside the stage did not measure the moved canvas');
+  move(420, 300);
+  assert.equal(measured, 1);
+  assert.deepEqual([moves().at(-1).x, moves().at(-1).y], [Math.round(740 / 1279 * 65535), Math.round(480 / 719 * 65535)]);
+
+  measured = 0; left = -100; top = -50;
+  app.windowListeners.resize();
+  assert.equal(measured, 1, 'a window resize did not measure the moved canvas');
+  move(300, 150);
+  assert.equal(measured, 1);
+  assert.deepEqual([moves().at(-1).x, moves().at(-1).y], [Math.round(400 / 1279 * 65535), Math.round(200 / 719 * 65535)]);
+
+  measured = 0;
+  runInContext('relayViewer.setScale("actual")', app.context);
+  assert.equal(measured, 1);
+  move(10, 10);
+  assert.equal(measured, 1);
+});
+
+test('a canvas measured before layout is not cached as an empty box', () => {
+  const app = viewer();
+  takeControl(app);
+  const canvas = app.document.querySelector('#screen');
+  let measured = 0, width = 0, height = 0;
+  const box = canvas.getBoundingClientRect;
+  canvas.getBoundingClientRect = () => { measured++; const rect = box(); return { ...rect, right: width, bottom: height, width, height }; };
+  const move = (clientX, clientY) => canvas.handlers.pointermove({ clientX, clientY, pointerType: 'mouse' });
+  app.windowListeners.scroll({});
+  measured = 0;
+
+  move(10, 10);
+  move(20, 20);
+  assert.equal(measured, 2, 'an empty canvas box was cached');
+  width = 1280; height = 720;
+  move(30, 30);
+  assert.equal(measured, 3);
+  move(40, 40);
+  assert.equal(measured, 3, 'the measured canvas box was not reused');
+});
+
 test('a latched modifier stays down through a matching shortcut', () => {
   const app = viewer();
   takeControl(app);
@@ -649,6 +720,94 @@ test('every frame is acknowledged once and in order under stalls', () => {
   assert.ok(acked.length >= frames - 8);
   const closed = traced(app, 'close').slice(0, acked.length);
   assert.deepEqual(closed, [...closed].sort((a, b) => a - b));
+});
+
+/** Deterministic linear congruential generator, so a seed always replays the same interleaving. */
+function seededRandom(seed) {
+  let state = seed >>> 0;
+  return () => (state = (state * 1664525 + 1013904223) >>> 0) / 4294967296;
+}
+const PRESENTER_QUEUE_LIMIT = 16;
+
+test('F5: 100 seeded interleavings keep draws ordered and ACK every frame once per generation', () => {
+  let switches = 0, bursts = 0, frames = 0;
+  for (let seed = 1; seed <= 100; seed++) {
+    const random = seededRandom(seed);
+    const app = viewer({ deferDecode: true });
+    const ws = app.sockets[0], captured = new Map(), delivered = new Map(), ackedCount = new Map();
+    let generation = 1, sequence = 0, stamp = 1_000_000, now = 0, ackCursor = 0;
+    const current = () => delivered.get(generation) ?? [];
+    const arrive = (count) => {
+      for (let index = 0; index < count; index++) {
+        const cadence = 8 + Math.floor(random() * 25);
+        sequence++;
+        stamp += cadence * 1000;
+        if (random() < 0.8) now += cadence;
+        const list = delivered.get(generation) ?? [];
+        list.push(sequence);
+        delivered.set(generation, list);
+        captured.set(stamp, { generation, sequence });
+        app.setTime(now);
+        app.frame(sequence, 1280, 720, 8, stamp, generation);
+      }
+    };
+    const steps = 60 + Math.floor(random() * 120);
+    for (let step = 0; step < steps; step++) {
+      const roll = random();
+      if (roll < 0.34) arrive(1);
+      else if (roll < 0.44) arrive(13 + Math.floor(random() * 4));
+      else if (roll < 0.58) app.decodeNext();
+      else if (roll < 0.7) { now += 16; app.refresh(now); }
+      else if (roll < 0.78) now += 200 + Math.floor(random() * 400);
+      else if (roll < 0.86) { now += 4000 + Math.floor(random() * 4000); app.setTime(now); app.refresh(now); }
+      else if (roll < 0.93) { stamp += 2_000_000 + Math.floor(random() * 3_000_000); arrive(1); }
+      else { generation++; sequence = 0; }
+      while (ackCursor < ws.acks.length) {
+        const ack = ws.acks[ackCursor++];
+        ackedCount.set(ack.generation, (ackedCount.get(ack.generation) ?? 0) + 1);
+      }
+      const stats = app.context.window.nativeStats;
+      assert.equal(stats.decodeerrors, 0, `seed ${seed}: step ${step} reconnected`);
+      assert.equal(app.sockets.length, 1, `seed ${seed}: step ${step} opened another socket`);
+      assert.equal(ws.events.includes('close'), false, `seed ${seed}: step ${step} closed the stream`);
+      assert.ok(stats.outstanding < 360, `seed ${seed}: step ${step} held ${stats.outstanding} pending decodes`);
+      const queued = current().length - (ackedCount.get(generation) ?? 0) - stats.outstanding;
+      assert.ok(queued <= PRESENTER_QUEUE_LIMIT, `seed ${seed}: step ${step} queued ${queued} decoded frames`);
+      if (roll >= 0.34 && roll < 0.44) bursts++;
+      if (roll >= 0.93) switches++;
+    }
+    frames += [...delivered.values()].reduce((total, list) => total + list.length, 0);
+    app.decodeAll();
+    for (let index = 0; index < 30; index++) { now += 200; app.refresh(now); }
+
+    const drawn = app.trace.filter(([kind]) => kind === 'draw').map(([, value]) => captured.get(value));
+    const lastDrawn = new Map();
+    for (const frame of drawn) {
+      assert.ok(frame, `seed ${seed}: drew a frame that was never delivered`);
+      assert.ok(frame.sequence > (lastDrawn.get(frame.generation) ?? 0), `seed ${seed}: generation ${frame.generation} drew ${frame.sequence} after ${lastDrawn.get(frame.generation)}`);
+      lastDrawn.set(frame.generation, frame.sequence);
+    }
+    const seen = new Set(), ordered = new Map();
+    let newest = 0;
+    for (const ack of ws.acks) {
+      const key = `${ack.generation}:${ack.sequence}`;
+      assert.ok(!seen.has(key), `seed ${seed}: ACKed ${key} twice`);
+      seen.add(key);
+      assert.ok(ack.generation >= newest, `seed ${seed}: a stale ACK for generation ${ack.generation} followed generation ${newest}`);
+      newest = ack.generation;
+      assert.ok(ack.sequence > (ordered.get(ack.generation) ?? 0), `seed ${seed}: ACKed ${key} out of capture order`);
+      ordered.set(ack.generation, ack.sequence);
+      assert.ok(delivered.get(ack.generation)?.includes(ack.sequence), `seed ${seed}: ACKed ${key} which was never delivered`);
+    }
+    for (const [gen, sequences] of delivered) {
+      const actual = ws.acks.filter((ack) => ack.generation === gen).map(({ sequence: acked }) => acked);
+      assert.deepEqual(actual, sequences.slice(0, actual.length), `seed ${seed}: generation ${gen} ACKed out of capture order`);
+      if (gen === generation) assert.equal(actual.length, sequences.length, `seed ${seed}: generation ${gen} left ${sequences.length - actual.length} frames unACKed`);
+    }
+  }
+  assert.ok(switches >= 100, `only ${switches} generation changes crossed the corpus`);
+  assert.ok(bursts >= 100, `only ${bursts} bursts over 12 frames crossed the corpus`);
+  assert.ok(frames >= 10_000, `only ${frames} frames crossed the corpus`);
 });
 
 test('an oversampled 240 fps stream draws the latest due frame smoothly on both 60 Hz and 120 Hz displays', () => {
@@ -1673,7 +1832,7 @@ test('falling back from WebRTC waits for the session delete before opening the W
   assert.match(app.document.querySelector('#hud').textContent, /Stream Mbps: 0\.80/);
 });
 
-function fakeAudio({ opus = true, decodeThrows = false } = {}) {
+function fakeAudio({ opus = true, decodeThrows = false, workletFailures = 0 } = {}) {
   const nodes = [], contexts = [], decoders = [], encoders = [];
   class Param {
     constructor() { this.value = 0; }
@@ -1684,14 +1843,22 @@ function fakeAudio({ opus = true, decodeThrows = false } = {}) {
   class Context {
     constructor(options) {
       this.options = options; this.state = 'running'; this.currentTime = 0; this.sampleRate = 48000; this.destination = {};
-      this.audioWorklet = { addModule: async (url) => { this.module = url; } };
+      this.addModuleCalls = 0;
+      this.audioWorklet = {
+        addModule: async (url) => {
+          this.addModuleCalls++;
+          if (workletFailures > 0) { workletFailures--; throw new Error('the worklet module failed'); }
+          this.module = url;
+        },
+      };
       contexts.push(this);
     }
     createGain() { return { gain: new Param(), connect() {} }; }
     resume() { this.state = 'running'; return Promise.resolve(); }
+    close() { this.state = 'closed'; return Promise.resolve(); }
   }
   class WorkletNode {
-    constructor(context, name) { this.name = name; this.port = { messages: [], postMessage(message) { this.messages.push(message); }, onmessage: null }; nodes.push(this); }
+    constructor(context, name) { this.context = context; this.name = name; this.port = { messages: [], postMessage(message) { this.messages.push(message); }, onmessage: null }; nodes.push(this); }
     connect() {}
     disconnect() {}
   }
@@ -1797,6 +1964,32 @@ test('a tab playing desktop audio suspends video with a type 11 mask on hide and
   app.frame(1);
   assert.deepEqual(audioSnapshot(app).model.video, { state: 'active' });
   assert.equal(app.document.querySelector('#status').textContent, 'Live · you have control');
+});
+
+test('a worklet that failed to load recovers on a new generation instead of hanging in buffering', async () => {
+  const { app, media } = await audioViewer({ media: { workletFailures: 1 } });
+  const ws = app.sockets[0];
+  ws.onopen();
+  ws.onmessage({ data: audioState(app, AUDIO.output | AUDIO.background) });
+  await settle();
+  let snapshot = audioSnapshot(app);
+  assert.equal(snapshot.worklet, 'failed');
+  assert.deepEqual(snapshot.model.out, { state: 'failed', reason: 'the audio worklet did not load' });
+  assert.equal(app.document.querySelector('#audio-reason').textContent, 'Audio failed: the audio worklet did not load');
+  assert.equal(media.contexts.length, 1);
+  assert.equal(media.contexts[0].state, 'closed');
+
+  ws.onmessage({ data: audioState(app, AUDIO.output | AUDIO.background, 4) });
+  await settle();
+  snapshot = audioSnapshot(app);
+  assert.deepEqual(snapshot.model.out, { state: 'buffering' });
+  assert.equal(snapshot.worklet, 'ready');
+  assert.equal(media.contexts.length, 2);
+  assert.equal(media.contexts[1].state, 'running');
+  const playout = media.nodes.find((node) => node.name === 'relay-playout' && node.context === media.contexts[1]);
+  playout.port.onmessage({ data: { type: 'level', level: 'playing' } });
+  assert.deepEqual(audioSnapshot(app).model.out, { state: 'playing' });
+  assert.equal(app.document.querySelector('#audio-reason').textContent, '');
 });
 
 test('a hidden tab with desktop audio off on the host still closes the stream', async () => {

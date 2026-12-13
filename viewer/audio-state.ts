@@ -1,13 +1,13 @@
 export type Codec = 'opus' | 'pcm' | 'none';
-export type Page = 'loopback' | 'remote';
-export type InputRole = 'controlling' | 'viewing';
-export type Link = 'none' | 'ws' | 'rtc' | 'fallback';
-export type Permission = 'granted' | 'prompt' | 'denied';
-export type Autoplay = 'unknown' | 'allowed' | 'blocked';
-export type Override = 'host' | 'on' | 'off';
-export type BackgroundOverride = 'host' | 'continue' | 'pause';
-export type OutputChoice = 'auto' | 'on' | 'muted';
-export type HostAudio = {
+type Page = 'loopback' | 'remote';
+type InputRole = 'controlling' | 'viewing';
+type Link = 'none' | 'ws' | 'rtc' | 'fallback';
+type Permission = 'granted' | 'prompt' | 'denied';
+type Autoplay = 'unknown' | 'allowed' | 'blocked';
+type Override = 'host' | 'on' | 'off';
+type BackgroundOverride = 'host' | 'continue' | 'pause';
+type OutputChoice = 'auto' | 'on' | 'muted';
+type HostAudio = {
   generation: number; revision: number; output: boolean; microphone: boolean; micDemanded: boolean; loopbackMix: boolean;
   backgroundContinue: boolean; echoCancellation: boolean; noiseSuppression: boolean; autoGainControl: boolean;
 };
@@ -15,16 +15,16 @@ export type AudioSettings = {
   output: OutputChoice; volume: number; deviceId: string; mic: 'on' | 'muted' | 'blocked';
   background: BackgroundOverride; echoCancellation: Override; noiseSuppression: Override; autoGainControl: Override;
 };
-export type Unavailable = 'connecting' | 'unsupported' | 'host';
-export type AudioOutState =
+type Unavailable = 'connecting' | 'unsupported' | 'host';
+type AudioOutState =
   | { state: 'unavailable'; reason: Unavailable }
   | { state: 'off'; cause: 'user' | 'loopback' }
   | { state: 'locked' }
   | { state: 'buffering' }
   | { state: 'playing' }
   | { state: 'failed'; reason: string };
-export type MicLink = 'attached' | 'grace';
-export type MicState =
+type MicLink = 'attached' | 'grace';
+type MicState =
   | { state: 'unavailable'; reason: Unavailable }
   | { state: 'blocked'; by: 'user' | 'permission' }
   | { state: 'idle' }
@@ -33,7 +33,7 @@ export type MicState =
   | { state: 'live'; requestId: number; link: MicLink }
   | { state: 'muted'; requestId: number; link: MicLink }
   | { state: 'failed'; reason: string };
-export type VideoState = { state: 'active' } | { state: 'suspended'; input: 'released' | 'kept' } | { state: 'resuming' };
+type VideoState = { state: 'active' } | { state: 'suspended'; input: 'released' | 'kept' } | { state: 'resuming' };
 export type AudioModel = {
   codec: Codec; page: Page; input: InputRole; link: Link; permission: Permission; micAuthorized: boolean; autoplay: Autoplay;
   host: HostAudio | null; settings: AudioSettings; out: AudioOutState; mic: MicState; video: VideoState; nextRequestId: number;
@@ -72,7 +72,7 @@ export type AudioEffect =
   | { type: 'release-input' }
   | { type: 'teardown' }
   | { type: 'reconnect' };
-export type AudioView = {
+type AudioView = {
   output: { reason: string; controls: 'enabled' | 'disabled'; muted: 'muted' | 'unmuted'; pill: 'none' | 'unlock' | 'unmute' };
   mic: { label: string; reason: string; controls: 'enabled' | 'disabled'; indicator: 'none' | 'live' | 'muted'; pill: 'none' | 'allow' | 'retry';
     mute: 'mute' | 'unmute'; block: 'block' | 'unblock' };
