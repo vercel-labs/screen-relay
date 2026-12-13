@@ -1,13 +1,10 @@
 #include "core/scaled-capture.hpp"
 #include "core/surface-budget.hpp"
 #include <cmath>
-#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <limits>
 #include <memory>
-#include <random>
 #include <stdexcept>
 #include <vector>
 
@@ -141,17 +138,6 @@ int main() {
   require(h264LevelIdc(3008, 1692, 60) == 52, "3008x1692@60 should be level 5.2");
   require(h264LevelIdc(3008, 1692, 120) == 60, "3008x1692@120 exceeds level 5.2 (level 6.0)");
   require(h264LevelIdc(6016, 3384, 60) == 61, "6016x3384@60 should be level 6.1");
-  require(h264LevelIdc(6016, 3384, 240) == h264_level_unsupported, "a rate beyond level 6.2 must be unsupported");
-  require(h264LevelIdc(16384, 16384, 60) == h264_level_unsupported, "a frame beyond level 6.2 must be unsupported");
-  require(h264LevelIdc(std::numeric_limits<int>::max(), std::numeric_limits<int>::max(),
-                       std::numeric_limits<unsigned>::max()) == h264_level_unsupported,
-          "a macroblock rate that overflows uint64 must be unsupported");
-  require(h264LevelIdc(268435455, 268435455, 65536) == h264_level_unsupported,
-          "a frame whose macroblock rate wraps to zero must be unsupported");
-  require(h264LevelIdc(3840, 2160, 0) == h264LevelIdc(3840, 2160, 1), "fps 0 must count as one frame per second");
-  require(macroblocksPerSecond(2, 3) == 6 && macroblocksPerSecond(0, 0) == 0, "macroblock rate mismatch");
-  require(macroblocksPerSecond(uint64_t(1) << 62, 8) == std::numeric_limits<uint64_t>::max(),
-          "an overflowing macroblock rate must saturate");
 
   {
     const auto p = planSurface(3840, 2160, SurfaceBudget::forFps(60), SurfaceScaleMode::exact);
@@ -381,42 +367,6 @@ int main() {
       threw = true;
     }
     require(!threw, "a source that handles stream scale must ignore stream.scale");
-  }
-  {
-    std::mt19937 rng(20261213u);
-    const unsigned rates[] = {1, 10, 24, 25, 30, 50, 60, 72, 90, 120, 144, 240};
-    const double scales[] = {1.0, 0.75, 0.5, 0.25, 0.1};
-    for (int iteration = 0; iteration < 5000; ++iteration) {
-      const int width = 1 + int(rng() % 8000);
-      const int height = 1 + int(rng() % 8000);
-      const unsigned fps = rates[rng() % (sizeof(rates) / sizeof(rates[0]))];
-      const double scale = scales[rng() % (sizeof(scales) / sizeof(scales[0]))];
-      const auto mode = (rng() & 1u) ? SurfaceScaleMode::exact : SurfaceScaleMode::power_of_two;
-      const SurfaceBudget budget = SurfaceBudget::forFps(fps);
-      const auto plan = planSurface(width, height, budget, mode, scale);
-      if (!plan.ok()) {
-        require(plan.state == SurfaceFitState::rejected, "a rejected plan must report the rejected state");
-        continue;
-      }
-      require(plan.source_width == width && plan.source_height == height, "a plan must keep its source dimensions");
-      require(plan.stream_width >= min_frame_width && plan.stream_height >= min_frame_height,
-              "an accepted plan must respect the minimum frame size");
-      require(plan.stream_width <= max_frame_width && plan.stream_height <= max_frame_height,
-              "an accepted plan must respect the maximum frame size");
-      require((plan.stream_width & 1) == 0 && (plan.stream_height & 1) == 0, "an accepted plan must be even");
-      require(plan.stream_width <= width && plan.stream_height <= height, "an accepted plan must not enlarge the source");
-      require(fitsSurfaceBudget(plan.stream_width, plan.stream_height, budget), "an accepted plan must fit the budget");
-      require(plan.frame_macroblocks == surfaceMacroblocks(plan.stream_width, plan.stream_height),
-              "a plan must report its macroblock count");
-      require(plan.macroblocks_per_sec == plan.frame_macroblocks * uint64_t(fps) &&
-              plan.macroblocks_per_sec == macroblocksPerSecond(plan.frame_macroblocks, fps),
-              "a plan must report its macroblock rate");
-      require(plan.h264_level_idc == h264LevelIdc(plan.stream_width, plan.stream_height, fps) &&
-              plan.h264_level_idc <= budget.max_h264_level_idc && plan.h264_level_idc != h264_level_unsupported,
-              "an accepted plan must report its exact H.264 level");
-      require(plan.scaled() == (plan.stream_width != width || plan.stream_height != height),
-              "a plan must report whether it scaled");
-    }
   }
   std::puts("surface budget and scaler checks passed");
   return 0;

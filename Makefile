@@ -68,9 +68,7 @@ ENCODER_PLATFORM_SRCS = $(if $(HAS_MACOS),src/engine/backends/macos/vt_encoder.m
 ENCODER_PLATFORM_FLAGS = $(if $(HAS_MACOS),$(BACKEND_FLAGS_macos) -fobjc-arc) $(if $(filter windows,$(BACKENDS)),$(BACKEND_FLAGS_windows))
 ENCODER_PLATFORM_LIBS = $(if $(HAS_MACOS),-framework VideoToolbox -framework CoreMedia -framework CoreVideo -framework CoreFoundation)
 BACKEND_SRCS = $(filter-out $(if $(AUDIO_ENABLED),,$(AUDIO_SRCS)),$(foreach dir,$(BACKEND_DIRS),$(wildcard src/engine/backends/$(dir)/*.cpp src/engine/backends/$(dir)/*.mm)) $(if $(filter x11 wayland,$(BACKENDS)),src/engine/backends/linux/audio.cpp))
-BACKEND_OBJCXXFLAGS = $(if $(filter %.mm,$(BACKEND_SRCS)),-fobjc-arc)
 ENGINE_SRCS = $(CORE_SRCS) $(wildcard src/engine/server/*.cpp) $(BACKEND_SRCS)
-HEADERS = $(wildcard src/engine/*/*.hpp src/engine/backends/linux/*.hpp) $(foreach dir,$(BACKEND_DIRS),$(wildcard src/engine/backends/$(dir)/*.hpp))
 
 OBJDIR = build/obj
 TEST_OBJDIR = build/test-obj
@@ -79,7 +77,6 @@ BACKEND_OBJS = $(patsubst %.cpp,$(OBJDIR)/%.o,$(patsubst %.mm,$(OBJDIR)/%.o,$(BA
 ENCODER_PLATFORM_OBJS = $(patsubst %.mm,$(OBJDIR)/%.o,$(ENCODER_PLATFORM_SRCS))
 ENGINE_OBJS = $(patsubst %.cpp,$(OBJDIR)/%.o,$(patsubst %.mm,$(OBJDIR)/%.o,$(ENGINE_SRCS)))
 AUDIO_TEST_SRCS = $(if $(AUDIO_ENABLED),src/engine/backends/windows/mix-converter.cpp)
-AUDIO_TEST_HEADERS = src/engine/backends/linux/audio.hpp src/engine/backends/macos/audio-sink.hpp $(AUDIO_TEST_SRCS:.cpp=.hpp)
 AUDIO_TEST_OBJS = $(patsubst %.cpp,$(TEST_OBJDIR)/%.o,$(AUDIO_TEST_SRCS))
 AUDIO_TEST_PKGS = $(if $(AUDIO_ENABLED),libswresample)
 BACKEND_TEST_PKGS = $(CODEC_PKGS) libavcodec libavutil libswscale $(AUDIO_TEST_PKGS)
@@ -89,7 +86,7 @@ SERVER_TEST_SRCS = src/engine/server/clipboard.cpp src/engine/server/config.cpp 
 SERVER_TEST_OBJS = $(patsubst %.cpp,$(OBJDIR)/%.o,$(SERVER_TEST_SRCS))
 TEST_SRCS = tests/unit/encoder-state-test.cpp tests/unit/stream-hub-test.cpp tests/unit/audio-hub-test.cpp tests/unit/backend-source-test.cpp tests/unit/server-test.cpp
 TEST_OBJS = $(patsubst tests/%.cpp,$(TEST_OBJDIR)/%.o,$(TEST_SRCS))
-OBJECT_DEPS = $(sort $(ENGINE_OBJS) $(AUDIO_TEST_OBJS) $(SERVER_TEST_OBJS) $(TEST_OBJS))
+OBJECT_DEPS = $(sort $(ENGINE_OBJS) $(AUDIO_TEST_OBJS) $(TEST_OBJS))
 
 WAYLAND_PROTOCOLS = wlr-data-control-unstable-v1 wlr-screencopy-unstable-v1 wlr-virtual-pointer-unstable-v1 virtual-keyboard-unstable-v1
 .PHONY: all deps install test test-color test-flow test-capture-bucket test-cpu-budget test-capture-errors test-capture-telemetry test-recovery-policy test-surface-budget test-image-crop test-screenshot-query test-clip-id test-clip-request test-virtual-display-spec test-png-fit test-input test-encoder-state test-stream-hub test-audio-hub test-backend test-server test-keymap test-android test-macos-keys clean FORCE
@@ -149,9 +146,7 @@ $(TEST_OBJDIR)/%.o: tests/%.cpp build/options
 	@mkdir -p $(dir $@)
 	$(CXX) $(CPPFLAGS) -Itests/unit $(CXXFLAGS) -MMD -MP -c $< -o $@
 
-$(TEST_OBJDIR)/unit/backend-source-test.o: tests/unit/backend-source-test.cpp build/options
-	@mkdir -p $(dir $@)
-	$(CXX) $(CPPFLAGS) $(BACKEND_TEST_CFLAGS) -Itests/unit $(CXXFLAGS) -MMD -MP -c $< -o $@
+$(TEST_OBJDIR)/unit/backend-source-test.o: CXXFLAGS += $(BACKEND_TEST_CFLAGS)
 
 $(TEST_OBJDIR)/src/engine/backends/windows/mix-converter.o: src/engine/backends/windows/mix-converter.cpp build/options
 	@mkdir -p $(dir $@)
@@ -294,8 +289,8 @@ build/test-viewer/viewer.js:
 	: > build/test-viewer/index.html
 	: > build/test-viewer/viewer.js
 
-build/server-test: $(TEST_OBJDIR)/unit/server-test.o $(SERVER_TEST_OBJS) $(CORE_OBJS) $(sort $(BACKEND_OBJS) $(ENCODER_PLATFORM_OBJS)) $(WAYLAND_PROTOCOL_OBJECTS) build/test-viewer/viewer.js
-	$(CXX) $(CXXFLAGS) $(PLATFORM_LDFLAGS) $(TEST_OBJDIR)/unit/server-test.o $(SERVER_TEST_OBJS) $(CORE_OBJS) $(sort $(BACKEND_OBJS) $(ENCODER_PLATFORM_OBJS)) $(WAYLAND_PROTOCOL_OBJECTS) -o $@ $(shell pkg-config --libs $(BACKEND_PKGS) $(PLATFORM_PKGS) libwebsockets) $(BACKEND_LIBS) $(RTC_LDLIBS) $(CODEC_LDLIBS) $(ENCODER_PLATFORM_LIBS)
+build/server-test: $(TEST_OBJDIR)/unit/server-test.o $(SERVER_TEST_OBJS) $(CORE_OBJS) $(BACKEND_OBJS) $(WAYLAND_PROTOCOL_OBJECTS) build/test-viewer/viewer.js
+	$(CXX) $(CXXFLAGS) $(PLATFORM_LDFLAGS) $(filter %.o,$^) -o $@ $(shell pkg-config --libs $(BACKEND_PKGS) $(PLATFORM_PKGS) libwebsockets) $(BACKEND_LIBS) $(RTC_LDLIBS) $(CODEC_LDLIBS) $(ENCODER_PLATFORM_LIBS)
 
 test-server: build/server-test
 	./build/server-test
