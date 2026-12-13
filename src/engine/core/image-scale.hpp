@@ -57,13 +57,11 @@ inline uint16_t averageAdd(uint32_t count) {
 template <typename T>
 struct RowCache {
   std::vector<T> cells;
-  int stride = 0;
   int first = 0;
   int count = 0;
 
   /** Sections the cache for one destination row of row_stride values and invalidates its contents. */
   T* reset(int row_stride, int capacity_rows) {
-    stride = row_stride;
     first = 0;
     count = 0;
     const size_t needed = size_t(row_stride) * size_t(capacity_rows);
@@ -93,7 +91,6 @@ struct RgbaScaleTable {
 
   /** Fixed-point divide coefficients for one vertical span, one entry per destination channel value. */
   struct SpanCoeffs {
-    int span = 0;
     std::vector<uint16_t> mul;
     std::vector<uint16_t> add;
   };
@@ -177,7 +174,6 @@ struct RgbaScaleTable {
         slot = int(coeffs.size());
         slots[size_t(span)] = slot;
         coeffs.push_back(SpanCoeffs{});
-        coeffs.back().span = span;
         coeffs.back().mul.resize(size_t(dw) * 4u);
         coeffs.back().add.resize(size_t(dw) * 4u);
         for (int dx = 0; dx < dw; ++dx) {
@@ -197,67 +193,13 @@ struct RgbaScaleTable {
 
 namespace detail {
 
-/** Sums a run of destination columns sharing one source span, widening each channel to 16 bits. */
-template <int Span>
-inline void horizontalSpan16(const uint8_t* row, const int* columns, uint16_t* out, int count) {
+/** Sums a run of destination columns sharing one source span, widening each channel to the accumulator width. */
+template <typename Acc, int Span>
+inline void horizontalSpan(const uint8_t* row, const int* columns, Acc* out, int count) {
   static_assert(Span >= 1 && Span <= 4, "specialized spans cover up to 4 source pixels");
   for (int i = 0; i < count; ++i) {
     const uint8_t* p = row + size_t(columns[i]) * 4u;
-    uint16_t values[4] = {p[0], p[1], p[2], p[3]};
-    for (int j = 1; j < Span; ++j) {
-      const uint8_t* q = p + size_t(j) * 4u;
-      values[0] = uint16_t(values[0] + q[0]);
-      values[1] = uint16_t(values[1] + q[1]);
-      values[2] = uint16_t(values[2] + q[2]);
-      values[3] = uint16_t(values[3] + q[3]);
-    }
-    std::memcpy(out + size_t(i) * 4u, values, sizeof values);
-  }
-}
-
-/** Sums destination columns with arbitrary source spans, widening each channel to 16 bits. */
-inline void horizontalAny16(const uint8_t* row, const int* x0, const int* x1, int first, int count, uint16_t* out) {
-  for (int i = 0; i < count; ++i) {
-    const int dx = first + i;
-    const uint8_t* p = row + size_t(x0[dx]) * 4u;
-    const uint8_t* stop = row + size_t(x1[dx]) * 4u;
-    uint16_t values[4] = {0, 0, 0, 0};
-    for (; p < stop; p += 4) {
-      values[0] = uint16_t(values[0] + p[0]);
-      values[1] = uint16_t(values[1] + p[1]);
-      values[2] = uint16_t(values[2] + p[2]);
-      values[3] = uint16_t(values[3] + p[3]);
-    }
-    std::memcpy(out + size_t(i) * 4u, values, sizeof values);
-  }
-}
-
-/** Sums one source row into 16-bit channel sums for the destination columns in [dx0, dx1). */
-inline void horizontalRow16(const uint8_t* row, const RgbaScaleTable& table, int dx0, int dx1, uint16_t* out) {
-  int dx = dx0;
-  while (dx < dx1) {
-    const int span = table.x_span[size_t(dx)];
-    int end = dx + 1;
-    while (end < dx1 && table.x_span[size_t(end)] == span) ++end;
-    uint16_t* target = out + size_t(dx - dx0) * 4u;
-    switch (span) {
-      case 1: horizontalSpan16<1>(row, table.x0.data() + dx, target, end - dx); break;
-      case 2: horizontalSpan16<2>(row, table.x0.data() + dx, target, end - dx); break;
-      case 3: horizontalSpan16<3>(row, table.x0.data() + dx, target, end - dx); break;
-      case 4: horizontalSpan16<4>(row, table.x0.data() + dx, target, end - dx); break;
-      default: horizontalAny16(row, table.x0.data(), table.x1.data(), dx, end - dx, target); break;
-    }
-    dx = end;
-  }
-}
-
-/** Sums a run of destination columns sharing one source span into 64-bit channel sums. */
-template <int Span>
-inline void horizontalSpan64(const uint8_t* row, const int* columns, uint64_t* out, int count) {
-  static_assert(Span >= 1 && Span <= 4, "specialized spans cover up to 4 source pixels");
-  for (int i = 0; i < count; ++i) {
-    const uint8_t* p = row + size_t(columns[i]) * 4u;
-    uint64_t values[4] = {p[0], p[1], p[2], p[3]};
+    Acc values[4] = {p[0], p[1], p[2], p[3]};
     for (int j = 1; j < Span; ++j) {
       const uint8_t* q = p + size_t(j) * 4u;
       values[0] += q[0];
@@ -269,13 +211,14 @@ inline void horizontalSpan64(const uint8_t* row, const int* columns, uint64_t* o
   }
 }
 
-/** Sums destination columns with arbitrary source spans into 64-bit channel sums. */
-inline void horizontalAny64(const uint8_t* row, const int* x0, const int* x1, int first, int count, uint64_t* out) {
+/** Sums destination columns with arbitrary source spans into channel sums of the accumulator width. */
+template <typename Acc>
+inline void horizontalAny(const uint8_t* row, const int* x0, const int* x1, int first, int count, Acc* out) {
   for (int i = 0; i < count; ++i) {
     const int dx = first + i;
     const uint8_t* p = row + size_t(x0[dx]) * 4u;
     const uint8_t* stop = row + size_t(x1[dx]) * 4u;
-    uint64_t values[4] = {0, 0, 0, 0};
+    Acc values[4] = {0, 0, 0, 0};
     for (; p < stop; p += 4) {
       values[0] += p[0];
       values[1] += p[1];
@@ -286,20 +229,21 @@ inline void horizontalAny64(const uint8_t* row, const int* x0, const int* x1, in
   }
 }
 
-/** Sums one source row into 64-bit channel sums for the destination columns in [dx0, dx1). */
-inline void horizontalRow64(const uint8_t* row, const RgbaScaleTable& table, int dx0, int dx1, uint64_t* out) {
+/** Sums one source row into channel sums for the destination columns in [dx0, dx1). */
+template <typename Acc>
+inline void horizontalRow(const uint8_t* row, const RgbaScaleTable& table, int dx0, int dx1, Acc* out) {
   int dx = dx0;
   while (dx < dx1) {
     const int span = table.x_span[size_t(dx)];
     int end = dx + 1;
     while (end < dx1 && table.x_span[size_t(end)] == span) ++end;
-    uint64_t* target = out + size_t(dx - dx0) * 4u;
+    Acc* target = out + size_t(dx - dx0) * 4u;
     switch (span) {
-      case 1: horizontalSpan64<1>(row, table.x0.data() + dx, target, end - dx); break;
-      case 2: horizontalSpan64<2>(row, table.x0.data() + dx, target, end - dx); break;
-      case 3: horizontalSpan64<3>(row, table.x0.data() + dx, target, end - dx); break;
-      case 4: horizontalSpan64<4>(row, table.x0.data() + dx, target, end - dx); break;
-      default: horizontalAny64(row, table.x0.data(), table.x1.data(), dx, end - dx, target); break;
+      case 1: horizontalSpan<Acc, 1>(row, table.x0.data() + dx, target, end - dx); break;
+      case 2: horizontalSpan<Acc, 2>(row, table.x0.data() + dx, target, end - dx); break;
+      case 3: horizontalSpan<Acc, 3>(row, table.x0.data() + dx, target, end - dx); break;
+      case 4: horizontalSpan<Acc, 4>(row, table.x0.data() + dx, target, end - dx); break;
+      default: horizontalAny<Acc>(row, table.x0.data(), table.x1.data(), dx, end - dx, target); break;
     }
     dx = end;
   }
@@ -414,8 +358,8 @@ inline void scaleSmallRect(const uint8_t* src, int src_stride, const RgbaScaleTa
       }
     }
     for (int sy = sy0 + cached; sy < sy1; ++sy) {
-      horizontalRow16(src + size_t(sy) * size_t(src_stride), table, dx0, dx1,
-                      rows + size_t(sy - sy0) * size_t(row_values));
+      horizontalRow<uint16_t>(src + size_t(sy) * size_t(src_stride), table, dx0, dx1,
+                              rows + size_t(sy - sy0) * size_t(row_values));
     }
     cache.first = sy0;
     cache.count = sy1 - sy0;
@@ -450,8 +394,8 @@ inline void scaleLargeRect(const uint8_t* src, int src_stride, const RgbaScaleTa
       }
     }
     for (int sy = sy0 + cached; sy < sy1; ++sy) {
-      horizontalRow64(src + size_t(sy) * size_t(src_stride), table, dx0, dx1,
-                      rows + size_t(sy - sy0) * size_t(row_values));
+      horizontalRow<uint64_t>(src + size_t(sy) * size_t(src_stride), table, dx0, dx1,
+                              rows + size_t(sy - sy0) * size_t(row_values));
     }
     cache.first = sy0;
     cache.count = span;
