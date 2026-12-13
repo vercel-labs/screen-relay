@@ -52,6 +52,8 @@ class CaptureSource {
   virtual WaitHandle fd() const = 0;
   /** Pixel size of every full frame this source captures. */
   virtual std::pair<int, int> dimensions() const = 0;
+  /** True when the captured surface already reflects the requested stream scale, so callers must not scale again. */
+  virtual bool handlesStreamScale() const { return false; }
   virtual bool drainDamage() = 0;
   virtual PixelFormat pixelFormat() const = 0;
   virtual FrameView capture() = 0;

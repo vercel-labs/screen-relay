@@ -111,6 +111,7 @@ export async function cmdUp(args: Args): Promise<number> {
       bitrateMin: Number(args.bitrateMin),
       bitrateStart: Number(args.bitrateStart),
       bitrateMax: Number(args.bitrateMax),
+      streamScale: Number(args.streamScale),
       keyboardLayout: String(args.keyboardLayout ?? 'us'),
     }, directory);
     session.save();

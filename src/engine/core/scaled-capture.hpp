@@ -4,6 +4,7 @@
 #include "image-scale.hpp"
 #include "surface-budget.hpp"
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
 #include <memory>
 #include <optional>
@@ -29,6 +30,7 @@ class ScaledCaptureSource final : public CaptureSource {
 
   WaitHandle fd() const override { return inner_->fd(); }
   std::pair<int, int> dimensions() const override { return {dst_width_, dst_height_}; }
+  bool handlesStreamScale() const override { return true; }
   bool drainDamage() override { return inner_->drainDamage(); }
   PixelFormat pixelFormat() const override { return format_; }
   bool cursorSupported() const override { return inner_->cursorSupported(); }
@@ -166,19 +168,17 @@ class ScaledCaptureSource final : public CaptureSource {
   std::optional<std::vector<DamageRect>> report_;
 };
 
-/** Wraps source with ScaledCaptureSource only when its dimensions exceed the H.264 Level 5.2 budget for fps. */
-inline std::unique_ptr<CaptureSource> fitCaptureSourceToBudget(std::unique_ptr<CaptureSource> source,
-                                                               unsigned fps, SurfacePlan* out_plan = nullptr) {
+/** Wraps source in ScaledCaptureSource when it must scale, honoring stream_scale unless the source already handles it. */
+inline std::unique_ptr<CaptureSource> fitCaptureSourceToBudget(std::unique_ptr<CaptureSource> source, unsigned fps,
+                                                               double stream_scale = 1.0,
+                                                               SurfacePlan* out_plan = nullptr) {
   if (!source) throw std::runtime_error("capture source unavailable");
   const auto dims = source->dimensions();
   const SurfaceBudget budget = SurfaceBudget::forFps(fps);
-  const SurfacePlan plan = planSurface(dims.first, dims.second, budget, SurfaceScaleMode::exact);
+  const double effective_scale = source->handlesStreamScale() ? 1.0 : stream_scale;
+  const SurfacePlan plan = planSurface(dims.first, dims.second, budget, SurfaceScaleMode::exact, effective_scale);
   if (out_plan) *out_plan = plan;
-  if (!plan.ok()) {
-    throw std::runtime_error("Unsupported root size " + std::to_string(dims.first) + "x" +
-                             std::to_string(dims.second) + " for H.264 level 5.2 at " +
-                             std::to_string(budget.fps) + " fps");
-  }
+  if (!plan.ok()) throw std::runtime_error(surfacePlanError(dims.first, dims.second, budget.fps, effective_scale));
   if (!plan.scaled()) return source;
   return std::make_unique<ScaledCaptureSource>(std::move(source), plan);
 }

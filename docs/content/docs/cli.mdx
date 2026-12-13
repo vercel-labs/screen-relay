@@ -46,7 +46,7 @@ screen-relay up -d --name demo --port 8084
 | `--timeout S` | Engine and desktop readiness timeout in seconds. Default `30`; must be positive. |
 | `--yes`, `-y` | Install missing packages without asking. Required when there is no terminal. |
 
-- Default display: 1280x720 at 60 fps. `stream.fps` accepts 10 to 240.
+- Default display: 1280x720 at 60 fps. `stream.fps` accepts 10 to 240. `stream.scale` accepts `0.1` to `1`, the fraction of the display's native pixels to stream, and reads from `SCREEN_RELAY_STREAM_SCALE`.
 - On macOS, screen-relay attaches to the existing display and ignores `display.resolution`. It does not stop an attached display.
 - On Windows, screen-relay attaches to the signed-in user's desktop and ignores `display.resolution` with a warning. Run `up` in a terminal on that desktop. Over SSH or from a service session, `up` fails. The viewer link always carries a token.
 - The `--no-` forms turn off a microphone processing default. `SCREEN_RELAY_AUDIO_ECHO_CANCELLATION`, `SCREEN_RELAY_AUDIO_NOISE_SUPPRESSION`, and `SCREEN_RELAY_AUDIO_AUTO_GAIN_CONTROL` take `true` or `false`. See [Audio](/docs/configuration#audio) for the config keys and defaults.

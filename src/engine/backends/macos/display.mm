@@ -18,6 +18,7 @@ namespace {
 std::mutex displayMutex;
 std::string chosen;
 unsigned target_fps = 60;
+double target_scale = 1.0;
 // The display the user consented to share. Pinned on the first lookup so a change of the main display
 // cannot silently move sharing onto a different physical display.
 bool pinned = false;
@@ -53,12 +54,9 @@ Display findDisplay() {
         height = int(CGDisplayModeGetPixelHeight(mode));
         CGDisplayModeRelease(mode);
       }
-      const SurfacePlan plan = planSurface(width, height, SurfaceBudget::forFps(target_fps), SurfaceScaleMode::exact);
-      if (!plan.ok()) {
-        throw std::runtime_error("Unsupported display size " + std::to_string(width) + "x" +
-                                 std::to_string(height) + " for H.264 level 5.2 at " +
-                                 std::to_string(target_fps) + " fps");
-      }
+      const SurfacePlan plan =
+          planSurface(width, height, SurfaceBudget::forFps(target_fps), SurfaceScaleMode::exact, target_scale);
+      if (!plan.ok()) throw std::runtime_error(surfacePlanError(width, height, target_fps, target_scale));
       if (!pinned) {
         pinned = true;
         pinned_id = id;
@@ -87,6 +85,7 @@ bool initializeNativeBackend(NativeOptions& options) {
     std::lock_guard<std::mutex> lock(displayMutex);
     chosen = options.output;
     target_fps = options.fps ? options.fps : 60u;
+    target_scale = options.stream_scale;
   }
   const bool screen = CGPreflightScreenCaptureAccess();
   const bool input = CGPreflightPostEventAccess();

@@ -4,6 +4,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
+#include <string>
 
 namespace relay {
 
@@ -13,6 +15,7 @@ enum class SurfaceFitState : uint8_t {
   clamped_even,
   scaled_axis_limit,
   scaled_level_budget,
+  scaled_requested,
   rejected,
 };
 
@@ -23,6 +26,7 @@ inline const char* surfaceFitStateName(SurfaceFitState state) {
     case SurfaceFitState::clamped_even: return "clamped_even";
     case SurfaceFitState::scaled_axis_limit: return "scaled_axis_limit";
     case SurfaceFitState::scaled_level_budget: return "scaled_level_budget";
+    case SurfaceFitState::scaled_requested: return "scaled_requested";
     case SurfaceFitState::rejected: return "rejected";
   }
   return "unknown";
@@ -128,9 +132,9 @@ inline constexpr bool fitsSurfaceBudget(int width, int height, const SurfaceBudg
   return h264LevelIdc(width, height, safe_fps) <= budget.max_h264_level_idc;
 }
 
-/** Plans even stream dimensions that fit budget using exact aspect-preserving scaling or power-of-two shifts. */
+/** Plans even stream dimensions that fit budget, honoring an optional requested stream scale below 1. */
 inline SurfacePlan planSurface(int source_width, int source_height, const SurfaceBudget& budget,
-                               SurfaceScaleMode mode = SurfaceScaleMode::exact) {
+                               SurfaceScaleMode mode = SurfaceScaleMode::exact, double scale = 1.0) {
   SurfacePlan plan;
   plan.source_width = source_width;
   plan.source_height = source_height;
@@ -140,6 +144,7 @@ inline SurfacePlan planSurface(int source_width, int source_height, const Surfac
   const unsigned safe_fps = budget.fps ? budget.fps : 60u;
   const int even_w = source_width & ~1;
   const int even_h = source_height & ~1;
+  const double requested = (std::isfinite(scale) && scale > 0.0 && scale < 1.0) ? scale : 1.0;
 
   auto finalize = [&](SurfaceFitState state, int w, int h, unsigned shift) {
     plan.state = state;
@@ -152,7 +157,8 @@ inline SurfacePlan planSurface(int source_width, int source_height, const Surfac
     return plan;
   };
 
-  if (fitsSurfaceBudget(even_w, even_h, budget)) {
+  const bool native_fits = fitsSurfaceBudget(even_w, even_h, budget);
+  if (requested == 1.0 && native_fits) {
     const SurfaceFitState state = (even_w == source_width && even_h == source_height)
         ? SurfaceFitState::native
         : SurfaceFitState::clamped_even;
@@ -164,12 +170,14 @@ inline SurfacePlan planSurface(int source_width, int source_height, const Surfac
   const bool level_exceeded = even_mb > budget.max_macroblocks ||
                               even_mbps > budget.max_macroblocks_per_sec ||
                               h264LevelIdc(even_w, even_h, safe_fps) > budget.max_h264_level_idc;
-  const SurfaceFitState scaled_state = level_exceeded
+  const SurfaceFitState budget_state = level_exceeded
       ? SurfaceFitState::scaled_level_budget
       : SurfaceFitState::scaled_axis_limit;
+  const SurfaceFitState scaled_state = native_fits ? SurfaceFitState::scaled_requested : budget_state;
 
   if (mode == SurfaceScaleMode::power_of_two) {
     for (unsigned shift = 1; shift <= 8; ++shift) {
+      if (1.0 / double(1u << shift) > requested + 1e-9) continue;
       const int w = (source_width >> shift) & ~1;
       const int h = (source_height >> shift) & ~1;
       if (w < min_frame_width || h < min_frame_height) return plan;
@@ -184,17 +192,18 @@ inline SurfacePlan planSurface(int source_width, int source_height, const Surfac
   const uint64_t effective_max_mb = std::min(budget.max_macroblocks, budget.max_macroblocks_per_sec / uint64_t(safe_fps));
   if (!effective_max_mb) return plan;
 
-  double scale = 1.0;
-  if (source_width > axis_cap) scale = std::min(scale, double(axis_cap) / double(source_width));
-  if (source_height > axis_cap) scale = std::min(scale, double(axis_cap) / double(source_height));
+  double exact_scale = 1.0;
+  if (source_width > axis_cap) exact_scale = std::min(exact_scale, double(axis_cap) / double(source_width));
+  if (source_height > axis_cap) exact_scale = std::min(exact_scale, double(axis_cap) / double(source_height));
   const double pixel_budget = double(effective_max_mb) * 256.0;
   const double source_pixels = double(source_width) * double(source_height);
   if (source_pixels > pixel_budget) {
-    scale = std::min(scale, std::sqrt(pixel_budget / source_pixels));
+    exact_scale = std::min(exact_scale, std::sqrt(pixel_budget / source_pixels));
   }
+  exact_scale = std::min(exact_scale, requested);
 
-  int w = std::min(axis_cap & ~1, int(std::floor(double(source_width) * scale)) & ~1);
-  int h = std::min(axis_cap & ~1, int(std::floor(double(source_height) * scale)) & ~1);
+  int w = std::min(axis_cap & ~1, int(std::floor(double(source_width) * exact_scale)) & ~1);
+  int h = std::min(axis_cap & ~1, int(std::floor(double(source_height) * exact_scale)) & ~1);
   if (w < min_frame_width || h < min_frame_height) return plan;
 
   const double target_aspect = double(source_width) / double(source_height);
@@ -214,6 +223,21 @@ inline SurfacePlan planSurface(int source_width, int source_height, const Surfac
     }
   }
   return finalize(scaled_state, w, h, 0);
+}
+
+/** Formats the error message when planSurface rejects width x height for fps and requested scale. */
+inline std::string surfacePlanError(int width, int height, unsigned fps, double scale = 1.0) {
+  const unsigned safe_fps = fps ? fps : 60u;
+  if (std::isfinite(scale) && scale > 0.0 && scale < 1.0) {
+    char requested[32];
+    std::snprintf(requested, sizeof(requested), "%g", scale);
+    return "stream.scale " + std::string(requested) + " shrinks " + std::to_string(width) + "x" +
+           std::to_string(height) + " below the " + std::to_string(min_frame_width) + "x" +
+           std::to_string(min_frame_height) + " minimum frame size for H.264 level 5.2 at " +
+           std::to_string(safe_fps) + " fps";
+  }
+  return "Unsupported root size " + std::to_string(width) + "x" + std::to_string(height) +
+         " for H.264 level 5.2 at " + std::to_string(safe_fps) + " fps";
 }
 
 }  // namespace relay

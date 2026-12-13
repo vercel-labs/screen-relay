@@ -299,16 +299,19 @@ struct CaptureEncoder::Impl {
       const PixelFormat format = source->pixelFormat();
       require(format == PixelFormat::BGRA || format == PixelFormat::ARGB, "unsupported capture pixel format");
       SurfacePlan plan;
-      source = fitCaptureSourceToBudget(std::move(source), settings.fps, &plan);
-      if (plan.scaled()) {
+      source = fitCaptureSourceToBudget(std::move(source), settings.fps, settings.stream_scale, &plan);
+      const auto dimensions = source->dimensions();
+      const int width = dimensions.first, height = dimensions.second;
+      requireSurfaceSize(width, height);
+      if (settings.stream_scale < 1.0) {
+        std::fprintf(stderr, "capture: stream.scale %g streams %dx%d at %u fps\n", settings.stream_scale, width, height,
+                     settings.fps);
+      } else if (plan.scaled()) {
         std::fprintf(stderr, "capture: scaling %dx%d to %dx%d (%s, H.264 level %u.%u at %u fps)\n",
                      plan.source_width, plan.source_height, plan.stream_width, plan.stream_height,
                      surfaceFitStateName(plan.state), unsigned(plan.h264_level_idc / 10),
                      unsigned(plan.h264_level_idc % 10), settings.fps);
       }
-      const auto dimensions = source->dimensions();
-      const int width = dimensions.first, height = dimensions.second;
-      requireSurfaceSize(width, height);
 
       Pipeline p(format, width, height, settings, encoder_factories);
       p.open([this] { wake(); });

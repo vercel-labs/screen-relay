@@ -39,6 +39,7 @@ export type SessionArgs = HostArgs & {
   bitrateMin: number;
   bitrateStart: number;
   bitrateMax: number;
+  streamScale?: number;
   timeout?: number;
   'tls-cert'?: string;
   'tls-key'?: string;
@@ -449,6 +450,7 @@ export class Session {
     const engineCommand = [engine, '--bind', bind, '--port', String(this.args.port), '--fps', String(this.args.fps), '--bitrate-min', String(this.args.bitrateMin), '--bitrate-start', String(this.args.bitrateStart), '--bitrate-max', String(this.args.bitrateMax)];
     engineCommand.push('--backend', backend);
     if (this.args.encoder && this.args.encoder !== 'auto') engineCommand.push('--encoder', this.args.encoder);
+    if (this.args.streamScale !== undefined && this.args.streamScale < 1) engineCommand.push('--stream-scale', String(this.args.streamScale));
     const iceServersFile = this.args['ice-servers-file'] ?? join(this.dir, 'ice-servers');
     if (this.args['ice-server']?.length && !this.args['ice-servers-file']) writePrivateFile(iceServersFile, `${this.args['ice-server'].join('\n')}\n`);
     if (this.args['ice-server']?.length || this.args['ice-servers-file']) engineCommand.push('--ice-servers-file', iceServersFile);

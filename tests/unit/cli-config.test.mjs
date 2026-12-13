@@ -131,6 +131,50 @@ test('validates FPS overrides from arguments and SCREEN_RELAY_FPS', () => {
   }
 });
 
+test('keeps stream.scale at 1 by default and accepts fractions from YAML and the environment', () => {
+  const [settings, , present] = config.loadConfig(write('stream:\n  scale: 0.5\n'));
+  assert.equal(settings.stream.scale, 0.5);
+  assert.ok(present.has('stream.scale'));
+  assert.equal(config.loadConfig(write('stream:\n  scale: 1\n'))[0].stream.scale, 1);
+
+  const previous = process.env.SCREEN_RELAY_STREAM_SCALE;
+  try {
+    delete process.env.SCREEN_RELAY_STREAM_SCALE;
+    const args = {};
+    config.applyTo(args, config.loadConfig(write('{}\n'))[0], new Set());
+    assert.equal(args.streamScale, 1);
+
+    process.env.SCREEN_RELAY_STREAM_SCALE = '0.5';
+    const fromEnvironment = {};
+    config.applyTo(fromEnvironment, settings, present);
+    assert.equal(fromEnvironment.streamScale, 0.5);
+  } finally {
+    if (previous === undefined) delete process.env.SCREEN_RELAY_STREAM_SCALE;
+    else process.env.SCREEN_RELAY_STREAM_SCALE = previous;
+  }
+});
+
+test('rejects stream.scale outside 0.1 to 1 and values that are not numbers', () => {
+  for (const scale of ['0.05', '1.5']) {
+    assert.throws(() => config.loadConfig(write(`stream:\n  scale: ${scale}\n`)), /stream\.scale.*allowed 0\.1\.\.1/);
+  }
+  for (const scale of ['abc', '.nan', 'true']) {
+    assert.throws(() => config.loadConfig(write(`stream:\n  scale: ${scale}\n`)), /stream\.scale.*a number from 0\.1 to 1/);
+  }
+
+  const [settings, , present] = config.loadConfig(write('{}\n'));
+  const previous = process.env.SCREEN_RELAY_STREAM_SCALE;
+  try {
+    process.env.SCREEN_RELAY_STREAM_SCALE = '1.5';
+    assert.throws(() => config.applyTo({}, settings, present), /SCREEN_RELAY_STREAM_SCALE.*allowed 0\.1\.\.1/);
+    process.env.SCREEN_RELAY_STREAM_SCALE = 'NaN';
+    assert.throws(() => config.applyTo({}, settings, present), /SCREEN_RELAY_STREAM_SCALE.*a number from 0\.1 to 1/);
+  } finally {
+    if (previous === undefined) delete process.env.SCREEN_RELAY_STREAM_SCALE;
+    else process.env.SCREEN_RELAY_STREAM_SCALE = previous;
+  }
+});
+
 test('rejects unknown keys with their path and valid keys', () => {
   assert.throws(() => config.loadConfig(write('stream:\n  fsp: 30\n')), (error) => {
     assert.equal(error.reason, 'invalid_config');

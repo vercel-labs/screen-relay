@@ -476,6 +476,7 @@ class MacCapture final : public CaptureSource {
   }
   WaitHandle fd() const override { return ready.handle(); }
   std::pair<int, int> dimensions() const override { return {width, height}; }
+  bool handlesStreamScale() const override { return true; }
   PixelFormat pixelFormat() const override { return PixelFormat::BGRA; }
   bool stale() const override { return state->retired.load(); }
   bool drainDamage() override {
