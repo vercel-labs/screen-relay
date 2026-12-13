@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <optional>
 #include <string>
 #include <vector>
 #if (defined(__aarch64__) && defined(__ARM_NEON)) || defined(__SSE2__)
@@ -135,10 +136,11 @@ inline uint8_t paethPredictor(int a, int b, int c) {
 
 /** Copies one 4-byte-per-pixel row into tightly packed RGB24 bytes. */
 inline void extractRgbRow(const uint8_t* src, int width, PixelFormat format, uint8_t* dst) {
+  const bool bgra = format == PixelFormat::BGRA;
+  int x = 0;
 #if defined(__aarch64__) && defined(__ARM_NEON)
   const int vector_end = width & ~15;
-  int x = 0;
-  if (format == PixelFormat::BGRA) {
+  if (bgra) {
     for (; x < vector_end; x += 16) {
       const uint8x16x4_t px = vld4q_u8(src + size_t(x) * 4u);
       uint8x16x3_t rgb;
@@ -157,27 +159,17 @@ inline void extractRgbRow(const uint8_t* src, int width, PixelFormat format, uin
       vst3q_u8(dst + size_t(x) * 3u, rgb);
     }
   }
-  for (; x < width; ++x) {
-    const uint8_t* pixel = src + size_t(x) * 4u;
-    uint8_t* out = dst + size_t(x) * 3u;
-    const bool bgra = format == PixelFormat::BGRA;
-    out[0] = pixel[bgra ? 2 : 1];
-    out[1] = pixel[bgra ? 1 : 2];
-    out[2] = pixel[bgra ? 0 : 3];
-  }
-#else
-  const bool bgra = format == PixelFormat::BGRA;
+#endif
   const int r_off = bgra ? 2 : 1;
   const int g_off = bgra ? 1 : 2;
   const int b_off = bgra ? 0 : 3;
-  for (int x = 0; x < width; ++x) {
+  for (; x < width; ++x) {
     const uint8_t* pixel = src + size_t(x) * 4u;
     uint8_t* out = dst + size_t(x) * 3u;
     out[0] = pixel[r_off];
     out[1] = pixel[g_off];
     out[2] = pixel[b_off];
   }
-#endif
 }
 
 /** Sums the magnitude of every byte of a row read as a signed value. */
@@ -193,50 +185,36 @@ inline uint64_t absSum(const uint8_t* values, size_t row) {
   return total;
 }
 
-/** Writes the Sub-filtered row to dst and returns the magnitude sum of its bytes. */
-inline uint64_t filterSubRow(const uint8_t* curr, size_t row, uint8_t* dst) {
+/** Writes the byte-wise difference of curr and ref to dst and returns the magnitude sum of its bytes. */
+inline uint64_t filterDiffRow(const uint8_t* curr, const uint8_t* ref, size_t len, uint8_t* dst) {
   size_t i = 0;
   uint64_t total = 0;
-  for (; i < row && i < 3; ++i) {
-    const uint8_t value = curr[i];
-    dst[i] = value;
-    total += uint64_t(std::abs(int(int8_t(value))));
-  }
 #if defined(RELAY_PNG_FILTER_VECTORS)
   AbsByteSum sum;
-  for (; i + 16 <= row; i += 16) {
-    const FilterVector filtered = subtractBytes(loadBytes(curr + i), loadBytes(curr + i - 3));
+  for (; i + 16 <= len; i += 16) {
+    const FilterVector filtered = subtractBytes(loadBytes(curr + i), loadBytes(ref + i));
     storeBytes(dst + i, filtered);
     sum.add(absoluteBytes(filtered));
   }
-  total += sum.value();
+  total = sum.value();
 #endif
-  for (; i < row; ++i) {
-    const uint8_t value = uint8_t(curr[i] - curr[i - 3]);
+  for (; i < len; ++i) {
+    const uint8_t value = uint8_t(curr[i] - ref[i]);
     dst[i] = value;
     total += uint64_t(std::abs(int(int8_t(value))));
   }
   return total;
 }
 
-/** Writes the Up-filtered row to dst and returns the magnitude sum of its bytes. */
-inline uint64_t filterUpRow(const uint8_t* curr, const uint8_t* prev, size_t row, uint8_t* dst) {
+/** Writes the Sub-filtered row to dst and returns the magnitude sum of its bytes. */
+inline uint64_t filterSubRow(const uint8_t* curr, size_t row, uint8_t* dst) {
   size_t i = 0;
   uint64_t total = 0;
-#if defined(RELAY_PNG_FILTER_VECTORS)
-  AbsByteSum sum;
-  for (; i + 16 <= row; i += 16) {
-    const FilterVector filtered = subtractBytes(loadBytes(curr + i), loadBytes(prev + i));
-    storeBytes(dst + i, filtered);
-    sum.add(absoluteBytes(filtered));
+  for (; i < row && i < 3; ++i) {
+    dst[i] = curr[i];
+    total += uint64_t(std::abs(int(int8_t(curr[i]))));
   }
-  total = sum.value();
-#endif
-  for (; i < row; ++i) {
-    const uint8_t value = uint8_t(curr[i] - prev[i]);
-    dst[i] = value;
-    total += uint64_t(std::abs(int(int8_t(value))));
-  }
+  if (row > 3) total += filterDiffRow(curr + 3, curr, row - 3, dst + 3);
   return total;
 }
 
@@ -280,24 +258,16 @@ inline void buildFilteredRgb(const FrameView& view, bool include_paeth, FilterWo
     PngFilter best = PngFilter::none;
     const uint8_t* best_bytes = curr;
     uint64_t best_sad = absSum(curr, row);
-    uint64_t sad = filterSubRow(curr, row, work.sub.data());
-    if (sad < best_sad) {
+    auto consider = [&](PngFilter filter, const uint8_t* buf, uint64_t sad) {
+      if (sad >= best_sad) return;
       best_sad = sad;
-      best = PngFilter::sub;
-      best_bytes = work.sub.data();
-    }
-    sad = filterUpRow(curr, prev, row, work.up.data());
-    if (sad < best_sad) {
-      best_sad = sad;
-      best = PngFilter::up;
-      best_bytes = work.up.data();
-    }
+      best = filter;
+      best_bytes = buf;
+    };
+    consider(PngFilter::sub, work.sub.data(), filterSubRow(curr, row, work.sub.data()));
+    consider(PngFilter::up, work.up.data(), filterDiffRow(curr, prev, row, work.up.data()));
     if (include_paeth) {
-      sad = filterPaethRow(curr, prev, row, work.paeth.data());
-      if (sad < best_sad) {
-        best = PngFilter::paeth;
-        best_bytes = work.paeth.data();
-      }
+      consider(PngFilter::paeth, work.paeth.data(), filterPaethRow(curr, prev, row, work.paeth.data()));
     }
     uint8_t* out = filtered.data() + size_t(y) * out_row;
     out[0] = uint8_t(best);
@@ -328,21 +298,17 @@ inline uint32_t crcOf(const uint8_t* bytes, size_t size) {
 
 /**
  * Compresses filtered rows into a complete RGB24 PNG no larger than max_bytes, reusing out's capacity.
- * When measure_oversized is set the buffer holds the whole compressed stream and actual_bytes receives the
- * exact PNG size an oversized attempt would have produced.
+ * When actual_bytes is non-null the buffer holds the whole compressed stream and receives the exact PNG size an
+ * oversized attempt would have produced.
  */
 inline PngEncodeOutcome encodeFilteredPng(const std::vector<uint8_t>& filtered, int width, int height, int level,
                                           size_t max_bytes, std::vector<uint8_t>& out, std::string& error,
-                                          bool measure_oversized = false, size_t* actual_bytes = nullptr) {
-  constexpr size_t signature_size = 8;
-  constexpr size_t ihdr_chunk = 25;
-  constexpr size_t idat_header = 8;
-  constexpr size_t crc_size = 4;
-  constexpr size_t iend_chunk = 12;
+                                          size_t* actual_bytes = nullptr) {
+  constexpr size_t signature_size = 8, ihdr_chunk = 25, idat_header = 8, crc_size = 4, iend_chunk = 12;
   constexpr size_t overhead = signature_size + ihdr_chunk + idat_header + crc_size + iend_chunk;
   const size_t idat_data = signature_size + ihdr_chunk + idat_header;
   const size_t bound = size_t(compressBound(uLong(filtered.size())));
-  const size_t capacity = measure_oversized ? bound : std::min<size_t>(bound, max_bytes - overhead + 1u);
+  const size_t capacity = actual_bytes ? bound : std::min<size_t>(bound, max_bytes - overhead + 1u);
   out.resize(idat_data + capacity + crc_size + iend_chunk);
   uint8_t* bytes = out.data();
   static const uint8_t signature[signature_size] = {137, 80, 78, 71, 13, 10, 26, 10};
@@ -399,37 +365,35 @@ inline PngFitResult encodeBoundedPng(const FrameView& view, size_t max_bytes = 8
   png_detail::FilterWorkspace work;
   std::vector<uint8_t> filtered;
   std::string error;
-  auto fitted = [&](PngFitState state, int fitted_width, int fitted_height) {
+  auto encodeAttempt = [&](int w, int h, int level, size_t* actual,
+                           PngFitState state) -> std::optional<PngFitResult> {
+    const auto outcome = png_detail::encodeFilteredPng(filtered, w, h, level, max_bytes, result.png, error, actual);
+    if (outcome == png_detail::PngEncodeOutcome::failed) {
+      result.error = error;
+      return std::move(result);
+    }
+    if (outcome != png_detail::PngEncodeOutcome::fit) return std::nullopt;
     result.state = state;
-    result.width = fitted_width;
-    result.height = fitted_height;
+    result.width = w;
+    result.height = h;
     return std::move(result);
   };
 
   png_detail::buildFilteredRgb(view, false, work, filtered);
-  png_detail::PngEncodeOutcome outcome = png_detail::encodeFilteredPng(
-      filtered, view.width, view.height, png_detail::fast_zlib_level, max_bytes, result.png, error);
-  if (outcome == png_detail::PngEncodeOutcome::failed) {
-    result.error = error;
-    return result;
-  }
-  if (outcome == png_detail::PngEncodeOutcome::fit) {
-    return fitted(PngFitState::encoded_fast, view.width, view.height);
+  if (auto done = encodeAttempt(view.width, view.height, png_detail::fast_zlib_level, nullptr,
+                                PngFitState::encoded_fast)) {
+    return std::move(*done);
   }
 
   png_detail::buildFilteredRgb(view, true, work, filtered);
   size_t estimate = filtered.size();
-  for (const int level : {Z_DEFAULT_COMPRESSION, Z_BEST_COMPRESSION}) {
-    const bool measure = level == Z_BEST_COMPRESSION;
-    outcome = png_detail::encodeFilteredPng(filtered, view.width, view.height, level, max_bytes, result.png, error,
-                                            measure, measure ? &estimate : nullptr);
-    if (outcome == png_detail::PngEncodeOutcome::failed) {
-      result.error = error;
-      return result;
-    }
-    if (outcome == png_detail::PngEncodeOutcome::fit) {
-      return fitted(PngFitState::encoded_compact, view.width, view.height);
-    }
+  if (auto done = encodeAttempt(view.width, view.height, Z_DEFAULT_COMPRESSION, nullptr,
+                                PngFitState::encoded_compact)) {
+    return std::move(*done);
+  }
+  if (auto done = encodeAttempt(view.width, view.height, Z_BEST_COMPRESSION, &estimate,
+                                PngFitState::encoded_compact)) {
+    return std::move(*done);
   }
 
   const int floor_w = view.width >= min_frame_width ? min_frame_width : 2;
@@ -448,15 +412,9 @@ inline PngFitResult encodeBoundedPng(const FrameView& view, size_t max_bytes = 8
     scaleRgbaFrame(view.data, view.stride, view.width, view.height, scaled_rgba.data(), cur_w * 4, cur_w, cur_h);
     const FrameView scaled{scaled_rgba.data(), cur_w * 4, cur_w, cur_h, view.format};
     png_detail::buildFilteredRgb(scaled, false, work, filtered);
-    const bool measure = attempt < 3;
-    outcome = png_detail::encodeFilteredPng(filtered, cur_w, cur_h, Z_BEST_COMPRESSION, max_bytes, result.png, error,
-                                            measure, measure ? &estimate : nullptr);
-    if (outcome == png_detail::PngEncodeOutcome::failed) {
-      result.error = error;
-      return result;
-    }
-    if (outcome == png_detail::PngEncodeOutcome::fit) {
-      return fitted(PngFitState::encoded_scaled, cur_w, cur_h);
+    if (auto done = encodeAttempt(cur_w, cur_h, Z_BEST_COMPRESSION, attempt < 3 ? &estimate : nullptr,
+                                  PngFitState::encoded_scaled)) {
+      return std::move(*done);
     }
   }
 
