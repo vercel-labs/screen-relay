@@ -182,8 +182,21 @@ function jpegDimensions(data: Uint8Array): { width: number; height: number } | u
         if (!frameComponents.has(selector) || selectors.has(selector)) return undefined;
         selectors.add(selector);
       }
-      if (offset + segmentLength + 3 > data.length || data[data.length - 2] !== 0xff || data[data.length - 1] !== 0xd9) return undefined;
-      return dimensions;
+      let scan = offset + segmentLength;
+      let hasEntropy = false;
+      while (scan < data.length) {
+        if (data[scan] !== 0xff) { hasEntropy = true; scan++; continue; }
+        if (scan + 1 >= data.length) return undefined;
+        const next = data[scan + 1];
+        if (next === 0x00) { hasEntropy = true; scan += 2; continue; }
+        while (scan < data.length && data[scan] === 0xff) scan++;
+        if (scan >= data.length) return undefined;
+        const endMarker = data[scan++];
+        if (endMarker >= 0xd0 && endMarker <= 0xd7) continue;
+        if (endMarker === 0xd9) return hasEntropy && scan === data.length ? dimensions : undefined;
+        return undefined;
+      }
+      return undefined;
     }
     offset += segmentLength;
   }
@@ -199,7 +212,7 @@ export async function cmdScreenshot(args: Args): Promise<number> {
     if (!dimensions) throw new Failure('internal', 'Engine did not return a JPEG', 'Run `screen-relay doctor`.');
     ({ width, height } = dimensions);
   } else {
-    if (data.length < 24 || !Buffer.from(data).subarray(0, 8).equals(PNG)) throw new Failure('internal', 'Engine did not return a PNG', 'Run `screen-relay doctor`.');
+    if (data.length < 24 || !Buffer.from(data.buffer, data.byteOffset, 8).equals(PNG)) throw new Failure('internal', 'Engine did not return a PNG', 'Run `screen-relay doctor`.');
     const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
     width = view.getUint32(16);
     height = view.getUint32(20);

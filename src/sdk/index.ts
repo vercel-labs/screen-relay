@@ -1,7 +1,7 @@
 import { writeFile } from 'node:fs/promises';
 import { request as httpRequest } from 'node:http';
 import { request as httpsRequest, type RequestOptions } from 'node:https';
-import { MAX_HTTP_RESPONSE_BYTES, plan, readBoundedBody, type Plan } from './transport.js';
+import { BoundedBytes, MAX_HTTP_RESPONSE_BYTES, plan, readBoundedBody, type Plan } from './transport.js';
 import { AudioLink, MAX_RECORD_MS, decodeAudio, monoDurationMs, play, record, type AudioStream } from './audio.js';
 import { openDamageEvents, type DamageEventStream } from './events.js';
 import { closeError, decodeMessage, openSocket } from './socket.js';
@@ -128,11 +128,12 @@ function nodeRequest<Result>(server: Server, where: Extract<Plan, { kind: 'node'
   return new Promise((resolve, reject) => {
     let settled = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
+    let responseBytes: BoundedBytes | undefined;
     const settle = (run: () => void) => {
       if (settled) return;
       settled = true;
       if (timer) clearTimeout(timer);
-      run();
+      try { run(); } finally { responseBytes?.release(); }
     };
     const fail = (error: unknown) => settle(() => {
       if (server.signal?.aborted) reject(new RelayError('canceled', 'Request canceled.'));
@@ -142,24 +143,22 @@ function nodeRequest<Result>(server: Server, where: Extract<Plan, { kind: 'node'
     const incomplete = () => fail(disconnectedResponse());
     const transport = base.protocol === 'https:' ? httpsRequest : httpRequest;
     const sent = transport(options, (response) => {
-      const chunks: Buffer[] = [];
-      let size = 0;
+      const bytes = new BoundedBytes(MAX_HTTP_RESPONSE_BYTES);
+      responseBytes = bytes;
       response.on('data', (chunk: Buffer) => {
         if (settled) return;
-        size += chunk.length;
-        if (size > MAX_HTTP_RESPONSE_BYTES) {
-          settle(() => reject(new RelayError('protocol_error', 'Response exceeds 8 MiB')));
+        if (!bytes.append(chunk)) {
+          settle(() => { bytes.release(); reject(new RelayError('protocol_error', 'Response exceeds 8 MiB')); });
           sent.destroy();
           return;
         }
-        chunks.push(chunk);
       });
       response.once('error', incomplete);
       response.once('aborted', incomplete);
       response.once('close', () => { if (!response.complete) incomplete(); });
       response.once('end', () => settle(() => {
         const status = response.statusCode ?? 0;
-        const data = Buffer.concat(chunks, size);
+        const data = bytes.take();
         if (status >= 400) {
           let detail: { error?: string; index?: number } | null = null;
           try { detail = JSON.parse(data.toString('utf8')); } catch {}

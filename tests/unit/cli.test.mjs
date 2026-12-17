@@ -944,10 +944,7 @@ function sos(selector) {
   return Buffer.from([0xff, 0xda, 0x00, 0x08, 0x01, selector, 0x00, 0x00, 0x3f, 0x00]);
 }
 
-function jpegImage(width, height) {
-  const app0 = Buffer.from([0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01, 0x01, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00]);
-  return Buffer.concat([Buffer.from([0xff, 0xd8]), app0, Buffer.from([0xff]), sof0(width, height), sos(1), Buffer.from([0x12, 0x34, 0xff, 0xd9])]);
-}
+const macosJpeg = readFileSync(join(root, 'docs/public/demos/macos.jpg'));
 
 async function runCli(argv) {
   const child = spawn(process.execPath, [cli, ...argv], {
@@ -962,7 +959,7 @@ async function runCli(argv) {
 
 test('screenshot with width, format, and quality saves a JPEG from /screenshot and reports its dimensions', async () => {
   const { createServer: createHttpServer } = await import('node:http');
-  const jpeg = jpegImage(1024, 576);
+  const jpeg = macosJpeg;
   let requested = '';
   const server = createHttpServer((request, response) => {
     requested = request.url;
@@ -977,7 +974,7 @@ test('screenshot with width, format, and quality saves a JPEG from /screenshot a
     assert.equal(result.status, 0, result.stderr);
     assert.equal(requested, '/screenshot?width=1024&format=jpeg&quality=55');
     assert.deepEqual(readFileSync(file), jpeg);
-    assert.deepEqual(JSON.parse(result.stdout), { screenshot: { path: resolve(file), bytes: jpeg.length, width: 1024, height: 576 }, outcome: 'saved' });
+    assert.deepEqual(JSON.parse(result.stdout), { screenshot: { path: resolve(file), bytes: jpeg.length, width: 1920, height: 1080 }, outcome: 'saved' });
   } finally { server.close(); }
 });
 
@@ -1029,7 +1026,7 @@ test('screenshot rejects malformed or incomplete JPEG responses', async () => {
   server.listen(0, '127.0.0.1');
   await new Promise((listening) => server.once('listening', listening));
   try {
-    const valid = jpegImage(320, 240);
+    const valid = macosJpeg;
     const zeroComponents = sof0(320, 240, 1);
     zeroComponents[9] = 0;
     const shortSof = sof0(320, 240, 3);
@@ -1042,6 +1039,7 @@ test('screenshot rejects malformed or incomplete JPEG responses', async () => {
       ['SOF length below the minimum', Buffer.concat([Buffer.from([0xff, 0xd8]), shortSof, Buffer.from([0xff, 0xd9])])],
       ['SOF length mismatched with components', Buffer.concat([Buffer.from([0xff, 0xd8]), mismatchedSof, Buffer.from([0xff, 0xd9])])],
       ['SOS without entropy data', Buffer.concat([Buffer.from([0xff, 0xd8]), sof0(320, 240), sos(1), Buffer.from([0xff, 0xd9])])],
+      ['SOS followed by double EOI without scan data', Buffer.concat([Buffer.from([0xff, 0xd8]), sof0(320, 240), sos(1), Buffer.from([0xff, 0xd9, 0xff, 0xd9])])],
       ['SOS referencing an undeclared component', Buffer.concat([Buffer.from([0xff, 0xd8]), sof0(320, 240, 1), sos(2), Buffer.from([0x12, 0x34, 0xff, 0xd9])])],
       ['early EOI before SOF', Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xd9]), valid.subarray(2)])],
     ];

@@ -885,15 +885,17 @@ for (const [transport, extra] of sseTransports) {
   });
 }
 
-test('fetch damage events reject duplicate content-type headers', async () => {
-  const server = createServer((request, response) => {
-    response.setHeader('Content-Type', ['text/event-stream; charset=utf-8', 'text/html']);
-    response.end(sseReady(800, 600));
+for (const [transport, extra] of sseTransports) {
+  test(`${transport} damage events reject duplicate content-type headers`, async () => {
+    const server = createServer((request, response) => {
+      response.setHeader('Content-Type', ['text/event-stream; charset=utf-8', 'text/html']);
+      response.end(sseReady(800, 600));
+    });
+    await withServer(server, async (url) => {
+      await assert.rejects(damageEvents({ ...extra, url, timeout: 5000 }), { code: 'PROTOCOL_ERROR', reason: 'protocol_error' });
+    });
   });
-  await withServer(server, async (url) => {
-    await assert.rejects(damageEvents({ url, timeout: 5000 }), { code: 'PROTOCOL_ERROR', reason: 'protocol_error' });
-  });
-});
+}
 
 test('damage events coalesce the queue tail when the local queue overflows', async () => {
   const server = createServer((request, response) => {
