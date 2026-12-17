@@ -12,6 +12,7 @@
 #include <sys/timerfd.h>
 #include <sys/un.h>
 #include <unistd.h>
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -278,12 +279,12 @@ class AndroidCaptureSource final : public CaptureSource {
 
   DamageReport consumeDamage() override {
     std::lock_guard<std::mutex> lock(mtx_);
-    const bool settled = pending_settle_ && cur_buf_ && (!has_frame_ || nowMs() - last_present_ms_ >= 35);
-    if (settled) {
-      published_seq_ = cur_seq_;
-      pending_settle_ = false;
+    uint64_t seq = published_seq_;
+    if (pending_settle_ && cur_buf_ && (!has_frame_ || nowMs() - last_present_ms_ >= 35)) {
+      seq = std::max(seq, cur_seq_);
     }
-    frame_dirty_ = false;
+    if (seq <= observed_seq_) return {DamageKind::none, {}};
+    observed_seq_ = seq;
     return {DamageKind::full, {}};
   }
 
@@ -318,6 +319,7 @@ class AndroidCaptureSource final : public CaptureSource {
         }
       }
     }
+    observed_seq_ = std::max(observed_seq_, published_seq_);
     frame_dirty_ = false;
     std::memcpy(front_buf_.data(), ready_buf_.data(), front_buf_.size());
     return FrameView{front_buf_.data(), width_ * 4, width_, height_, PixelFormat::BGRA};
@@ -587,6 +589,7 @@ class AndroidCaptureSource final : public CaptureSource {
   uint64_t present_seq_ = 0;
   uint64_t cur_seq_ = 0;
   uint64_t published_seq_ = 0;
+  uint64_t observed_seq_ = 0;
   uint64_t last_present_ms_ = 0;
   bool pending_settle_ = false;
   bool has_frame_ = false;

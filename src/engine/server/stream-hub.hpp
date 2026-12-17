@@ -173,7 +173,11 @@ class StreamHub {
   /** Requests an IDR on the shared encoder without restarting the capture session. */
   void requestKeyframe();
   /// Installs the callback that receives metadata-only damage events while damage observation is active.
+  /// Runs on the capture thread, must not call stop(), restart(), or setter methods, and replacing or clearing it waits for any in-flight call to finish.
   void setDamageSink(DamageCallback sink);
+  /// Installs the callback that fires with the committed stream size when damage observation arms and stale damage has been discarded.
+  /// Runs on the capture thread, must not call stop(), restart(), or setter methods, and replacing or clearing it waits for any in-flight call to finish.
+  void setDamageReadySink(DamageReadyCallback on_ready);
   /// Enables or disables metadata-only damage observation on the shared capture worker.
   void setDamageObserved(bool enabled);
   void notifyClipboard();

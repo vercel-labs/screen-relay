@@ -202,7 +202,10 @@ class X11CaptureSource final : public CaptureSource {
   DamageReport consumeDamage() override {
     collectDamage();
     if (!rects_valid || rects.empty()) return {DamageKind::none, {}};
-    return {DamageKind::rects, rects};
+    rects_valid = false;
+    DamageReport report{DamageKind::rects, std::move(rects)};
+    rects.clear();
+    return report;
   }
   void collectDamage() {
     XDamageSubtract(display, damage, None, parts);

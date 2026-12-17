@@ -129,6 +129,7 @@ class WaylandCaptureSource final : public CaptureSource {
   const int width, height;
   int current = -1;
   unsigned failures = 0;
+  bool observing = false, streaming = false;
 
   void request(int target, bool damageCopy) {
     auto next = std::make_unique<Frame>();
@@ -181,7 +182,7 @@ class WaylandCaptureSource final : public CaptureSource {
       frame.reset();
       if (!damageCopy) throw std::runtime_error("Wayland screencopy failed");
       if (++failures >= 3) throw std::runtime_error("Wayland screencopy failed three consecutive times");
-      request(target, true);
+      if (observing || streaming) request(target, true);
       return false;
     }
     if (frame->ready) {
@@ -196,7 +197,7 @@ class WaylandCaptureSource final : public CaptureSource {
         current = target;
       }
       frame.reset();
-      if (damageCopy) request(1 - target, true);
+      if (damageCopy && (observing || streaming)) request(1 - target, true);
       return damageCopy;
     }
     if (frame->bufferDone && !frame->copied) copy();
@@ -269,10 +270,14 @@ class WaylandCaptureSource final : public CaptureSource {
   bool drainDamage() override { return dispatch(0); }
 
   void setDamageObserve(bool enabled) override {
-    if (enabled && current < 0 && !frame) {
-      captureBlocking(0);
-      current = 0;
-      request(1, true);
+    observing = enabled;
+    if (enabled) {
+      if (!frame) {
+        request(current >= 0 ? (1 - current) : 0, true);
+        flush();
+      }
+    } else if (!streaming && frame && frame->damageCopy) {
+      frame.reset();
       flush();
     }
   }
@@ -295,10 +300,18 @@ class WaylandCaptureSource final : public CaptureSource {
   }
 
   FrameView captureChanged(bool) override {
+    streaming = true;
     if (current < 0) {
+      if (frame) {
+        frame.reset();
+        flush();
+      }
       captureBlocking(0);
       current = 0;
       request(1, true);
+      flush();
+    } else if (!frame) {
+      request(1 - current, true);
       flush();
     }
     return buffers[current]->view();
