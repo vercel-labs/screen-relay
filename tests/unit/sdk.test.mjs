@@ -147,6 +147,99 @@ async function withServer(server, run) {
   }
 }
 
+function inputServer(capabilities = () => ({ body: { max_input_batch: 8 } })) {
+  const requests = { capabilities: 0, lengths: [] };
+  const server = createServer(async (request, response) => {
+    response.setHeader('content-type', 'application/json');
+    if (request.url === '/capabilities') {
+      requests.capabilities += 1;
+      const { status = 200, body } = await capabilities(requests);
+      response.writeHead(status);
+      return response.end(JSON.stringify(body));
+    }
+    const chunks = [];
+    for await (const chunk of request) chunks.push(chunk);
+    const body = Buffer.concat(chunks);
+    requests.lengths.push(body.length);
+    response.end(JSON.stringify({ applied: body.length / 16 }));
+  });
+  return { server, requests };
+}
+
+test('a client reads the batch limit once for concurrent and later input', async () => {
+  const { server, requests } = inputServer();
+  await withServer(server, async (url) => {
+    const client = createClient({ url });
+    assert.deepEqual(await Promise.all([client.click(0.25, 0.25), client.click(0.75, 0.75)]), [{ events: 2 }, { events: 2 }]);
+    assert.deepEqual(await client.move(0.5, 0.5), { events: 1 });
+    assert.deepEqual(requests, { capabilities: 1, lengths: [32, 32, 16] });
+  });
+});
+
+test('a failed capabilities read is not cached for the next input', async () => {
+  const { server, requests } = inputServer(state => state.capabilities === 1
+    ? { status: 503, body: { error: 'busy' } }
+    : { body: { max_input_batch: 8 } });
+  await withServer(server, async (url) => {
+    const client = createClient({ url });
+    await assert.rejects(client.click(0.5, 0.5), { code: 'BUSY' });
+    assert.deepEqual(await client.click(0.5, 0.5), { events: 2 });
+    assert.deepEqual(requests, { capabilities: 2, lengths: [32] });
+  });
+});
+
+test('a live capabilities read refreshes the batch size input uses', async () => {
+  let limit = 8;
+  const { server, requests } = inputServer(() => ({ body: { max_input_batch: limit } }));
+  await withServer(server, async (url) => {
+    const client = createClient({ url });
+    assert.deepEqual(await client.input([{ type: 'releaseAll' }]), { events: 1 });
+    limit = 2;
+    assert.deepEqual(await client.capabilities(), { max_input_batch: 2 });
+    assert.deepEqual(await client.input([{ type: 'releaseAll' }, { type: 'releaseAll' }, { type: 'releaseAll' }]), { events: 3 });
+    assert.deepEqual(requests.lengths, [16, 32, 16]);
+  });
+});
+
+test('a capabilities read that resolves late cannot replace a newer batch size', async () => {
+  const gate = Promise.withResolvers();
+  const firstRead = Promise.withResolvers();
+  const { server, requests } = inputServer(async (state) => {
+    if (state.capabilities === 1) { firstRead.resolve(); await gate.promise; return { body: { max_input_batch: 16 } }; }
+    return { body: { max_input_batch: 32 } };
+  });
+  await withServer(server, async (url) => {
+    const client = createClient({ url });
+    const older = client.capabilities();
+    await firstRead.promise;
+    assert.deepEqual(await client.capabilities(), { max_input_batch: 32 });
+    gate.resolve();
+    assert.deepEqual(await older, { max_input_batch: 16 });
+    assert.deepEqual(await client.input(Array.from({ length: 20 }, () => ({ type: 'releaseAll' }))), { events: 20 });
+    assert.deepEqual(requests.lengths, [320]);
+  });
+});
+
+for (const { timing, maxBatch } of [
+  { timing: 'before', maxBatch: 1 },
+  { timing: 'same-turn', maxBatch: 1 },
+  { timing: 'same-turn', maxBatch: 2 },
+]) {
+  test(`an abort ${timing === 'before' ? 'before the call' : 'in the same turn'} cancels a warm client (max_input_batch ${maxBatch})`, async () => {
+    const abort = new AbortController();
+    const { server, requests } = inputServer(() => ({ body: { max_input_batch: maxBatch } }));
+    await withServer(server, async (url) => {
+      const client = createClient({ url, signal: abort.signal });
+      assert.deepEqual(await client.input([{ type: 'releaseAll' }]), { events: 1 });
+      if (timing === 'before') abort.abort();
+      const pending = client.click(0.5, 0.5);
+      if (timing === 'same-turn') abort.abort();
+      await assert.rejects(pending, { reason: 'canceled', data: undefined });
+      assert.deepEqual(requests, { capabilities: 1, lengths: [16] });
+    });
+  });
+}
+
 test('custom transport returns a normal response', async () => {
   const server = createServer((request, response) => {
     response.writeHead(200, { 'content-type': 'application/json' });
@@ -179,6 +272,31 @@ test('fetch transport bounds success and error bodies', async () => {
   for (const status of [200, 500]) {
     await withServer(oversizedResponseServer(status), async (url) => {
       await assert.rejects(capabilities({ url, timeout: 10000 }), { code: 'PROTOCOL_ERROR' });
+    });
+  }
+});
+
+const outcome = operation => operation().catch(error => error);
+
+test('fetch and custom transports agree on status and error handling', async () => {
+  const original = globalThis.fetch;
+  try {
+    for (const [status, body] of [[200, '{"max_input_batch":4}'], [409, '{"error":"busy","applied":2}'], [500, 'not json']]) {
+      globalThis.fetch = async () => new Response(body, { status });
+      const throughFetch = await outcome(() => capabilities());
+      await withServer(createServer((request, response) => response.writeHead(status, { 'content-type': 'application/json' }).end(body)), async (url) => {
+        assert.deepEqual(await outcome(() => capabilities({ url, connect: '127.0.0.1' })), throughFetch);
+      });
+    }
+  } finally { globalThis.fetch = original; }
+});
+
+test('the custom transport refuses a redirect instead of following it', async () => {
+  for (const status of [302, 304]) {
+    await withServer(createServer((request, response) => response.writeHead(status, { 'content-type': 'application/json' }).end()), async (url) => {
+      await assert.rejects(capabilities({ url, connect: '127.0.0.1' }), {
+        code: 'HTTP_ERROR', reason: 'component_failed', message: /refusing to follow it/,
+      });
     });
   }
 });

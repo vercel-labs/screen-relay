@@ -98,6 +98,16 @@ function disconnectedResponse(): RelayError {
   return new RelayError('disconnected', 'The connection closed before the response completed.');
 }
 
+/** Turns a completed response into its value, or the error its status and body describe. */
+function finishResponse<Result>(status: number, data: Buffer, binary: boolean): Result {
+  if (status < 200 || status >= 300) {
+    let detail: { error?: string; index?: number } | null = null;
+    try { detail = JSON.parse(data.toString('utf8')); } catch {}
+    throw responseError(status, detail);
+  }
+  return decode<Result>(data, binary);
+}
+
 /** Reads a fetch response body while keeping it under the shared size cap. */
 async function readResponseBody(response: Awaited<ReturnType<typeof fetch>>): Promise<Buffer> {
   const stream = response.body;
@@ -170,18 +180,9 @@ function nodeRequest<Result>(server: Server, where: Extract<Plan, { kind: 'node'
       response.once('close', () => { if (!response.complete) incomplete(); });
       response.once('end', () => settle(() => {
         const status = response.statusCode ?? 0;
-        const data = Buffer.concat(chunks, size);
-        if (status >= 400) {
-          let detail: { error?: string; index?: number } | null = null;
-          try { detail = JSON.parse(data.toString('utf8')); } catch {}
-          reject(responseError(status, detail));
-          return;
-        }
-        if (status >= 300) {
-          reject(new RelayError('component_failed', 'Server answered with a redirect; refusing to follow it'));
-          return;
-        }
-        try { resolve(decode<Result>(data, binary)); } catch (error) { reject(error); }
+        if (status >= 300 && status < 400) return reject(new RelayError('component_failed', 'Server answered with a redirect; refusing to follow it'));
+        try { resolve(finishResponse<Result>(status, Buffer.concat(chunks, size), binary)); }
+        catch (error) { reject(error); }
       }));
     });
     const timeout = () => {
@@ -221,12 +222,7 @@ async function request<Result>(
     }).catch(error => fail(error, networkError));
     if (response.ok && binary && !response.body) throw new RelayError('protocol_error', 'Missing screenshot body');
     const data = await readResponseBody(response).catch(error => fail(error, disconnectedResponse));
-    if (!response.ok) {
-      let detail: { error?: string; index?: number } | null = null;
-      try { detail = JSON.parse(data.toString('utf8')); } catch {}
-      throw responseError(response.status, detail);
-    }
-    return decode<Result>(data, binary);
+    return finishResponse<Result>(response.status, data, binary);
   })();
   try { return await Promise.race([operation, deadline]); } finally { clearTimeout(timer); }
 }
@@ -250,10 +246,34 @@ export async function screenshot(options: ClientOptions = {}, path?: string): Pr
 
 export function createClient(options: ClientOptions = {}): Client {
   const server = target(options);
+  let cachedBatchLimit: Promise<number> | undefined;
+  let cacheEpoch = 0;
+  let nextEpoch = 0;
+  const batchLimitOf = (capabilities: Capabilities): number =>
+    integer(capabilities.max_input_batch, 1, MAX_INPUT_BATCH, 'max_input_batch');
+  /** Stores a limit read by the request with this epoch, unless a newer request already stored one, and returns it. */
+  const storeBatchLimit = (epoch: number, limit: number): number => {
+    if (epoch >= cacheEpoch) {
+      cacheEpoch = epoch;
+      cachedBatchLimit = Promise.resolve(limit);
+    }
+    return limit;
+  };
+  /** The engine's batch limit, read once per client and retried by the next call when the read fails. */
+  const batchLimit = (): Promise<number> => {
+    if (!cachedBatchLimit) {
+      const epoch = ++nextEpoch;
+      const pending = request<Capabilities>(server, '/capabilities').then(live => storeBatchLimit(epoch, batchLimitOf(live)));
+      cachedBatchLimit = pending;
+      void pending.catch(() => { if (cachedBatchLimit === pending) cachedBatchLimit = undefined; });
+    }
+    return cachedBatchLimit;
+  };
   const send = async (groups: InputEvent[][]): Promise<InputResult> => {
     if (!groups.length) return { events: 0 };
-    const capabilities = await request<Capabilities>(server, '/capabilities');
-    const limit = integer(capabilities.max_input_batch, 1, MAX_INPUT_BATCH, 'max_input_batch');
+    if (server.signal?.aborted) throw new RelayError('canceled', 'Request canceled.');
+    const limit = await batchLimit();
+    if (server.signal?.aborted) throw new RelayError('canceled', 'Request canceled.');
     const payloads = batches(groups, limit).map(events => ({ count: events.length, body: encodeInputBatch(events) }));
     let events = 0;
     for (const payload of payloads) {
@@ -275,7 +295,12 @@ export function createClient(options: ClientOptions = {}): Client {
     return { events };
   };
   return {
-    capabilities: () => request(server, '/capabilities'),
+    async capabilities() {
+      const epoch = ++nextEpoch;
+      const live = await request<Capabilities>(server, '/capabilities');
+      try { storeBatchLimit(epoch, batchLimitOf(live)); } catch {}
+      return live;
+    },
     status: () => request(server, '/metrics'),
     screenshot: () => request(server, '/screenshot.png', true),
     async click(x, y, { button = 'left' } = {}) {
