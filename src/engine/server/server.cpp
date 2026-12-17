@@ -83,8 +83,8 @@ Server::Server(Config settings)
   hub.setDamageSink([this](DamageEvent event) {
     if (damage.publish(event)) wake->cancel();
   });
-  hub.setDamageReadySink([this](int width, int height) {
-    if (damage.markArmed(width, height)) wake->cancel();
+  hub.setDamageReadySink([this](uint64_t epoch, int width, int height) {
+    if (damage.markArmed(epoch, width, height)) wake->cancel();
   });
 }
 
@@ -358,6 +358,9 @@ void Server::expireGrants() {
   }
   assignRtcInput();
 #endif
+  if (!damage_clients.empty() && !hub.error().empty()) {
+    for (lws* client : damage_clients) lws_set_timer_usecs(client, 1);
+  }
 }
 void Server::evict(lws* wsi, uint16_t code, const char* reason) {
   auto* bytes = reinterpret_cast<unsigned char*>(const_cast<char*>(reason));
@@ -1250,8 +1253,11 @@ int serve(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t le
         }
         if (path == "/events") {
           if (!response) return -1;
-          bool first = false;
-          const uint64_t id = s->damage.subscribe(int(s->width), int(s->height), first);
+          if (!s->hub.error().empty()) {
+            return errorResponse(wsi, response, HTTP_STATUS_SERVICE_UNAVAILABLE, "capture_unavailable");
+          }
+          uint64_t first_epoch = 0;
+          const uint64_t id = s->damage.subscribe(int(s->width), int(s->height), first_epoch);
           if (id == 0) return errorResponse(wsi, response, HTTP_STATUS_SERVICE_UNAVAILABLE, "busy");
           unsigned char header[LWS_PRE + 512], *start = header + LWS_PRE, *next = start,
               *end = header + sizeof(header) - 1;
@@ -1269,7 +1275,7 @@ int serve(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t le
           lws_http_mark_sse(wsi);
           response->damage_subscriber = id;
           s->damage_clients.push_back(wsi);
-          if (first) s->hub.setDamageObserved(true);
+          if (first_epoch) s->hub.setDamageObserved(true, first_epoch);
           response->damage_write_waiting = true;
           lws_set_timer_usecs(wsi, DamageStream::keepalive_interval_us);
           if (s->damage.hasPending(id)) lws_callback_on_writable(wsi);
@@ -1336,14 +1342,19 @@ int serve(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t le
       auto* response = static_cast<HttpResponse*>(user);
       if (!response) return -1;
       if (response->damage_subscriber) {
+        if (!s->hub.error().empty()) {
+          closeDamageClient(s, wsi, response);
+          return -1;
+        }
         if (lws_partial_buffered(wsi)) {
+          response->damage_write_waiting = true;
           lws_callback_on_writable(wsi);
           return 0;
         }
         std::string payload;
         bool more = false;
         if (!s->damage.nextPayload(response->damage_subscriber, payload, more)) {
-          response->damage_write_waiting = false;
+          response->damage_write_waiting = s->damage.awaitingReady(response->damage_subscriber);
           return 0;
         }
         std::vector<unsigned char> frame(LWS_PRE + payload.size());
@@ -1352,9 +1363,10 @@ int serve(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t le
           closeDamageClient(s, wsi, response);
           return -1;
         }
+        const bool partial = lws_partial_buffered(wsi) != 0;
         lws_set_timer_usecs(wsi, DamageStream::keepalive_interval_us);
-        response->damage_write_waiting = more;
-        if (more) lws_callback_on_writable(wsi);
+        response->damage_write_waiting = more || partial;
+        if (more || partial) lws_callback_on_writable(wsi);
         return 0;
       }
       if (response->closing) return completeResponse(wsi, response);
@@ -1758,7 +1770,7 @@ int serve(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t le
         return 0;
       }
       if (auto* response = static_cast<HttpResponse*>(user); response && response->damage_subscriber) {
-        if (response->damage_write_waiting) {
+        if (!s->hub.error().empty() || response->damage_write_waiting || lws_partial_buffered(wsi)) {
           closeDamageClient(s, wsi, response);
           return -1;
         }
