@@ -1835,6 +1835,13 @@ int serve(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t le
         return 0;
       }
       return -1;
+    case LWS_CALLBACK_HTTP_CONFIRM_UPGRADE: {
+      char upgrade[32];
+      const int n = lws_hdr_copy(wsi, upgrade, sizeof(upgrade), WSI_TOKEN_UPGRADE);
+      if (n <= 0 || n >= int(sizeof(upgrade))) return -1;
+      for (int i = 0; i < n; ++i) upgrade[i] = char(std::tolower(static_cast<unsigned char>(upgrade[i])));
+      return std::strcmp(upgrade, "websocket") == 0 ? 0 : -1;
+    }
     case LWS_CALLBACK_CLOSED:
       s->closing.erase(wsi);
       s->endStream(wsi);
