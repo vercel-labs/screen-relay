@@ -1,13 +1,15 @@
 import { request as httpRequest, type ClientRequest, type IncomingMessage } from 'node:http';
 import { request as httpsRequest, type RequestOptions } from 'node:https';
 import { RelayError, networkError, responseError } from '../protocol/index.js';
-import { MAX_HTTP_RESPONSE_BYTES, plan, readBoundedBody, type Plan } from './transport.js';
+import { BoundedBytes, MAX_HTTP_RESPONSE_BYTES, plan, readBoundedBody, type Plan } from './transport.js';
 
 const MAX_QUEUED_EVENTS = 64;
 const MAX_DAMAGE_RECTS = 64;
-const MAX_SSE_LINE_CHARS = 64 * 1024;
-const MAX_SSE_DATA_CHARS = 64 * 1024;
+const MAX_SSE_LINE_BYTES = 64 * 1024;
+const MAX_SSE_DATA_BYTES = 64 * 1024;
 const REDIRECT_REFUSAL = 'Server answered with a redirect; refusing to follow it';
+const EVENT_FIELD = Buffer.from('event');
+const DATA_FIELD = Buffer.from('data');
 
 /** One changed rectangle in desktop pixels. */
 export interface DamageRect { x: number; y: number; width: number; height: number }
@@ -95,7 +97,8 @@ function eventHeaders(endpoint: DamageEventEndpoint): Record<string, string> {
 }
 
 function isEventStream(contentType: string | undefined): boolean {
-  return contentType?.split(';', 1)[0]?.trim().toLowerCase() === 'text/event-stream';
+  if (!contentType || contentType.includes(',')) return false;
+  return contentType.split(';', 1)[0]?.trim().toLowerCase() === 'text/event-stream';
 }
 
 function disconnectedResponse(): RelayError {
@@ -103,8 +106,7 @@ function disconnectedResponse(): RelayError {
 }
 
 function readNodeErrorBody(status: number, response: IncomingMessage, sent: ClientRequest, link: DamageLink): void {
-  const chunks: Buffer[] = [];
-  let size = 0;
+  const bytes = new BoundedBytes(MAX_HTTP_RESPONSE_BYTES);
   let settled = false;
   const settle = (run: () => void) => {
     if (settled) return;
@@ -113,25 +115,34 @@ function readNodeErrorBody(status: number, response: IncomingMessage, sent: Clie
   };
   response.on('data', (chunk: Buffer) => {
     if (settled) return;
-    size += chunk.length;
-    if (size > MAX_HTTP_RESPONSE_BYTES) {
+    if (!bytes.append(chunk)) {
       settle(() => {
+        bytes.release();
         response.destroy();
         sent.destroy();
         link.fail(new RelayError('protocol_error', 'Response exceeds 8 MiB'));
       });
-      return;
     }
-    chunks.push(chunk);
   });
   response.once('end', () => settle(() => {
     let detail: { error?: string; index?: number } | null = null;
-    try { detail = JSON.parse(Buffer.concat(chunks, size).toString('utf8')); } catch {}
+    try { detail = JSON.parse(bytes.take().toString('utf8')); } catch {}
     link.fail(responseError(status, detail));
   }));
-  response.once('error', () => settle(() => link.fail(disconnectedResponse())));
-  response.once('aborted', () => settle(() => link.ended()));
-  response.once('close', () => { if (!response.complete) settle(() => link.ended()); });
+  response.once('error', () => settle(() => {
+    bytes.release();
+    link.fail(disconnectedResponse());
+  }));
+  response.once('aborted', () => settle(() => {
+    bytes.release();
+    link.ended();
+  }));
+  response.once('close', () => {
+    if (!response.complete) settle(() => {
+      bytes.release();
+      link.ended();
+    });
+  });
 }
 
 function connectNode(endpoint: DamageEventEndpoint, where: Extract<Plan, { kind: 'node' }>, link: DamageLink): void {
@@ -243,7 +254,7 @@ async function connectFetch(endpoint: DamageEventEndpoint, link: DamageLink): Pr
         if (link.closed) break;
         if (chunk.done) { link.ended(); break; }
         link.receive(chunk.value);
-        if (link.closed) { void reader.cancel().catch(() => {}); break; }
+        if (link.closed) break;
       }
       if (link.closed) void reader.cancel().catch(() => {});
     } catch (error) {
@@ -262,11 +273,11 @@ class DamageLink {
   private surface: { width: number; height: number } | undefined;
   private readonly events: DamageEvent[] = [];
   private readonly readers: Pending<IteratorResult<DamageEvent>>[] = [];
-  private readonly decoder = new TextDecoder('utf8');
-  private lineBuffer = '';
+  private readonly lineBytes = new BoundedBytes(MAX_SSE_LINE_BYTES);
+  private readonly dataBytes = new BoundedBytes(MAX_SSE_DATA_BYTES);
   private eventType = '';
-  private data = '';
   private skipNextLf = false;
+  private sawFirstLine = false;
   private abort: () => void = () => {};
   private readonly cancel = () => this.fail(new RelayError('canceled', 'Damage event stream canceled.'));
 
@@ -320,8 +331,25 @@ class DamageLink {
   }
 
   receive(chunk: Uint8Array): void {
-    if (this.closed) return;
-    this.feed(this.decoder.decode(chunk, { stream: true }));
+    if (!chunk.length || this.closed) return;
+    let start = 0;
+    for (let index = 0; index < chunk.length; index++) {
+      const byte = chunk[index];
+      if (this.skipNextLf) {
+        this.skipNextLf = false;
+        if (byte === 10) {
+          start = index + 1;
+          continue;
+        }
+      }
+      if (byte === 13 || byte === 10) {
+        this.completeLine(chunk.subarray(start, index));
+        if (this.closed) return;
+        this.skipNextLf = byte === 13;
+        start = index + 1;
+      }
+    }
+    if (!this.closed && start < chunk.length) this.appendLine(chunk.subarray(start));
   }
 
   fail(error: RelayError): void {
@@ -380,86 +408,61 @@ class DamageLink {
     this.events.push(event);
   }
 
-  private feed(text: string): void {
-    if (!text || this.closed) return;
-    let start = 0;
-    for (let index = 0; index < text.length; index++) {
-      const code = text.charCodeAt(index);
-      if (this.skipNextLf) {
-        this.skipNextLf = false;
-        if (code === 10) {
-          start = index + 1;
-          continue;
-        }
-      }
-      if (code === 13 || code === 10) {
-        this.completeLine(text.slice(start, index));
-        if (this.closed) return;
-        this.skipNextLf = code === 13;
-        start = index + 1;
-      }
-    }
-    if (!this.closed && start < text.length) this.appendLine(text.slice(start));
-  }
-
-  private appendLine(fragment: string): boolean {
-    if (!fragment) return true;
-    if (this.lineBuffer.length + fragment.length > MAX_SSE_LINE_CHARS) {
-      this.protocolFailure('SSE line exceeds 64 KiB.');
+  private appendLine(fragment: Uint8Array): boolean {
+    if (!this.lineBytes.append(fragment)) {
+      this.fail(new RelayError('protocol_error', 'SSE line exceeds 64 KiB.'));
       return false;
     }
-    this.lineBuffer += fragment;
     return true;
   }
 
-  private completeLine(fragment: string): void {
+  private completeLine(fragment: Uint8Array): void {
     if (!this.appendLine(fragment)) return;
-    const line = this.lineBuffer;
-    this.lineBuffer = '';
-    this.line(line);
-  }
-
-  private protocolFailure(message: string): void {
-    this.clearParser();
-    this.fail(new RelayError('protocol_error', message));
-  }
-
-  private clearParser(): void {
-    this.lineBuffer = '';
-    this.eventType = '';
-    this.data = '';
-    this.skipNextLf = false;
-  }
-
-  private line(text: string): void {
-    if (this.closed) return;
-    if (text === '') {
+    let line = this.lineBytes.view();
+    if (!this.sawFirstLine) {
+      this.sawFirstLine = true;
+      if (line.length >= 3 && line[0] === 0xef && line[1] === 0xbb && line[2] === 0xbf) line = line.subarray(3);
+    }
+    if (line.length === 0) {
+      this.lineBytes.clear();
       this.dispatch();
       return;
     }
-    if (text.startsWith(':')) return;
-    const colon = text.indexOf(':');
-    const field = colon === -1 ? text : text.slice(0, colon);
-    let value = colon === -1 ? '' : text.slice(colon + 1);
-    if (value.startsWith(' ')) value = value.slice(1);
-    if (field === 'event') this.eventType = value;
-    else if (field === 'data') {
-      if (this.data.length + value.length + 1 > MAX_SSE_DATA_CHARS) {
-        this.protocolFailure('SSE event data exceeds 64 KiB.');
+    if (line[0] === 0x3a) {
+      this.lineBytes.clear();
+      return;
+    }
+    const colon = line.indexOf(0x3a);
+    const field = colon === -1 ? line : line.subarray(0, colon);
+    let value = colon === -1 ? line.subarray(0, 0) : line.subarray(colon + 1);
+    if (value.length > 0 && value[0] === 0x20) value = value.subarray(1);
+    if (field.equals(EVENT_FIELD)) this.eventType = value.toString('utf8');
+    else if (field.equals(DATA_FIELD)) {
+      if (!this.dataBytes.append(value) || !this.dataBytes.appendByte(0x0a)) {
+        this.lineBytes.clear();
+        this.fail(new RelayError('protocol_error', 'SSE event data exceeds 64 KiB.'));
         return;
       }
-      this.data += `${value}\n`;
     }
+    this.lineBytes.clear();
+  }
+
+  private clearParser(): void {
+    this.lineBytes.release();
+    this.dataBytes.release();
+    this.eventType = '';
+    this.skipNextLf = false;
+    this.sawFirstLine = false;
   }
 
   private dispatch(): void {
     if (this.closed) return;
     const type = this.eventType;
-    const data = this.data;
     this.eventType = '';
-    this.data = '';
-    if (!data) return;
-    const payload = data.endsWith('\n') ? data.slice(0, -1) : data;
+    if (this.dataBytes.length === 0) return;
+    const raw = this.dataBytes.view();
+    const payload = (raw[raw.length - 1] === 0x0a ? raw.subarray(0, raw.length - 1) : raw).toString('utf8');
+    this.dataBytes.clear();
     if (this.phase.name === 'connecting') {
       if (type !== 'ready') {
         this.fail(new RelayError('protocol_error', 'Expected a ready event.'));
