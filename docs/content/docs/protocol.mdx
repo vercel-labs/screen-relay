@@ -27,11 +27,11 @@ For a session with a token:
 
    For other authenticated requests, keep the `sed` command and `-H @-` so `curl` reads the header from stdin. To send a request body, use `--data-binary @FILE` for a file or `--data-raw` for literal text, as in the [clipboard example](#read-and-set-the-clipboard).
 
-`GET /screenshot.png` and `GET /screenshot` return the desktop without the cursor, even when another client owns input. With no query parameters they return a full-resolution PNG. These optional query parameters change the output:
+`GET /screenshot.png` and `GET /screenshot` return the desktop without the cursor, even when another client owns input. With no query parameters they return a PNG. These optional query parameters change the output:
 
 | Parameter | Value |
 | --- | --- |
-| `width` | `1` to `16384`. Downscales to at most this width and keeps the aspect ratio. Never upscales. |
+| `width` | Upper bound on the output width, `1` to `16384`. Downscales to at most this width and keeps the aspect ratio. Never upscales. |
 | `format` | `png` (default) or `jpeg`. |
 | `quality` | `1` to `100` for JPEG, default `75`. Requires `format=jpeg`. |
 
@@ -41,7 +41,7 @@ For example, this saves a downscaled JPEG:
 curl -fsS 'http://127.0.0.1:8080/screenshot?width=1024&format=jpeg&quality=75' -o screen.jpg
 ```
 
-Invalid values return `400 invalid_query`. The image is limited to 8 MiB, and the engine closes the request after 5 seconds.
+Invalid values return `400 invalid_query`. The image is limited to 8 MiB; to fit the limit, the engine may scale either PNG or JPEG output down further. The engine closes the request after 5 seconds.
 
 ## Send input
 
@@ -133,7 +133,7 @@ A WebRTC session carries the same desktop audio on its own Opus track. The track
 
 ## Damage events
 
-`GET /events` streams desktop damage as Server-Sent Events with `text/event-stream`. It needs the session token, and a grant cannot open it. Up to 8 clients can subscribe at once; another gets `503 busy`. The engine observes damage only while at least one client is subscribed. With no video viewer connected, it reports damage without encoding video.
+`GET /events` streams desktop damage as Server-Sent Events with `text/event-stream`. When the session has a token, `/events` requires the session bearer token, matching `/screenshot.png` and `/windows`; a grant cannot open it. Up to 8 clients can subscribe at once; another gets `503 busy`. The engine observes damage only while at least one client is subscribed. With no video viewer connected, it reports damage without encoding video. On Wayland, `wlr-screencopy` delivers damage through `copy_with_damage` while subscribed, still with zero H.264 encoding, and cancels the request when the last subscriber disconnects.
 
 Each connection starts with a `ready` event carrying the desktop size:
 
@@ -152,7 +152,7 @@ data: {"sequence":42,"timestamp_us":1234567,"width":1920,"height":1080,"full":fa
 
 | Field | Meaning |
 | --- | --- |
-| `sequence` | Increases by one for each event and matches the SSE `id`. Starts at 1. |
+| `sequence` | Monotonically increasing counter across engine damage events, matching the SSE `id`. A new subscription can start above 1, and queue overflow that coalesces events leaves gaps. |
 | `timestamp_us` | Time of the event in microseconds. |
 | `width`, `height` | Surface size for this event. |
 | `full` | `true` when the whole surface changed. `rects` is empty when `full` is `true`. |
@@ -168,7 +168,7 @@ When the session has a token, the endpoints that return session data require the
 | --- | --- | --- |
 | `GET` | <span id="get-capabilities" />`/capabilities` | Returns the desktop size, backend, features, and input limits as JSON. |
 | `GET` | `/screenshot.png`, `/screenshot` | Returns the desktop without the cursor, even when another client owns input: PNG by default, or JPEG with `format=jpeg`. Optional `width` (1 to 16384), `format` (`png` or `jpeg`), and `quality` (1 to 100, JPEG only). Maximum 8 MiB and a 5-second timeout. |
-| `GET` | <span id="get-events" />`/events` | Streams damage events as Server-Sent Events. Needs the session token. Up to 8 concurrent clients. |
+| `GET` | <span id="get-events" />`/events` | Streams damage events as Server-Sent Events. Uses the session bearer token when one is configured; grants cannot open it. Up to 8 concurrent clients. |
 | `POST` | <span id="post-input" />`/input` | Sends a batch of binary input records. |
 | `GET`, `POST` | <span id="clipboard" />`/clipboard` | Reads or replaces the clipboard text. |
 | `GET` | <span id="get-metrics" />`/metrics` | Returns stream and resource metrics as JSON. |

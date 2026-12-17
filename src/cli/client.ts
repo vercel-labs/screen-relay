@@ -1,6 +1,6 @@
 import { readFileSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { createClient, RelayError, type Client, type ScreenshotOptions } from '../sdk/index.js';
+import { createClient, RelayError, type Client } from '../sdk/index.js';
 import { MAX_RECORD_MS, SAMPLE_RATE } from '../sdk/audio.js';
 import { MAX_INPUT_BATCH, isLoopback, validToken } from '../protocol/index.js';
 import { DEFAULT_PORT } from './host/common.js';
@@ -143,43 +143,45 @@ function finish(args: Args, events: number, what: string, target: Target): numbe
   return 0;
 }
 
-/** Reads the frame size from a complete JPEG whose SOF0, SOF1, or SOF2 header precedes the scan data. */
-function jpegDimensions(data: Uint8Array): { width: number; height: number } | null {
-  if (data.length < 4 || data[0] !== 0xff || data[1] !== 0xd8 || data[data.length - 2] !== 0xff || data[data.length - 1] !== 0xd9) return null;
+/** Reads the frame size from a complete JPEG with a valid SOF header, scan header, and EOI marker. */
+function jpegDimensions(data: Uint8Array): { width: number; height: number } | undefined {
+  if (data.length < 4 || data[0] !== 0xff || data[1] !== 0xd8) return undefined;
   const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
   let offset = 2;
+  let dimensions: { width: number; height: number } | undefined;
   while (offset < data.length) {
-    if (data[offset++] !== 0xff) return null;
+    if (data[offset] !== 0xff) return undefined;
     while (offset < data.length && data[offset] === 0xff) offset++;
-    if (offset >= data.length) return null;
+    if (offset >= data.length) return undefined;
     const marker = data[offset++];
-    if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd9)) continue;
-    if (!marker || marker === 0xda || offset + 2 > data.length) return null;
-    const length = view.getUint16(offset);
-    if (length < 2 || offset + length > data.length) return null;
+    if (marker === 0xd9) break;
+    if (marker === 0x00 || marker === 0xd8) return undefined;
+    if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) continue;
+    if (offset + 2 > data.length) return undefined;
+    const segmentLength = view.getUint16(offset, false);
+    if (segmentLength < 2 || offset + segmentLength > data.length) return undefined;
     if (marker === 0xc0 || marker === 0xc1 || marker === 0xc2) {
-      if (length < 7) return null;
-      const height = view.getUint16(offset + 3), width = view.getUint16(offset + 5);
-      return width && height ? { width, height } : null;
+      if (segmentLength < 11) return undefined;
+      const components = data[offset + 7];
+      if (components < 1 || segmentLength !== 8 + 3 * components) return undefined;
+      const height = view.getUint16(offset + 3, false), width = view.getUint16(offset + 5, false);
+      if (!width || !height) return undefined;
+      dimensions = { width, height };
+    } else if (marker === 0xda) {
+      if (!dimensions || segmentLength < 6) return undefined;
+      const scanComponents = data[offset + 2];
+      if (scanComponents < 1 || segmentLength !== 6 + 2 * scanComponents) return undefined;
+      if (offset + segmentLength + 2 > data.length || data[data.length - 2] !== 0xff || data[data.length - 1] !== 0xd9) return undefined;
+      return dimensions;
     }
-    offset += length;
+    offset += segmentLength;
   }
-  return null;
-}
-
-/** Builds SDK screenshot options from the flags that were passed, or undefined when none were. */
-function screenshotOptions(args: Args): ScreenshotOptions | undefined {
-  const options: ScreenshotOptions = {};
-  if (args.width !== undefined) options.width = Number(args.width);
-  if (args.format !== undefined) options.format = args.format;
-  if (args.quality !== undefined) options.quality = Number(args.quality);
-  return Object.keys(options).length ? options : undefined;
+  return undefined;
 }
 
 export async function cmdScreenshot(args: Args): Promise<number> {
   if (args.json && args.file === '-') throw new Failure('invalid_input', '--json cannot be combined with binary image output on stdout', 'Run `screen-relay screenshot --help`.');
-  const options = screenshotOptions(args);
-  const data = await withClient(args, (client) => options ? client.screenshot(options) : client.screenshot());
+  const data = await withClient(args, (client) => client.screenshot({ width: args.width, format: args.format, quality: args.quality }));
   let width: number, height: number;
   if (args.format === 'jpeg') {
     const dimensions = jpegDimensions(data);

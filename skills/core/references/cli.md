@@ -75,7 +75,7 @@ screen-relay audio inject <file|-> [--format wav|pcm-s16le]
   - `backend`: `x11`, `wayland`, `android`, `macos` or `windows`.
   - `waylandDisplay`: the Wayland socket, such as `wayland-1`. Wayland only.
   - `runtimeDir`: the runtime directory of the sway session. Wayland only, when screen-relay starts sway. `down` deletes it.
-- `screenshot` writes `screen.png` by default, as a full-resolution PNG. `--width PIXELS` downscales to at most that width, 1 to 16384, keeping the aspect ratio and never upscaling. `--format jpeg` selects JPEG, and `--quality N` sets its quality from 1 to 100, default 75, only with `--format jpeg`. `--format` sets the encoding; the file name does not. `-` writes PNG or JPEG bytes to stdout (not with `--json`).
+- `screenshot` writes `screen.png` by default, as a PNG. `--width PIXELS` is an upper bound: it downscales to at most that width, 1 to 16384, keeping the aspect ratio and never upscaling. The engine may scale either PNG or JPEG output down further to fit the 8 MiB response limit. `--format jpeg` selects JPEG, and `--quality N` sets its quality from 1 to 100, default 75, only with `--format jpeg`. `--format` sets the encoding; the file name does not. `-` writes PNG or JPEG bytes to stdout (not with `--json`).
 - `click` defaults to the left button. `move` only moves the pointer.
 - `scroll` needs a nonzero `--dx` or `--dy`. `--dy` is vertical wheel notches, positive down. `--dx` is horizontal, positive right. Scrolling moves the pointer to the given point first.
 - `key` presses each physical combo in order, for example `ctrl+l`, `Enter`, `alt+Tab` and `cmd+shift+t`.

@@ -18,7 +18,7 @@ import { createClient, connect, RelayError } from 'screen-relay';
 | --- | --- | --- |
 | `url` | `http://127.0.0.1:8080` | Engine origin. |
 | `token` | none | The 64-character session token. Required for a remote host. Read it with `screen-relay status --show-token --json`. |
-| `timeout` | `10000` | Milliseconds. The CLI's `--timeout` is in seconds (default 10), so `--timeout 10` is `timeout: 10000`. |
+| `timeout` | `10000` | Milliseconds. Applies per request, connection, input acknowledgement, and opening `/events` through the `ready` event. The CLI's `--timeout` is in seconds (default 10), so `--timeout 10` is `timeout: 10000`. |
 
 ## createClient
 
@@ -91,7 +91,7 @@ for await (const chunk of desktop.audio.output) console.log(chunk.timestampUs);
 
 ## Damage events
 
-`await damageEvents(options)` and `await client.damageEvents({ signal })` open `GET /events` and resolve with a `DamageEventStream` after the initial `ready` event. The engine observes damage only while a stream is subscribed and encodes no video when no video viewer is connected.
+`await damageEvents(options)` and `await client.damageEvents({ signal })` open `GET /events` and resolve with a `DamageEventStream` after the initial `ready` event. `timeout` applies only to opening the stream through the `ready` event; after that, the stream stays open until `close()`, exiting the loop, or aborting `signal`. The engine observes damage only while a stream is subscribed and encodes no video when no video viewer is connected.
 
 ```ts
 surface: { width, height }       // from the initial ready event
@@ -101,6 +101,7 @@ AsyncIterable<DamageEvent>       // sequence, timestampUs, width, height, full, 
 
 - Up to 8 streams can be open at once.
 - `full: true` means the whole surface changed and `rects` is empty. More than 64 rectangles, a surface resize, or a full client queue arrives as a full-surface event.
+- The SDK buffers up to 64 unread events locally; further overflow coalesces into a single `full: true` tail event, so consumers do not silently miss screen changes.
 - The engine sends a `: keepalive` comment every 15 seconds on an idle connection.
 - Breaking out of iteration also closes the stream. Damage events do not need input control.
 

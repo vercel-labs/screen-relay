@@ -7,6 +7,9 @@ import type { Duplex } from 'node:stream';
 import { checkServerIdentity, type PeerCertificate, type TLSSocket } from 'node:tls';
 import { RelayError } from '../protocol/index.js';
 
+/** Largest HTTP response body the SDK reads into memory. */
+export const MAX_HTTP_RESPONSE_BYTES = 8 * 1024 * 1024;
+
 interface TransportTarget {
   url: URL;
   timeout: number;
@@ -148,4 +151,27 @@ export function plan(target: TransportTarget): Plan {
   const where = route(target);
   if (target.url.protocol !== 'https:') return { kind: 'node', dial: where.dial, agent: new HttpAgent({ keepAlive: true }) };
   return { kind: 'node', dial: where.dial, agent: httpsAgent(where, trust(target), target.timeout, target.signal) };
+}
+
+/** Reads a fetch response body while keeping it under the shared size cap. */
+export async function readBoundedBody(response: Response, maxBytes = MAX_HTTP_RESPONSE_BYTES): Promise<Buffer> {
+  const stream = response.body;
+  if (!stream) return Buffer.alloc(0);
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  const reader = stream.getReader();
+  try {
+    for (;;) {
+      const chunk = await reader.read();
+      if (chunk.done) break;
+      size += chunk.value.length;
+      if (size > maxBytes) {
+        void reader.cancel().catch(() => {});
+        const limit = maxBytes % (1024 * 1024) === 0 ? `${maxBytes / (1024 * 1024)} MiB` : `${maxBytes} bytes`;
+        throw new RelayError('protocol_error', `Response exceeds ${limit}`);
+      }
+      chunks.push(chunk.value);
+    }
+  } finally { reader.releaseLock(); }
+  return Buffer.concat(chunks, size);
 }

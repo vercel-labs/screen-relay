@@ -480,6 +480,47 @@ test('screenshots pass width, format, and quality query options', async () => {
   });
 });
 
+test('session screenshots ignore transport and connection keys on screenshot options', async () => {
+  const seen = [];
+  const body = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x11, 0x22, 0x33]);
+  const token = 'ab'.repeat(32);
+  class TokenSocket extends EventTarget {
+    static CLOSING = 2;
+    constructor(url, protocol) {
+      super();
+      assert.equal(url.pathname, '/control');
+      assert.deepEqual(protocol, ['nsl1', `bearer.${token}`]);
+      this.readyState = 1;
+      queueMicrotask(() => this.dispatchEvent(new MessageEvent('message', { data: nsl1Envelope(4, 7, 0, Buffer.from([5, 0, 2, 208])) })));
+    }
+    send() {}
+    close() { this.readyState = 3; this.dispatchEvent(new Event('close')); }
+  }
+  const server = createServer((request, response) => {
+    seen.push({ url: request.url, authorization: request.headers.authorization });
+    response.writeHead(200, { 'content-type': 'application/octet-stream' });
+    response.end(body);
+  });
+  await withServer(server, async (url) => {
+    const original = globalThis.WebSocket;
+    globalThis.WebSocket = TokenSocket;
+    try {
+      const session = await connect({ url, token });
+      const bytes = await session.screenshot(undefined, {
+        format: 'jpeg',
+        connect: 'http://127.0.0.1:1',
+        token: 'evil',
+        url: 'http://127.0.0.1:1',
+      });
+      assert.deepEqual(bytes, body);
+      session.close();
+    } finally {
+      globalThis.WebSocket = original;
+    }
+    assert.deepEqual(seen, [{ url: '/screenshot?format=jpeg', authorization: `Bearer ${token}` }]);
+  });
+});
+
 test('screenshot options are validated before sending', async () => {
   const originalFetch = globalThis.fetch;
   let requests = 0;
@@ -592,6 +633,59 @@ for (const [transport, extra] of sseTransports) {
     });
   });
 
+  test(`${transport} damage events reject overlong SSE lines`, async () => {
+    let closed;
+    const server = createServer((request, response) => {
+      response.on('error', () => {});
+      closed = new Promise(resolve => response.on('close', resolve));
+      response.writeHead(200, { 'content-type': 'text/event-stream' });
+      response.write(sseReady(800, 600));
+      response.write(`data: ${'x'.repeat(64 * 1024)}`);
+    });
+    await withServer(server, async (url) => {
+      const stream = await damageEvents({ ...extra, url, timeout: 5000 });
+      const iterator = stream[Symbol.asyncIterator]();
+      await assert.rejects(iterator.next(), { code: 'PROTOCOL_ERROR', reason: 'protocol_error' });
+      await assert.rejects(iterator.next(), { code: 'PROTOCOL_ERROR', reason: 'protocol_error' });
+      await closed;
+    });
+  });
+
+  test(`${transport} damage events reject overlong multi-line event data`, async () => {
+    let closed;
+    const server = createServer((request, response) => {
+      response.on('error', () => {});
+      closed = new Promise(resolve => response.on('close', resolve));
+      response.writeHead(200, { 'content-type': 'text/event-stream' });
+      response.write(sseReady(800, 600));
+      for (let line = 0; line < 17; line++) response.write(`data: ${'a'.repeat(4096)}\n`);
+    });
+    await withServer(server, async (url) => {
+      const stream = await damageEvents({ ...extra, url, timeout: 5000 });
+      const iterator = stream[Symbol.asyncIterator]();
+      await assert.rejects(iterator.next(), { code: 'PROTOCOL_ERROR', reason: 'protocol_error' });
+      await assert.rejects(iterator.next(), { code: 'PROTOCOL_ERROR', reason: 'protocol_error' });
+      await closed;
+    });
+  });
+
+  test(`${transport} damage events dispatch CR-only frames split across chunks`, async () => {
+    const server = createServer(async (request, response) => {
+      response.writeHead(200, { 'content-type': 'text/event-stream' });
+      response.write('event: ready\rdata: {"width":800,');
+      await new Promise(resolve => setTimeout(resolve, 20));
+      response.write('"height":600}\r');
+      await new Promise(resolve => setTimeout(resolve, 20));
+      response.write('\r');
+    });
+    await withServer(server, async (url) => {
+      const stream = await damageEvents({ ...extra, url, timeout: 5000 });
+      assert.deepEqual(stream.surface, { width: 800, height: 600 });
+      stream.close();
+      assert.deepEqual(await stream[Symbol.asyncIterator]().next(), { value: undefined, done: true });
+    });
+  });
+
   test(`${transport} damage events time out before ready and stay open after ready`, async () => {
     const silent = createServer((request, response) => {
       response.writeHead(200, { 'content-type': 'text/event-stream' });
@@ -683,6 +777,13 @@ for (const [transport, extra] of sseTransports) {
     await withServer(wrongType, async (url) => {
       await assert.rejects(damageEvents({ ...extra, url, timeout: 5000 }), { code: 'PROTOCOL_ERROR', reason: 'protocol_error' });
     });
+    const fakeStream = createServer((request, response) => {
+      response.writeHead(200, { 'content-type': 'text/event-streaming' });
+      response.end(sseReady(800, 600));
+    });
+    await withServer(fakeStream, async (url) => {
+      await assert.rejects(damageEvents({ ...extra, url, timeout: 5000 }), { code: 'PROTOCOL_ERROR', reason: 'protocol_error' });
+    });
   });
 
   test(`${transport} damage events honor abort signals before and after ready`, async () => {
@@ -715,6 +816,70 @@ for (const [transport, extra] of sseTransports) {
     });
   });
 }
+
+test('damage events coalesce the queue tail when the local queue overflows', async () => {
+  const server = createServer((request, response) => {
+    response.writeHead(200, { 'content-type': 'text/event-stream' });
+    const frames = Array.from({ length: 100 }, (_, index) => sseDamage({
+      sequence: index + 1,
+      timestamp_us: (index + 1) * 10,
+      width: 800,
+      height: 600,
+      full: false,
+      rects: [{ x: 0, y: 0, width: 10, height: 10 }],
+    })).join('');
+    response.write(sseReady(800, 600) + frames);
+  });
+  await withServer(server, async (url) => {
+    const stream = await damageEvents({ url, timeout: 5000 });
+    await new Promise(resolve => setTimeout(resolve, 50));
+    const iterator = stream[Symbol.asyncIterator]();
+    for (let sequence = 1; sequence <= 63; sequence++) {
+      assert.deepEqual(await iterator.next(), {
+        done: false,
+        value: {
+          sequence,
+          timestampUs: sequence * 10,
+          width: 800,
+          height: 600,
+          full: false,
+          rects: [{ x: 0, y: 0, width: 10, height: 10 }],
+        },
+      });
+    }
+    assert.deepEqual(await iterator.next(), {
+      done: false,
+      value: { sequence: 100, timestampUs: 1000, width: 800, height: 600, full: true, rects: [] },
+    });
+    stream.close();
+    assert.deepEqual(await iterator.next(), { value: undefined, done: true });
+  });
+});
+
+test('damage events reject rects outside the surface, oversized lists, and mismatched full flags', async () => {
+  const rect = { x: 0, y: 0, width: 10, height: 10 };
+  const base = { sequence: 1, timestamp_us: 1, width: 800, height: 600 };
+  const cases = [
+    { ...base, full: false, rects: [{ x: 795, y: 0, width: 10, height: 10 }] },
+    { ...base, full: false, rects: [{ x: 0, y: 595, width: 10, height: 10 }] },
+    { ...base, full: false, rects: Array.from({ length: 65 }, () => rect) },
+    { ...base, full: true, rects: [rect] },
+    { ...base, full: false, rects: [] },
+  ];
+  for (const payload of cases) {
+    const server = createServer((request, response) => {
+      response.writeHead(200, { 'content-type': 'text/event-stream' });
+      response.write(sseReady(800, 600));
+      response.write(sseDamage(payload));
+    });
+    await withServer(server, async (url) => {
+      const stream = await damageEvents({ url, timeout: 5000 });
+      const iterator = stream[Symbol.asyncIterator]();
+      await assert.rejects(iterator.next(), { code: 'PROTOCOL_ERROR', reason: 'protocol_error' });
+      stream.close();
+    });
+  }
+});
 
 test('damage events reject malformed ready and damage frames', async () => {
   const badReady = createServer((request, response) => {
