@@ -152,6 +152,8 @@ function jpegDimensions(data: Uint8Array): { width: number; height: number } | u
   let offset = 2;
   let dimensions: { width: number; height: number } | undefined;
   let frameComponents: Set<number> | undefined;
+  const dqt = new Set<number>();
+  const dht = new Set<number>();
   while (offset < data.length) {
     if (data[offset] !== 0xff) return undefined;
     while (offset < data.length && data[offset] === 0xff) offset++;
@@ -163,12 +165,44 @@ function jpegDimensions(data: Uint8Array): { width: number; height: number } | u
     if (offset + 2 > data.length) return undefined;
     const segmentLength = view.getUint16(offset, false);
     if (segmentLength < 2 || offset + segmentLength > data.length) return undefined;
-    if (marker === 0xc0 || marker === 0xc1 || marker === 0xc2) {
+    const segmentEnd = offset + segmentLength;
+    if (marker === 0xdb) {
+      let pos = offset + 2;
+      if (pos >= segmentEnd) return undefined;
+      while (pos < segmentEnd) {
+        const pq = data[pos] >> 4, tq = data[pos] & 0x0f;
+        const step = 1 + (pq === 0 ? 64 : 128);
+        if (pq > 1 || tq > 3 || pos + step > segmentEnd) return undefined;
+        dqt.add(tq);
+        pos += step;
+      }
+    } else if (marker === 0xc4) {
+      let pos = offset + 2;
+      if (pos >= segmentEnd) return undefined;
+      while (pos < segmentEnd) {
+        if (pos + 17 > segmentEnd) return undefined;
+        const tc = data[pos] >> 4, th = data[pos] & 0x0f;
+        if (tc > 1 || th > 3) return undefined;
+        let symbols = 0;
+        for (let k = 0; k < 16; k++) symbols += data[pos + 1 + k];
+        if (pos + 17 + symbols > segmentEnd) return undefined;
+        dht.add((tc << 4) | th);
+        pos += 17 + symbols;
+      }
+    } else if (marker === 0xc0 || marker === 0xc1 || marker === 0xc2) {
       if (segmentLength < 11) return undefined;
+      const precision = data[offset + 2];
+      if (marker === 0xc0 ? precision !== 8 : precision !== 8 && precision !== 12) return undefined;
       const components = data[offset + 7];
       if (components < 1 || segmentLength !== 8 + 3 * components) return undefined;
       const ids = new Set<number>();
-      for (let i = 0; i < components; i++) ids.add(data[offset + 8 + i * 3]);
+      for (let i = 0; i < components; i++) {
+        const id = data[offset + 8 + i * 3];
+        const sampling = data[offset + 9 + i * 3];
+        const tq = data[offset + 10 + i * 3];
+        if (!(sampling >> 4) || !(sampling & 0x0f) || tq > 3 || !dqt.has(tq)) return undefined;
+        ids.add(id);
+      }
       if (ids.size !== components) return undefined;
       const height = view.getUint16(offset + 3, false), width = view.getUint16(offset + 5, false);
       if (!width || !height) return undefined;
@@ -178,13 +212,17 @@ function jpegDimensions(data: Uint8Array): { width: number; height: number } | u
       if (!dimensions || !frameComponents || segmentLength < 6) return undefined;
       const scanComponents = data[offset + 2];
       if (scanComponents < 1 || scanComponents > frameComponents.size || segmentLength !== 6 + 2 * scanComponents) return undefined;
+      const ss = data[offset + 3 + scanComponents * 2], se = data[offset + 4 + scanComponents * 2];
       const selectors = new Set<number>();
       for (let i = 0; i < scanComponents; i++) {
         const selector = data[offset + 3 + i * 2];
-        if (!frameComponents.has(selector) || selectors.has(selector)) return undefined;
+        const tables = data[offset + 4 + i * 2];
+        const td = tables >> 4, ta = tables & 0x0f;
+        if (!frameComponents.has(selector) || selectors.has(selector) || td > 3 || ta > 3) return undefined;
+        if ((ss === 0 && !dht.has(td)) || (se > 0 && !dht.has(0x10 | ta))) return undefined;
         selectors.add(selector);
       }
-      let scan = offset + segmentLength;
+      let scan = segmentEnd;
       let hasEntropy = false;
       while (scan < data.length) {
         if (data[scan] !== 0xff) { hasEntropy = true; scan++; continue; }
@@ -200,7 +238,7 @@ function jpegDimensions(data: Uint8Array): { width: number; height: number } | u
       }
       return undefined;
     }
-    offset += segmentLength;
+    offset = segmentEnd;
   }
   return undefined;
 }

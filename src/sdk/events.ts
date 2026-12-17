@@ -101,12 +101,24 @@ function isEventStream(contentType: string | undefined): boolean {
   return contentType.split(';', 1)[0]?.trim().toLowerCase() === 'text/event-stream';
 }
 
+function singleContentType(rawHeaders: string[]): string | undefined {
+  let found: string | undefined;
+  for (let i = 0; i + 1 < rawHeaders.length; i += 2) {
+    if (rawHeaders[i]?.toLowerCase() !== 'content-type') continue;
+    if (found !== undefined) return undefined;
+    found = rawHeaders[i + 1];
+  }
+  return found;
+}
+
 function disconnectedResponse(): RelayError {
   return new RelayError('disconnected', 'The connection closed before the response completed.');
 }
 
 function eventResponseError(status: number, detail: { error?: string } | null): RelayError {
-  if (status === 503 && detail?.error === 'busy') return new RelayError('busy', 'Too many damage event subscribers.');
+  if (status === 503 && detail?.error === 'busy') {
+    return new RelayError('busy', 'Too many damage event subscribers.', { data: { httpStatus: status } });
+  }
   return responseError(status, detail);
 }
 
@@ -178,8 +190,7 @@ function connectNode(endpoint: DamageEventEndpoint, where: Extract<Plan, { kind:
       readNodeErrorBody(status, response, link);
       return;
     }
-    const distinctTypes = response.headersDistinct?.['content-type'];
-    if ((distinctTypes && distinctTypes.length > 1) || !isEventStream(distinctTypes?.[0] ?? response.headers['content-type'])) {
+    if (!isEventStream(singleContentType(response.rawHeaders))) {
       link.fail(new RelayError('protocol_error', 'Expected a text/event-stream response'));
       return;
     }
@@ -190,9 +201,12 @@ function connectNode(endpoint: DamageEventEndpoint, where: Extract<Plan, { kind:
     response.once('close', () => { if (!response.complete) link.ended(); });
   });
   link.setAbort(() => {
-    activeResponse?.destroy();
-    sent.destroy();
-    if (sent.socket) sent.socket.destroy();
+    if (activeResponse && !activeResponse.complete) {
+      activeResponse.destroy();
+    } else {
+      sent.destroy();
+      sent.socket?.destroy();
+    }
   });
   sent.once('error', (error) => link.transportFailure(error));
   sent.end();
@@ -220,7 +234,6 @@ async function connectFetch(endpoint: DamageEventEndpoint, link: DamageLink): Pr
     }
     const status = response.status;
     if (status >= 300 && status < 400) {
-      void response.body?.cancel().catch(() => {});
       link.fail(new RelayError('component_failed', REDIRECT_REFUSAL));
       return;
     }
@@ -239,7 +252,6 @@ async function connectFetch(endpoint: DamageEventEndpoint, link: DamageLink): Pr
       return;
     }
     if (!isEventStream(response.headers.get('content-type') ?? undefined)) {
-      void response.body?.cancel().catch(() => {});
       link.fail(new RelayError('protocol_error', 'Expected a text/event-stream response'));
       return;
     }
@@ -328,6 +340,11 @@ class DamageLink {
   }
 
   close(): void {
+    this.events.length = 0;
+    if (this.phase.name === 'closed') {
+      this.phase = { name: 'closed', error: this.phase.error, clean: true };
+      return;
+    }
     this.finish(new RelayError('disconnected', 'Damage event stream closed.'), true);
   }
 
@@ -381,11 +398,11 @@ class DamageLink {
   }
 
   private read(): Promise<IteratorResult<DamageEvent>> {
+    const event = this.events.shift();
+    if (event) return Promise.resolve({ done: false, value: event });
     if (this.phase.name === 'closed') {
       return this.phase.clean ? Promise.resolve({ done: true, value: undefined }) : Promise.reject(this.phase.error);
     }
-    const event = this.events.shift();
-    if (event) return Promise.resolve({ done: false, value: event });
     return new Promise((resolve, reject) => { this.readers.push({ resolve, reject }); });
   }
 
@@ -509,7 +526,7 @@ class DamageLink {
     clearTimeout(this.timer);
     this.endpoint.signal?.removeEventListener('abort', this.cancel);
     this.clearParser();
-    this.events.length = 0;
+    if (clean || connecting) this.events.length = 0;
     if (connecting) this.ready.reject(error);
     for (const reader of this.readers.splice(0)) {
       if (clean) reader.resolve({ done: true, value: undefined });

@@ -1312,13 +1312,19 @@ test('screenshot rejects malformed or incomplete JPEG responses', async () => {
     shortSof.writeUInt16BE(10, 2);
     const mismatchedSof = sof0(320, 240, 3);
     mismatchedSof.writeUInt16BE(12, 2);
+    const badPrecision = Buffer.from(valid);
+    const sofOffset = badPrecision.indexOf(Buffer.from([0xff, 0xc0]));
+    assert.ok(sofOffset >= 0);
+    badPrecision[sofOffset + 4] = 12;
     const cases = [
       ['SOF without SOS', Buffer.concat([Buffer.from([0xff, 0xd8]), sof0(320, 240), Buffer.from([0xff, 0xd9])])],
       ['SOF with zero components', Buffer.concat([Buffer.from([0xff, 0xd8]), zeroComponents, Buffer.from([0xff, 0xd9])])],
       ['SOF length below the minimum', Buffer.concat([Buffer.from([0xff, 0xd8]), shortSof, Buffer.from([0xff, 0xd9])])],
       ['SOF length mismatched with components', Buffer.concat([Buffer.from([0xff, 0xd8]), mismatchedSof, Buffer.from([0xff, 0xd9])])],
+      ['SOF0 with invalid sample precision', badPrecision],
       ['SOS without entropy data', Buffer.concat([Buffer.from([0xff, 0xd8]), sof0(320, 240), sos(1), Buffer.from([0xff, 0xd9])])],
       ['SOS followed by double EOI without scan data', Buffer.concat([Buffer.from([0xff, 0xd8]), sof0(320, 240), sos(1), Buffer.from([0xff, 0xd9, 0xff, 0xd9])])],
+      ['trailing EOI after valid JPEG', Buffer.concat([valid, Buffer.from([0xff, 0xd9])])],
       ['SOS referencing an undeclared component', Buffer.concat([Buffer.from([0xff, 0xd8]), sof0(320, 240, 1), sos(2), Buffer.from([0x12, 0x34, 0xff, 0xd9])])],
       ['early EOI before SOF', Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xd9]), valid.subarray(2)])],
     ];

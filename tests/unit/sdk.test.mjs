@@ -1157,3 +1157,26 @@ test('custom transport damage events send the Host header for connect', async ()
     await new Promise(resolve => server.close(resolve));
   }
 });
+
+test('damage events drain queued frames before reporting remote disconnect', async () => {
+  for (const [transport, extra] of sseTransports) {
+    const server = createServer((request, response) => {
+      response.writeHead(200, { 'content-type': 'text/event-stream' });
+      response.write(sseReady(800, 600));
+      response.write(sseDamage({ sequence: 1, timestamp_us: 10, width: 800, height: 600, full: false, rects: [{ x: 0, y: 0, width: 10, height: 10 }] }));
+      response.end(sseDamage({ sequence: 2, timestamp_us: 20, width: 800, height: 600, full: true, rects: [] }));
+    });
+    await withServer(server, async (url) => {
+      const stream = await damageEvents({ url, timeout: 5000, ...extra });
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      const iterator = stream[Symbol.asyncIterator]();
+      const first = await iterator.next();
+      const second = await iterator.next();
+      assert.equal(first.done, false, transport);
+      assert.equal(first.value.sequence, 1, transport);
+      assert.equal(second.done, false, transport);
+      assert.equal(second.value.sequence, 2, transport);
+      await assert.rejects(iterator.next(), { code: 'DISCONNECTED', reason: 'disconnected' });
+    });
+  }
+});

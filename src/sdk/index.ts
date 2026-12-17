@@ -178,7 +178,7 @@ function nodeRequest<Result>(server: Server, where: Extract<Plan, { kind: 'node'
       response.on('data', (chunk: Buffer) => {
         if (settled) return;
         if (!bytes.append(chunk)) {
-          settle(() => { bytes.release(); reject(new RelayError('protocol_error', 'Response exceeds 8 MiB')); });
+          settle(() => { reject(new RelayError('protocol_error', 'Response exceeds 8 MiB')); });
           sent.destroy();
           return;
         }
