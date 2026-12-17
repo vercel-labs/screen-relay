@@ -1,3 +1,4 @@
+#include "core/image-scale.hpp"
 #include "core/screenshot-query.hpp"
 #include <cstdio>
 #include <cstdlib>
@@ -18,6 +19,27 @@ void require(bool condition, const char* message) {
 bool parse(const Args& args, relay::CropRect& rect, std::string& error, double scale_x = 2.0,
            double scale_y = 2.0) {
   return relay::parseRegionQuery(args, scale_x, scale_y, 3024, 1964, rect, error);
+}
+
+std::vector<uint8_t> stripedBgra(int width, int height) {
+  std::vector<uint8_t> pixels(size_t(width) * size_t(height) * 4u);
+  for (int y = 0; y < height; ++y) {
+    for (int x = 0; x < width; ++x) {
+      const uint8_t value = (x & 1) ? 255 : 0;
+      uint8_t* pixel = pixels.data() + (size_t(y) * size_t(width) + size_t(x)) * 4u;
+      pixel[0] = value;
+      pixel[1] = value;
+      pixel[2] = value;
+      pixel[3] = 255;
+    }
+  }
+  return pixels;
+}
+
+std::vector<uint8_t> scaleBgra(const std::vector<uint8_t>& src, int src_w, int src_h, int dst_w, int dst_h) {
+  std::vector<uint8_t> dst(size_t(dst_w) * size_t(dst_h) * 4u, 0);
+  relay::scaleRgbaFrame(src.data(), src_w * 4, src_w, src_h, dst.data(), dst_w * 4, dst_w, dst_h);
+  return dst;
 }
 }  // namespace
 
@@ -64,49 +86,46 @@ int main() {
           "unrelated keys are ignored");
 
   relay::ScreenshotOptions options;
-  std::string option_error;
 
-  require(relay::parseScreenshotOptions({}, options, option_error), "bare screenshot options are valid");
+  require(relay::parseScreenshotOptions({}, options), "bare screenshot options are valid");
   require(options.format == relay::ScreenshotFormat::png, "format defaults to png");
   require(options.max_width == 0, "width defaults to the source width");
   require(options.quality == relay::default_jpeg_quality, "quality defaults to the JPEG default");
-  require(option_error.empty(), "a valid parse clears the error");
 
   require(std::string(relay::screenshotContentType(relay::ScreenshotFormat::png)) == "image/png",
           "png content type");
   require(std::string(relay::screenshotContentType(relay::ScreenshotFormat::jpeg)) == "image/jpeg",
           "jpeg content type");
 
-  require(relay::parseScreenshotOptions({{"width", "1024"}, {"format", "jpeg"}, {"quality", "55"}}, options,
-                                        option_error),
+  require(relay::parseScreenshotOptions({{"width", "1024"}, {"format", "jpeg"}, {"quality", "55"}}, options),
           "a jpeg screenshot with width and quality is valid");
   require(options.format == relay::ScreenshotFormat::jpeg, "format parses jpeg");
   require(options.max_width == 1024, "width parses as max_width");
   require(options.quality == 55, "quality parses");
-  require(option_error.empty(), "valid jpeg options leave the error empty");
 
-  require(relay::parseScreenshotOptions({{"format", "jpg"}}, options, option_error), "jpg is accepted");
-  require(options.format == relay::ScreenshotFormat::jpeg, "jpg maps to jpeg");
-  require(options.max_width == 0 && options.quality == relay::default_jpeg_quality,
+  require(!relay::parseScreenshotOptions({{"format", "jpg"}}, options), "jpg is rejected");
+  require(relay::parseScreenshotOptions({{"format", "jpeg"}}, options), "jpeg is accepted");
+  require(options.format == relay::ScreenshotFormat::jpeg && options.max_width == 0 &&
+              options.quality == relay::default_jpeg_quality,
           "a new parse resets absent width and quality to defaults");
 
-  require(relay::parseScreenshotOptions({{"width", "1024"}}, options, option_error),
+  require(relay::parseScreenshotOptions({{"width", "1024"}}, options),
           "width without format is valid");
   require(options.format == relay::ScreenshotFormat::png, "width alone keeps png");
   require(options.max_width == 1024, "width alone sets max_width");
   require(options.quality == relay::default_jpeg_quality, "width alone keeps the default quality");
 
-  require(relay::parseScreenshotOptions({{"format", "png"}, {"width", "16384"}}, options, option_error),
+  require(relay::parseScreenshotOptions({{"format", "png"}, {"width", "16384"}}, options),
           "an explicit png with the maximum width is valid");
   require(options.format == relay::ScreenshotFormat::png && options.max_width == 16384,
           "png with maximum width parses");
-  require(relay::parseScreenshotOptions({{"width", "1"}}, options, option_error), "the minimum width is valid");
+  require(relay::parseScreenshotOptions({{"width", "1"}}, options), "the minimum width is valid");
   require(options.max_width == 1, "width 1 parses");
 
-  require(relay::parseScreenshotOptions({{"format", "jpeg"}, {"quality", "1"}}, options, option_error),
+  require(relay::parseScreenshotOptions({{"format", "jpeg"}, {"quality", "1"}}, options),
           "the minimum JPEG quality is valid");
   require(options.quality == 1, "quality 1 parses");
-  require(relay::parseScreenshotOptions({{"quality", "100"}, {"format", "jpeg"}}, options, option_error),
+  require(relay::parseScreenshotOptions({{"quality", "100"}, {"format", "jpeg"}}, options),
           "the maximum JPEG quality is valid when format follows quality");
   require(options.quality == 100 && options.format == relay::ScreenshotFormat::jpeg,
           "quality 100 parses regardless of key order");
@@ -120,67 +139,55 @@ int main() {
                                          {"units", "px"},
                                          {"window", "42"},
                                          {"isolated", "1"}},
-                                        options, option_error),
+                                        options),
           "unrelated keys are ignored by option parsing");
   require(options.format == relay::ScreenshotFormat::jpeg && options.max_width == 800 &&
               options.quality == relay::default_jpeg_quality,
           "unrelated keys do not change screenshot options");
 
-  require(!relay::parseScreenshotOptions({{"format", "webp"}}, options, option_error),
+  require(!relay::parseScreenshotOptions({{"format", "webp"}}, options),
           "an unknown format is rejected");
-  require(option_error == "format must be png or jpeg", "unknown format message");
-  require(!relay::parseScreenshotOptions({{"format", ""}}, options, option_error),
+  require(!relay::parseScreenshotOptions({{"format", ""}}, options),
           "an empty format is rejected");
-  require(option_error == "format must be png or jpeg", "empty format message");
 
-  require(!relay::parseScreenshotOptions({{"width", "0"}}, options, option_error), "a zero width is rejected");
-  require(option_error == "width must be a positive integer", "zero width message");
-  require(!relay::parseScreenshotOptions({{"width", "-1"}}, options, option_error),
+  require(!relay::parseScreenshotOptions({{"width", "0"}}, options), "a zero width is rejected");
+  require(!relay::parseScreenshotOptions({{"width", "-1"}}, options),
           "a negative width is rejected");
-  require(!relay::parseScreenshotOptions({{"width", "abc"}}, options, option_error), "a text width is rejected");
-  require(!relay::parseScreenshotOptions({{"width", "16385"}}, options, option_error),
+  require(!relay::parseScreenshotOptions({{"width", "abc"}}, options), "a text width is rejected");
+  require(!relay::parseScreenshotOptions({{"width", "16385"}}, options),
           "a width above the maximum is rejected");
-  require(!relay::parseScreenshotOptions({{"width", ""}}, options, option_error), "an empty width is rejected");
-  require(!relay::parseScreenshotOptions({{"width", "123456"}}, options, option_error),
+  require(!relay::parseScreenshotOptions({{"width", ""}}, options), "an empty width is rejected");
+  require(!relay::parseScreenshotOptions({{"width", "123456"}}, options),
           "a width over five digits is rejected");
-  require(option_error == "width must be a positive integer", "invalid width message");
 
-  require(!relay::parseScreenshotOptions({{"format", "jpeg"}, {"quality", "0"}}, options, option_error),
+  require(!relay::parseScreenshotOptions({{"format", "jpeg"}, {"quality", "0"}}, options),
           "a zero quality is rejected");
-  require(option_error == "quality must be an integer between 1 and 100", "zero quality message");
-  require(!relay::parseScreenshotOptions({{"format", "jpeg"}, {"quality", "101"}}, options, option_error),
+  require(!relay::parseScreenshotOptions({{"format", "jpeg"}, {"quality", "101"}}, options),
           "a quality above the maximum is rejected");
-  require(!relay::parseScreenshotOptions({{"format", "jpeg"}, {"quality", "-5"}}, options, option_error),
+  require(!relay::parseScreenshotOptions({{"format", "jpeg"}, {"quality", "-5"}}, options),
           "a negative quality is rejected");
-  require(!relay::parseScreenshotOptions({{"format", "jpeg"}, {"quality", "abc"}}, options, option_error),
+  require(!relay::parseScreenshotOptions({{"format", "jpeg"}, {"quality", "abc"}}, options),
           "a text quality is rejected");
-  require(option_error == "quality must be an integer between 1 and 100", "invalid quality message");
 
-  require(!relay::parseScreenshotOptions({{"quality", "55"}}, options, option_error),
+  require(!relay::parseScreenshotOptions({{"quality", "55"}}, options),
           "quality without jpeg is rejected");
-  require(option_error == "quality is only supported for jpeg", "quality without format message");
-  require(!relay::parseScreenshotOptions({{"format", "png"}, {"quality", "55"}}, options, option_error),
+  require(!relay::parseScreenshotOptions({{"format", "png"}, {"quality", "55"}}, options),
           "quality with png is rejected");
-  require(!relay::parseScreenshotOptions({{"quality", "55"}, {"format", "png"}}, options, option_error),
+  require(!relay::parseScreenshotOptions({{"quality", "55"}, {"format", "png"}}, options),
           "quality before png is rejected");
-  require(option_error == "quality is only supported for jpeg", "quality with png message");
 
-  require(!relay::parseScreenshotOptions({{"format", "jpeg"}, {"format", "png"}}, options, option_error),
+  require(!relay::parseScreenshotOptions({{"format", "jpeg"}, {"format", "png"}}, options),
           "a duplicate format is rejected");
-  require(option_error == "duplicate format argument", "duplicate format message");
-  require(!relay::parseScreenshotOptions({{"width", "100"}, {"width", "200"}}, options, option_error),
+  require(!relay::parseScreenshotOptions({{"width", "100"}, {"width", "200"}}, options),
           "a duplicate width is rejected");
-  require(option_error == "duplicate width argument", "duplicate width message");
-  require(!relay::parseScreenshotOptions({{"format", "jpeg"}, {"quality", "50"}, {"quality", "60"}}, options,
-                                         option_error),
+  require(!relay::parseScreenshotOptions({{"format", "jpeg"}, {"quality", "50"}, {"quality", "60"}}, options),
           "a duplicate quality is rejected");
-  require(option_error == "duplicate quality argument", "duplicate quality message");
 
-  require(relay::parseScreenshotOptions({{"format", "jpeg"}}, options, option_error),
+  require(relay::parseScreenshotOptions({{"format", "jpeg"}}, options),
           "a valid request parses after a rejected one");
-  require(option_error.empty() && options.format == relay::ScreenshotFormat::jpeg && options.max_width == 0 &&
+  require(options.format == relay::ScreenshotFormat::jpeg && options.max_width == 0 &&
               options.quality == relay::default_jpeg_quality,
-          "a valid parse clears the error and resets options");
+          "a valid parse resets options");
 
   int dst_width = 0;
   int dst_height = 0;
@@ -209,6 +216,27 @@ int main() {
   require(dst_width == 1 && dst_height == 1, "a tiny wide frame clamps height to one");
   require(relay::scaledScreenshotSize(2, 1000, 1, dst_width, dst_height), "a very tall frame is scaled");
   require(dst_width == 1 && dst_height == 500, "a tall frame scales proportionally");
+
+  const auto stripes_4x2 = stripedBgra(4, 2);
+  require(scaleBgra(stripes_4x2, 4, 2, 4, 2) == stripes_4x2, "a 1:1 scale preserves pixels");
+
+  const auto scaled_3x2 = scaleBgra(stripes_4x2, 4, 2, 3, 2);
+  const uint8_t expected_columns[3] = {64, 128, 191};
+  for (int y = 0; y < 2; ++y) {
+    for (int x = 0; x < 3; ++x) {
+      const uint8_t* pixel = scaled_3x2.data() + (size_t(y) * 3u + size_t(x)) * 4u;
+      require(pixel[0] == expected_columns[x] && pixel[1] == expected_columns[x] &&
+                  pixel[2] == expected_columns[x] && pixel[3] == 255,
+              "4x2 to 3x2 uses exact fractional overlap weights");
+    }
+  }
+
+  const auto scaled_2x1 = scaleBgra(stripes_4x2, 4, 2, 2, 1);
+  for (int x = 0; x < 2; ++x) {
+    const uint8_t* pixel = scaled_2x1.data() + size_t(x) * 4u;
+    require(pixel[0] == 128 && pixel[1] == 128 && pixel[2] == 128 && pixel[3] == 255,
+            "2:1 scaling computes the exact average");
+  }
 
   std::puts("screenshot query checks passed");
   return 0;
