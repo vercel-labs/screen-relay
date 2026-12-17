@@ -11,9 +11,39 @@
 
 namespace relay {
 constexpr size_t max_input_batch = 256;
+/** NSL1 message type numbers from PROTOCOL.md. */
+enum class MessageType : uint8_t {
+  frame = 1,
+  ack = 2,
+  input = 3,
+  control_ready = 4,
+  input_reply = 5,
+  cursor = 6,
+  clipboard = 7,
+  audio = 8,
+  mic = 9,
+  audio_state = 10,
+  track_mask = 11
+};
+constexpr size_t nsl1_header_size = 20;
+/** One decoded NSL1 message header. */
+struct Nsl1Header {
+  MessageType type = MessageType::ack;
+  uint16_t flags = 0;
+  uint32_t generation = 0;
+  uint32_t sequence = 0;
+  uint32_t length = 0;
+};
 uint16_t u16(const uint8_t* p);
 uint32_t u32(const uint8_t* p);
 void put(uint8_t* p, uint64_t value, unsigned count);
+/**
+ * Decodes the 20-byte NSL1 header of one message, rejecting a missing magic, another version, an unknown type,
+ * a zero generation, and a length that disagrees with size.
+ */
+bool parseNsl1Header(const uint8_t* data, size_t size, Nsl1Header& out);
+/** Writes every byte of a 20-byte NSL1 header so no reserved byte is left to the caller's buffer. */
+void writeNsl1Header(uint8_t* dst, MessageType type, uint16_t flags, uint32_t generation, uint32_t sequence, uint32_t length);
 InputEvent inputEvent(const uint8_t* p);
 /** Validates an /input Content-Length header and returns 0 or the HTTP error status. */
 unsigned inputLength(const std::string& text, uint64_t& length);
@@ -44,10 +74,6 @@ struct ConnectionPlan {
 constexpr size_t max_viewers = 4;
 constexpr uint16_t close_taken = 4001;
 constexpr uint16_t close_busy = 4003;
-constexpr uint8_t message_audio = 8;
-constexpr uint8_t message_mic = 9;
-constexpr uint8_t message_audio_state = 10;
-constexpr uint8_t message_track_mask = 11;
 constexpr uint16_t audio_flag_pcm = 1;
 constexpr uint8_t track_video = 1;
 constexpr uint8_t track_audio = 2;
@@ -55,7 +81,7 @@ constexpr uint8_t track_release_input = 4;
 /** Largest type 9 payload: 40 ms of mono 48 kHz PCM16. */
 constexpr size_t max_mic_bytes = 3840;
 /** Largest inbound message on an audio socket: a header and the largest mic payload. */
-constexpr size_t max_audio_inbound = 20 + max_mic_bytes;
+constexpr size_t max_audio_inbound = nsl1_header_size + max_mic_bytes;
 /** A decoded type 11 track mask. */
 struct TrackMask {
   bool video = true;
@@ -98,6 +124,7 @@ RtcOfferOutcome classifyRtcOffer(bool settled, bool hasAnswer, bool sessionClose
 unsigned rtcOfferErrorStatus(const std::string& error);
 /**
  * The builders below fill out with pre zero bytes of caller padding followed by one NSL1 message.
+ * They resize out to the exact message size and may reuse an existing allocation.
  * frameMessage and cursorMessage return false when the payload must not be sent.
  */
 bool frameMessage(std::vector<uint8_t>& out, size_t pre, uint32_t generation, uint32_t lastSequence, const EncodedFrame& frame,
@@ -105,6 +132,8 @@ bool frameMessage(std::vector<uint8_t>& out, size_t pre, uint32_t generation, ui
 /** Zero-copy NSL1 video builder using an explicit per-viewer sequence number for a shared EncodedFrame. */
 bool frameMessage(std::vector<uint8_t>& out, size_t pre, uint32_t generation, uint32_t lastSequence, uint32_t sequence,
                   const EncodedFrame& frame, uint16_t width, uint16_t height);
+/** True for a cursor whose extents fit the protocol, whose pixels match them, and whose hotspot lies inside the image. */
+bool validCursor(const CursorImage& cursor);
 bool cursorMessage(std::vector<uint8_t>& out, size_t pre, uint32_t generation, const CursorImage& cursor);
 void controlReady(std::vector<uint8_t>& out, size_t pre, uint32_t generation, uint16_t width, uint16_t height);
 /** Tells a controlling /stream viewer that the desktop clipboard changed; it reads the text from /clipboard. */

@@ -416,13 +416,13 @@ int main() {
     const uint8_t expected[] = {0, 'N', 'S', 'L', '1', 1, 7, 0, 0, 0, 0, 0, 9, 0, 0, 0, 0, 0, 0, 0, 0};
     assert(notice == std::vector<uint8_t>(expected, expected + sizeof(expected)));
   }
+  const auto hex = [](const std::vector<uint8_t>& bytes) {
+    static const char digits[] = "0123456789abcdef";
+    std::string text;
+    for (uint8_t byte : bytes) { text += digits[byte >> 4]; text += digits[byte & 15]; }
+    return text;
+  };
   {
-    const auto hex = [](const std::vector<uint8_t>& bytes) {
-      static const char digits[] = "0123456789abcdef";
-      std::string text;
-      for (uint8_t byte : bytes) { text += digits[byte >> 4]; text += digits[byte & 15]; }
-      return text;
-    };
     std::vector<uint8_t> audio;
     AudioFrame frame;
     frame.capture_us = 0x0001020304050607ULL;
@@ -450,16 +450,99 @@ int main() {
     two.capture_us = 1;
     two.pcm = {0x01, 0x02};
     assert(!audioMessage(audio, 0, 5, 7, AudioFormat::pcm, two));
-    for (uint8_t byte = 0; byte < 8; ++byte) {
+    for (unsigned byte = 0; byte < 256; ++byte) {
       TrackMask mask;
-      assert(trackMask(byte, mask));
+      const bool known = (byte & ~unsigned(track_video | track_audio | track_release_input)) == 0;
+      assert(trackMask(uint8_t(byte), mask) == known);
+      if (!known) continue;
       assert(mask.video == bool(byte & track_video) && mask.audio == bool(byte & track_audio) &&
              mask.release_input == bool(byte & track_release_input));
     }
-    TrackMask mask;
-    assert(!trackMask(8, mask) && !trackMask(0xff, mask));
-    TrackMask six;
-    assert(trackMask(6, six) && !six.video && six.audio && six.release_input);
+  }
+  {
+    std::vector<uint8_t> bytes(nsl1_header_size + 4, 0xaa);
+    writeNsl1Header(bytes.data(), MessageType::track_mask, 0, 0x01020304, 0x05060708, 4);
+    assert(hex(bytes) == "4e534c31010b0000010203040506070800000004aaaaaaaa");
+    Nsl1Header header;
+    assert(parseNsl1Header(bytes.data(), bytes.size(), header));
+    assert(header.type == MessageType::track_mask && !header.flags && header.generation == 0x01020304 &&
+           header.sequence == 0x05060708 && header.length == 4);
+    std::vector<uint8_t> valid(nsl1_header_size + 4);
+    writeNsl1Header(valid.data(), MessageType::cursor, 0, 1, 2, 4);
+    assert(parseNsl1Header(valid.data(), valid.size(), header));
+    assert(header.type == MessageType::cursor && !header.flags && header.generation == 1 && header.sequence == 2 &&
+           header.length == 4);
+    auto zero_generation = valid;
+    writeNsl1Header(zero_generation.data(), MessageType::cursor, 0, 0, 2, 4);
+    assert(!parseNsl1Header(zero_generation.data(), zero_generation.size(), header));
+    assert(!parseNsl1Header(valid.data(), valid.size() - 1, header));
+    assert(!parseNsl1Header(nullptr, 0, header) && !parseNsl1Header(nullptr, nsl1_header_size, header));
+    for (size_t i = 0; i < nsl1_header_size; ++i) {
+      auto mutated = valid;
+      mutated[i] = uint8_t(mutated[i] ^ 0x80);
+      assert(parseNsl1Header(mutated.data(), mutated.size(), header) == (i >= 6 && i <= 15));
+    }
+  }
+  {
+    EncodedFrame frame;
+    frame.keyframe = true;
+    frame.width = 64;
+    frame.height = 32;
+    frame.pts_us = 0x0001020304050607LL;
+    frame.annex_b = {0x00, 0x00, 0x00, 0x01, 0x67, 0x42};
+    std::vector<uint8_t> out;
+    assert(frameMessage(out, 0, 5, 0, 1, frame, 64, 32));
+    assert(hex(out) == "4e534c3101010001000000050000000100000012004000200001020304050607000000016742");
+    EncodedFrame delta = frame;
+    delta.keyframe = false;
+    assert(!frameMessage(out, 0, 5, 0, 1, delta, 64, 32) && frameMessage(out, 0, 5, 1, 2, delta, 64, 32));
+    assert(!frameMessage(out, 0, 5, 0, 0, frame, 64, 32) && !frameMessage(out, 0, 5, 1, 3, frame, 64, 32));
+    assert(!frameMessage(out, 0, 5, 0, 1, frame, 63, 32) && !frameMessage(out, 0, 5, 0, 1, frame, 64, 31));
+    CursorImage cursor;
+    cursor.width = 2;
+    cursor.height = 1;
+    cursor.xhot = 1;
+    cursor.rgba = {0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88};
+    assert(cursorMessage(out, 0, 9, cursor));
+    assert(hex(out) == "4e534c310106000000000009000000000000001000020001000100001122334455667788");
+    assert(cursorMessage(out, 0, 9, CursorImage{}));
+    assert(out.size() == 28 && hex(std::vector<uint8_t>(out.end() - 8, out.end())) == "0000000000000000");
+    const auto rejects = [&](auto mutate) {
+      CursorImage image = cursor;
+      mutate(image);
+      return !cursorMessage(out, 0, 9, image);
+    };
+    assert(rejects([](CursorImage& c) { c.xhot = 2; }));
+    assert(rejects([](CursorImage& c) { c.rgba.pop_back(); }));
+    assert(rejects([](CursorImage& c) {
+      c.width = uint16_t(CursorImage::max_extent + 1);
+      c.rgba.resize(size_t(c.width) * c.height * 4);
+    }));
+    assert(rejects([](CursorImage& c) { c.rgba.clear(); c.width = 0; c.height = 0; c.xhot = 1; }));
+    AudioFrame sound;
+    sound.opus = {0xaa, 0xbb};
+    const auto reused = [](auto&& build) {
+      const size_t pre = size_t(LWS_PRE);
+      std::vector<uint8_t> dirty(pre + 4096, 0xaa), clean;
+      build(dirty, pre);
+      build(clean, pre);
+      return dirty == clean && dirty.size() > pre;
+    };
+    assert(reused([&](std::vector<uint8_t>& bytes, size_t pre) { controlReady(bytes, pre, 7, 1280, 720); }));
+    assert(reused([&](std::vector<uint8_t>& bytes, size_t pre) { clipboardNotice(bytes, pre, 9); }));
+    assert(reused([&](std::vector<uint8_t>& bytes, size_t pre) { inputReply(bytes, pre, 7, 3, InputStatus::ok); }));
+    assert(reused([&](std::vector<uint8_t>& bytes, size_t pre) { assert(frameMessage(bytes, pre, 5, 0, 1, frame, 64, 32)); }));
+    assert(reused([&](std::vector<uint8_t>& bytes, size_t pre) { assert(cursorMessage(bytes, pre, 9, cursor)); }));
+    assert(reused([&](std::vector<uint8_t>& bytes, size_t pre) { assert(audioMessage(bytes, pre, 5, 7, AudioFormat::opus, sound)); }));
+    assert(reused([&](std::vector<uint8_t>& bytes, size_t pre) { audioStateMessage(bytes, pre, 3, 0x2b, 0x0102); }));
+    std::vector<uint8_t> reuse;
+    assert(frameMessage(reuse, size_t(LWS_PRE), 5, 0, 1, frame, 64, 32));
+    assert(audioMessage(reuse, size_t(LWS_PRE), 5, 7, AudioFormat::opus, sound));
+    audioStateMessage(reuse, size_t(LWS_PRE), 3, 0x2b, 0x0102);
+    assert(frameMessage(reuse, size_t(LWS_PRE), 5, 0, 1, frame, 64, 32));
+    std::vector<uint8_t> fresh;
+    assert(frameMessage(fresh, size_t(LWS_PRE), 5, 0, 1, frame, 64, 32));
+    assert(reuse == fresh);
   }
   {
     struct Fake final : ClipboardBackend {
