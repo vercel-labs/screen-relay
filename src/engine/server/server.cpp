@@ -1381,7 +1381,7 @@ int serve(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t le
         s->expireGrants();
         return jsonResponse(wsi, response, HTTP_STATUS_OK, "{\"revoked\":true}");
       }
-      if (path == "/metrics" || path == "/capabilities" || path == "/screenshot.png" || path == "/windows" || path == "/health") {
+      if (path == "/metrics" || path == "/capabilities" || path == "/screenshot.png" || path == "/screenshot" || path == "/windows" || path == "/health") {
         if (lws_hdr_total_length(wsi, WSI_TOKEN_GET_URI) <= 0) {
           return errorResponse(wsi, response, HTTP_STATUS_METHOD_NOT_ALLOWED, "method_not_allowed");
         }
@@ -1399,9 +1399,12 @@ int serve(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t le
             return errorResponse(wsi, response, HTTP_STATUS_SERVICE_UNAVAILABLE, "backend_unavailable");
           return jsonResponse(wsi, response, HTTP_STATUS_OK, json);
         }
-        if (path == "/screenshot.png") {
+        if (path == "/screenshot.png" || path == "/screenshot") {
           std::vector<std::pair<std::string, std::string>> args;
           if (!queryArguments(wsi, args)) return errorResponse(wsi, response, HTTP_STATUS_BAD_REQUEST, "invalid_query");
+          ScreenshotOptions options;
+          std::string optionsError;
+          if (!parseScreenshotOptions(args, options, optionsError)) return errorResponse(wsi, response, HTTP_STATUS_BAD_REQUEST, "invalid_query");
           CropRect rect;
           std::string regionError;
           const std::string* window = nullptr;
@@ -1428,7 +1431,7 @@ int serve(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t le
                                        int(s->height), rect, regionError)) {
             return errorResponse(wsi, response, HTTP_STATUS_BAD_REQUEST, "invalid_region");
           }
-          if (s->screenshot_client || !s->screenshot.request(rect)) {
+          if (s->screenshot_client || !s->screenshot.request(ScreenshotRequest{rect, options})) {
             return errorResponse(wsi, response, HTTP_STATUS_SERVICE_UNAVAILABLE, "busy");
           }
           s->screenshot_client = wsi; response->image_headers = false; response->offset = 0;
@@ -1449,7 +1452,7 @@ int serve(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t le
             "\",\"width\":" + std::to_string(s->width) + ",\"height\":" + std::to_string(s->height) +
             ",\"fps\":" + std::to_string(s->config.fps) +
             ",\"input\":{\"keyboard\":true,\"pointer\":true,\"buttons\":true,\"wheel\":true}," +
-            "\"screenshot\":\"/screenshot.png\",\"screenshot_region\":true" +
+            "\"screenshot\":\"/screenshot.png\",\"screenshot_region\":true,\"screenshot_formats\":[\"png\",\"jpeg\"]" +
             (backend.windows ? ",\"windows\":\"/windows\"" : "") +
             (backend.clips ? ",\"clips\":\"/clips\"" : "") +
             ",\"health\":\"/health\",\"control\":\"/control\",\"wayland\":" +
@@ -1929,7 +1932,8 @@ int serve(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t le
         lws_callback_on_writable(reply.client);
       }
       std::vector<uint8_t> image; std::string error;
-      if (s->screenshot.take(image, error)) {
+      ScreenshotFormat format = ScreenshotFormat::png;
+      if (s->screenshot.take(image, format, error)) {
         if (!s->screenshot_client) { s->screenshot.finish(); return 0; }
         auto* response = static_cast<HttpResponse*>(lws_wsi_user(s->screenshot_client));
         if (!response) { s->screenshot_client = nullptr; s->screenshot.finish(); return 0; }
@@ -1940,7 +1944,7 @@ int serve(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t le
           response->image_type = "application/json";
         } else {
           response->image_status = error.empty() ? HTTP_STATUS_OK : HTTP_STATUS_SERVICE_UNAVAILABLE;
-          response->image_type = error.empty() ? "image/png" : "application/json";
+          response->image_type = error.empty() ? screenshotContentType(format) : "application/json";
           if (!error.empty()) {
             std::cerr << "Screenshot failed: " << error << '\n';
             const std::string body = "{\"error\":\"screenshot_unavailable\"}";
