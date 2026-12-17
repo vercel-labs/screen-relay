@@ -1,0 +1,285 @@
+#include "server/damage-stream.hpp"
+
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <string>
+#include <vector>
+
+namespace {
+void require(bool condition, const char* message) {
+  if (!condition) {
+    std::fprintf(stderr, "damage-stream-test failed: %s\n", message);
+    std::exit(1);
+  }
+}
+}
+
+int main() {
+  using relay::DamageEvent;
+  using relay::DamageKind;
+  using relay::DamageStream;
+
+  require(DamageStream::max_subscribers == 8, "max_subscribers constant");
+  require(DamageStream::max_queued_events == 32, "max_queued_events constant");
+  require(DamageStream::max_wire_rects == 64, "max_wire_rects constant");
+  require(DamageStream::keepalive_interval_us == 15000000, "keepalive_interval_us constant");
+
+  DamageStream stream;
+  bool first = false;
+  const std::uint64_t a = stream.subscribe(1920, 1080, first);
+  require(a != 0, "first subscriber id is nonzero");
+  require(first, "first subscriber reported on 0 to 1 transition");
+  require(stream.subscriberCount() == 1, "subscriber count is one");
+  require(stream.hasPending(a), "new subscriber owes a ready event");
+
+  bool last = true;
+  const std::uint64_t b = stream.subscribe(1280, 720, first);
+  require(b != 0 && b > a, "second subscriber id is monotonic");
+  require(!first, "second subscriber is not first");
+  require(stream.subscriberCount() == 2, "subscriber count is two");
+
+  require(stream.unsubscribe(a, last), "unsubscribe first subscriber");
+  require(!last, "second subscriber remains");
+  require(stream.subscriberCount() == 1, "subscriber count is one after unsubscribe");
+  require(!stream.unsubscribe(a, last), "unsubscribing twice fails");
+  require(!last, "unknown unsubscribe clears last flag");
+  last = true;
+  require(stream.unsubscribe(b, last), "unsubscribe last subscriber");
+  require(last, "last subscriber transition reported");
+  require(stream.subscriberCount() == 0, "subscriber count is zero after unsubscribe");
+
+  DamageStream capacity;
+  std::vector<std::uint64_t> ids;
+  for (std::size_t i = 0; i < DamageStream::max_subscribers; ++i) {
+    bool was_first = true;
+    const std::uint64_t id = capacity.subscribe(800, 600, was_first);
+    require(id != 0, "capacity subscriber id is nonzero");
+    require(was_first == (i == 0), "capacity first subscriber flag");
+    if (!ids.empty()) require(id > ids.back(), "capacity ids are monotonic");
+    ids.push_back(id);
+  }
+  require(capacity.subscriberCount() == DamageStream::max_subscribers, "subscribers reach capacity");
+  bool was_first = true;
+  require(capacity.subscribe(800, 600, was_first) == 0, "ninth subscribe is rejected");
+  require(!was_first, "rejected subscribe clears first flag");
+  require(capacity.subscriberCount() == DamageStream::max_subscribers, "rejected subscribe leaves count");
+  bool was_last = true;
+  require(capacity.unsubscribe(ids[3], was_last), "unsubscribe frees a slot");
+  require(!was_last, "capacity is not empty after one unsubscribe");
+  was_first = true;
+  const std::uint64_t replacement = capacity.subscribe(800, 600, was_first);
+  require(replacement != 0, "subscribe succeeds after freeing a slot");
+  require(!was_first, "replacement is not first");
+  require(capacity.subscriberCount() == DamageStream::max_subscribers, "replacement restores capacity");
+
+  require(DamageStream::formatReady(1920, 1080) ==
+              "event: ready\ndata: {\"width\":1920,\"height\":1080}\n\n",
+          "ready wire framing");
+  require(DamageStream::formatKeepalive() == ": keepalive\n\n", "keepalive wire framing");
+
+  DamageEvent with_rects;
+  with_rects.sequence = 42;
+  with_rects.timestamp_us = 1234567;
+  with_rects.width = 1920;
+  with_rects.height = 1080;
+  with_rects.kind = DamageKind::rects;
+  with_rects.rects = {{1, 2, 3, 4}, {10, 20, 30, 40}};
+  require(DamageStream::formatDamage(with_rects) ==
+              "id: 42\nevent: damage\ndata: {\"sequence\":42,\"timestamp_us\":1234567,\"width\":1920,"
+              "\"height\":1080,\"full\":false,\"rects\":[{\"x\":1,\"y\":2,\"width\":3,\"height\":4},"
+              "{\"x\":10,\"y\":20,\"width\":30,\"height\":40}]}\n\n",
+          "damage with rects wire framing");
+
+  DamageEvent full;
+  full.sequence = 43;
+  full.timestamp_us = 7654321;
+  full.width = 1920;
+  full.height = 1080;
+  full.kind = DamageKind::full;
+  full.rects = {{1, 1, 1, 1}};
+  require(DamageStream::formatDamage(full) ==
+              "id: 43\nevent: damage\ndata: {\"sequence\":43,\"timestamp_us\":7654321,\"width\":1920,"
+              "\"height\":1080,\"full\":true,\"rects\":[]}\n\n",
+          "full damage wire framing omits rects");
+
+  DamageEvent oversized;
+  oversized.sequence = 44;
+  oversized.timestamp_us = 99;
+  oversized.width = 640;
+  oversized.height = 480;
+  oversized.kind = DamageKind::rects;
+  for (int i = 0; i < 65; ++i) oversized.rects.push_back({i, i, 2, 2});
+  require(DamageStream::formatDamage(oversized) ==
+              "id: 44\nevent: damage\ndata: {\"sequence\":44,\"timestamp_us\":99,\"width\":640,"
+              "\"height\":480,\"full\":true,\"rects\":[]}\n\n",
+          "oversized rect list collapses to full");
+
+  DamageEvent exactly_max;
+  exactly_max.sequence = 45;
+  exactly_max.timestamp_us = 100;
+  exactly_max.width = 64;
+  exactly_max.height = 64;
+  exactly_max.kind = DamageKind::rects;
+  for (int i = 0; i < 64; ++i) exactly_max.rects.push_back({i, i, 1, 1});
+  const std::string max_wire = DamageStream::formatDamage(exactly_max);
+  require(max_wire.find("\"full\":false") != std::string::npos, "64 rects stays non-full");
+  require(max_wire.find("{\"x\":63,\"y\":63,\"width\":1,\"height\":1}") != std::string::npos,
+          "64 rects are all formatted");
+
+  DamageStream normalize_stream;
+  bool normalize_first = false;
+  const std::uint64_t normalize_id = normalize_stream.subscribe(640, 480, normalize_first);
+  require(normalize_id != 0 && normalize_first, "normalize subscriber registered");
+  std::string out;
+  bool more_pending = true;
+  require(normalize_stream.nextPayload(normalize_id, out, more_pending), "ready payload available");
+  require(out == DamageStream::formatReady(640, 480), "ready payload matches framing");
+  require(!more_pending, "ready payload leaves nothing pending");
+  oversized.sequence = 7;
+  oversized.timestamp_us = 700;
+  require(normalize_stream.publish(oversized), "oversized publish accepted");
+  require(normalize_stream.nextPayload(normalize_id, out, more_pending), "normalized payload available");
+  require(out ==
+              "id: 7\nevent: damage\ndata: {\"sequence\":7,\"timestamp_us\":700,\"width\":640,\"height\":480,"
+              "\"full\":true,\"rects\":[]}\n\n",
+          "publish collapses oversized rects");
+  require(!more_pending && !normalize_stream.hasPending(normalize_id), "normalize queue is empty after drain");
+
+  DamageStream empty_stream;
+  DamageEvent none_event;
+  none_event.kind = DamageKind::none;
+  require(!empty_stream.publish(none_event), "publish with no subscribers fails");
+  require(!empty_stream.publish(with_rects), "publish rects with no subscribers fails");
+  require(empty_stream.subscriberCount() == 0, "publish does not add subscribers");
+
+  DamageStream none_stream;
+  bool none_first = false;
+  const std::uint64_t none_id = none_stream.subscribe(320, 240, none_first);
+  require(none_id != 0 && none_first, "none subscriber registered");
+  std::string none_out = "stale";
+  bool none_more = true;
+  require(none_stream.nextPayload(none_id, none_out, none_more), "ready before none publish");
+  none_out = "stale";
+  none_more = true;
+  require(!none_stream.publish(none_event), "publish none fails with subscribers");
+  require(!none_stream.hasPending(none_id), "publish none queues nothing");
+  require(!none_stream.nextPayload(none_id, none_out, none_more), "empty nextPayload returns false");
+  require(none_out.empty() && !none_more, "empty nextPayload clears outputs");
+
+  DamageStream overflow;
+  bool overflow_first = false;
+  const std::uint64_t overflow_id = overflow.subscribe(800, 600, overflow_first);
+  require(overflow_id != 0 && overflow_first, "overflow subscriber registered");
+  std::string payload;
+  bool overflow_more = true;
+  require(overflow.nextPayload(overflow_id, payload, overflow_more), "overflow ready drained");
+  require(!overflow_more, "overflow ready leaves nothing pending");
+
+  std::int64_t latest_timestamp = 0;
+  for (std::uint64_t seq = 1; seq <= 40; ++seq) {
+    DamageEvent event;
+    event.sequence = seq;
+    event.timestamp_us = static_cast<std::int64_t>(seq) * 1000;
+    event.width = 800;
+    event.height = 600;
+    event.kind = DamageKind::rects;
+    event.rects = {{static_cast<int>(seq), static_cast<int>(seq) + 1, 10, 20}};
+    latest_timestamp = event.timestamp_us;
+    require(overflow.publish(event), "overflow publish accepted");
+  }
+  for (std::uint64_t seq = 1; seq <= 31; ++seq) {
+    DamageEvent expected;
+    expected.sequence = seq;
+    expected.timestamp_us = static_cast<std::int64_t>(seq) * 1000;
+    expected.width = 800;
+    expected.height = 600;
+    expected.kind = DamageKind::rects;
+    expected.rects = {{static_cast<int>(seq), static_cast<int>(seq) + 1, 10, 20}};
+    require(overflow.nextPayload(overflow_id, payload, overflow_more), "queued event payload available");
+    require(payload == DamageStream::formatDamage(expected), "queued event preserves original payload");
+    require(overflow_more, "queued events report more pending");
+  }
+  DamageEvent coalesced;
+  coalesced.sequence = 40;
+  coalesced.timestamp_us = latest_timestamp;
+  coalesced.width = 800;
+  coalesced.height = 600;
+  coalesced.kind = DamageKind::full;
+  require(overflow.nextPayload(overflow_id, payload, overflow_more), "coalesced payload available");
+  require(payload == DamageStream::formatDamage(coalesced), "overflow coalesces tail into full event");
+  require(payload.find("\"sequence\":40") != std::string::npos, "coalesced sequence is latest");
+  require(payload.find("\"timestamp_us\":" + std::to_string(latest_timestamp)) != std::string::npos,
+          "coalesced timestamp is latest");
+  require(payload.find("\"full\":true") != std::string::npos && payload.find("\"rects\":[]") != std::string::npos,
+          "coalesced event is full with no rects");
+  require(!overflow_more, "last queued event reports no more pending");
+  require(!overflow.hasPending(overflow_id), "overflow queue fully drained");
+  require(!overflow.nextPayload(overflow_id, payload, overflow_more), "drained queue returns false");
+
+  DamageStream keepalive;
+  bool keepalive_first = false;
+  const std::uint64_t keepalive_id = keepalive.subscribe(1024, 768, keepalive_first);
+  require(keepalive_id != 0 && keepalive_first, "keepalive subscriber registered");
+  keepalive.markKeepalive(keepalive_id);
+  require(keepalive.nextPayload(keepalive_id, payload, overflow_more), "ready precedes suppressed keepalive");
+  require(payload == DamageStream::formatReady(1024, 768), "ready payload with suppressed keepalive");
+  require(!overflow_more, "keepalive suppressed while ready pending");
+
+  keepalive.markKeepalive(keepalive_id);
+  require(keepalive.hasPending(keepalive_id), "idle keepalive is pending");
+  require(keepalive.nextPayload(keepalive_id, payload, overflow_more), "idle keepalive payload");
+  require(payload == ": keepalive\n\n", "idle keepalive framing");
+  require(!overflow_more && !keepalive.hasPending(keepalive_id), "keepalive consumed");
+
+  DamageEvent real_event;
+  real_event.sequence = 9;
+  real_event.timestamp_us = 9000;
+  real_event.width = 1024;
+  real_event.height = 768;
+  real_event.kind = DamageKind::rects;
+  real_event.rects = {{4, 4, 8, 8}};
+  require(keepalive.publish(real_event), "publish real event");
+  keepalive.markKeepalive(keepalive_id);
+  require(keepalive.nextPayload(keepalive_id, payload, overflow_more), "real event beats keepalive");
+  require(payload == DamageStream::formatDamage(real_event), "real event payload framing");
+  require(!overflow_more && !keepalive.hasPending(keepalive_id), "keepalive suppressed while events queued");
+
+  keepalive.markKeepalive(keepalive_id);
+  require(keepalive.hasPending(keepalive_id), "keepalive pending before real event");
+  require(keepalive.publish(real_event), "real event published while keepalive pending");
+  require(keepalive.nextPayload(keepalive_id, payload, overflow_more), "real event takes priority over keepalive");
+  require(payload == DamageStream::formatDamage(real_event), "damage payload resets keepalive");
+  require(!overflow_more && !keepalive.hasPending(keepalive_id), "real event clears pending keepalive");
+
+  keepalive.markKeepalive(9999);
+  require(!keepalive.hasPending(9999), "unknown subscriber has no pending payload");
+  payload = "stale";
+  overflow_more = true;
+  require(!keepalive.nextPayload(9999, payload, overflow_more), "unknown subscriber has no payload");
+  require(payload.empty() && !overflow_more, "unknown subscriber clears outputs");
+
+  keepalive.closeAll();
+  require(keepalive.subscriberCount() == 0, "closeAll empties subscribers");
+  require(!keepalive.hasPending(keepalive_id), "closeAll drops pending payloads");
+  require(!keepalive.publish(real_event), "publish after closeAll fails");
+
+  DamageStream broadcast;
+  bool broadcast_first = false;
+  const std::uint64_t one = broadcast.subscribe(100, 100, broadcast_first);
+  const std::uint64_t two = broadcast.subscribe(100, 100, broadcast_first);
+  require(one != 0 && two != 0 && !broadcast_first, "broadcast subscribers registered");
+  require(broadcast.nextPayload(one, payload, overflow_more), "broadcast ready one");
+  require(broadcast.nextPayload(two, payload, overflow_more), "broadcast ready two");
+  require(broadcast.publish(real_event), "broadcast publish");
+  std::string first_payload;
+  std::string second_payload;
+  require(broadcast.nextPayload(one, first_payload, overflow_more), "broadcast first payload");
+  require(broadcast.nextPayload(two, second_payload, overflow_more), "broadcast second payload");
+  require(first_payload == DamageStream::formatDamage(real_event) &&
+              second_payload == DamageStream::formatDamage(real_event),
+          "broadcast delivers to every subscriber");
+
+  std::puts("damage stream checks passed");
+  return 0;
+}
