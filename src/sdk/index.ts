@@ -1,7 +1,7 @@
 import { writeFile } from 'node:fs/promises';
 import { request as httpRequest } from 'node:http';
 import { request as httpsRequest, type RequestOptions } from 'node:https';
-import { plan, type Plan } from './transport.js';
+import { MAX_HTTP_RESPONSE_BYTES, plan, readBoundedBody, type Plan } from './transport.js';
 import { AudioLink, MAX_RECORD_MS, decodeAudio, monoDurationMs, play, record, type AudioStream } from './audio.js';
 import { openDamageEvents, type DamageEventStream } from './events.js';
 import { closeError, decodeMessage, openSocket } from './socket.js';
@@ -135,32 +135,8 @@ function decode<Result>(data: Buffer, binary: boolean): Result {
   catch { throw new RelayError('protocol_error', 'Invalid JSON response'); }
 }
 
-const MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
-
 function disconnectedResponse(): RelayError {
   return new RelayError('disconnected', 'The connection closed before the response completed.');
-}
-
-/** Reads a fetch response body while keeping it under the shared size cap. */
-async function readResponseBody(response: Awaited<ReturnType<typeof fetch>>): Promise<Buffer> {
-  const stream = response.body;
-  if (!stream) return Buffer.alloc(0);
-  const chunks: Uint8Array[] = [];
-  let size = 0;
-  const reader = stream.getReader();
-  try {
-    for (;;) {
-      const chunk = await reader.read();
-      if (chunk.done) break;
-      size += chunk.value.length;
-      if (size > MAX_RESPONSE_BYTES) {
-        void reader.cancel().catch(() => {});
-        throw new RelayError('protocol_error', 'Response exceeds 8 MiB');
-      }
-      chunks.push(chunk.value);
-    }
-  } finally { reader.releaseLock(); }
-  return Buffer.concat(chunks, size);
 }
 
 function nodeRequest<Result>(server: Server, where: Extract<Plan, { kind: 'node' }>, path: string, binary: boolean, body?: Uint8Array, method?: 'GET' | 'POST' | 'DELETE'): Promise<Result> {
@@ -201,7 +177,7 @@ function nodeRequest<Result>(server: Server, where: Extract<Plan, { kind: 'node'
       response.on('data', (chunk: Buffer) => {
         if (settled) return;
         size += chunk.length;
-        if (size > MAX_RESPONSE_BYTES) {
+        if (size > MAX_HTTP_RESPONSE_BYTES) {
           settle(() => reject(new RelayError('protocol_error', 'Response exceeds 8 MiB')));
           sent.destroy();
           return;
@@ -263,7 +239,7 @@ async function request<Result>(
       method: method ?? (body === undefined ? 'GET' : 'POST'), body: body === undefined ? undefined : Buffer.from(body),
     }).catch(error => fail(error, networkError));
     if (response.ok && binary && !response.body) throw new RelayError('protocol_error', 'Missing screenshot body');
-    const data = await readResponseBody(response).catch(error => fail(error, disconnectedResponse));
+    const data = await readBoundedBody(response).catch(error => fail(error, disconnectedResponse));
     if (!response.ok) {
       let detail: { error?: string; index?: number } | null = null;
       try { detail = JSON.parse(data.toString('utf8')); } catch {}
@@ -283,7 +259,7 @@ export async function status(options: ClientOptions = {}): Promise<Status> {
 }
 
 /** Builds the `/screenshot` request target for the given options, keeping the bare PNG path when none are set. */
-export function screenshotPath(options: ScreenshotOptions = {}): string {
+function screenshotPath(options: ScreenshotOptions = {}): string {
   const { width, format, quality } = options ?? {};
   if (width === undefined && format === undefined && quality === undefined) return '/screenshot.png';
   const params = new URLSearchParams();
@@ -303,13 +279,17 @@ export function screenshotPath(options: ScreenshotOptions = {}): string {
   return `/screenshot?${params.toString()}`;
 }
 
-export async function screenshot(options: ClientOptions & ScreenshotOptions = {}, path?: string): Promise<Uint8Array> {
-  const bytes = await request<Uint8Array>(target(options), screenshotPath(options), true);
+async function saveScreenshot(server: Server, options: ScreenshotOptions, path?: string): Promise<Uint8Array> {
+  const bytes = await request<Uint8Array>(server, screenshotPath(options), true);
   if (path !== undefined) {
     try { await writeFile(path, bytes); }
     catch (error) { throw new RelayError('io_error', `Screenshot write failed: ${error instanceof Error ? error.message : String(error)}`); }
   }
   return bytes;
+}
+
+export async function screenshot(options: ClientOptions & ScreenshotOptions = {}, path?: string): Promise<Uint8Array> {
+  return saveScreenshot(target(options), options, path);
 }
 
 /** Opens the desktop damage event stream and resolves after its ready frame. */
@@ -464,14 +444,14 @@ export async function connect(options: ConnectOptions = {}): Promise<Session | A
   return audio ? audioSession(rest, Boolean(viewOnly)) : controlSession(rest);
 }
 
-function sessionBase(server: Server, options: ClientOptions, getEnded: () => RelayError | undefined): Pick<Session, 'capabilities' | 'status' | 'screenshot'> {
+function sessionBase(server: Server, getEnded: () => RelayError | undefined): Pick<Session, 'capabilities' | 'status' | 'screenshot'> {
   return {
     capabilities: () => request(server, '/capabilities'),
     status: () => request(server, '/metrics'),
     async screenshot(path, screenshotOptions) {
       const ended = getEnded();
       if (ended) throw ended;
-      return screenshot({ ...options, ...screenshotOptions, url: server.base.href, timeout: server.timeout, token: server.token }, path);
+      return saveScreenshot(server, screenshotOptions ?? {}, path);
     },
   };
 }
@@ -481,7 +461,7 @@ async function audioSession(options: ClientOptions, viewOnly: boolean): Promise<
   const link = await AudioLink.open(server, viewOnly);
   return {
     audio: link.stream(),
-    ...sessionBase(server, options, () => link.ended),
+    ...sessionBase(server, () => link.ended),
     input: (event) => link.input(event),
     close: () => link.close(),
   };
@@ -532,7 +512,7 @@ async function controlSession(options: ClientOptions): Promise<Session> {
   try { surface = await initial; } finally { clearTimeout(timer); }
   return {
     surface,
-    ...sessionBase(server, options, () => ended),
+    ...sessionBase(server, () => ended),
     input(event) {
       if (closed) return Promise.reject(ended!);
       if (pending.size >= MAX_INPUT_PENDING) return Promise.reject(new RelayError('busy', 'Too many pending input requests'));

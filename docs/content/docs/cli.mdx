@@ -278,12 +278,13 @@ screen-relay screenshot /tmp/relay.jpg --width 1024 --format jpeg --quality 55
 
 | Option | Meaning |
 | --- | --- |
-| `--width PIXELS` | Downscale to at most this width, 1 to 16384, keeping the aspect ratio. Never upscales. |
+| `--width PIXELS` | Upper bound on the output width, 1 to 16384. Downscales to at most this width and keeps the aspect ratio. Never upscales. |
 | `--format png\|jpeg` | Image format. Default `png`. |
 | `--quality N` | JPEG quality, 1 to 100. Default `75`; requires `--format jpeg`. |
 
-- With neither `--format jpeg` nor `--width`, it saves a full-resolution PNG.
+- With neither `--format jpeg` nor `--width`, it saves a PNG.
 - `--format` selects the encoding; the file name does not.
+- The engine may scale either PNG or JPEG output down further to fit the 8 MiB response limit.
 
 ### click
 

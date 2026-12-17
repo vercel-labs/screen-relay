@@ -1209,15 +1209,20 @@ test('screenshot accepts width, format, and quality values and rejects invalid c
   assert.equal(parseCommand(['screenshot', '--format', 'jpeg', '--quality', '100'], {}).quality, 100);
 });
 
-function jpegImage(width, height) {
-  const app0 = Buffer.from([0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01, 0x01, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00]);
-  const sof = Buffer.alloc(19);
-  sof.set([0xff, 0xc0, 0x00, 0x11, 0x08]);
+function sof0(width, height, components = 3) {
+  const sof = Buffer.alloc(10 + components * 3);
+  sof.set([0xff, 0xc0, 0x00, 8 + components * 3, 0x08]);
   sof.writeUInt16BE(height, 5);
   sof.writeUInt16BE(width, 7);
-  sof.set([0x03, 0x01, 0x11, 0x00, 0x02, 0x11, 0x01, 0x03, 0x11, 0x01], 9);
+  sof[9] = components;
+  for (let component = 1; component <= components; component++) sof.set([component, 0x11, 0x00], 10 + (component - 1) * 3);
+  return sof;
+}
+
+function jpegImage(width, height) {
+  const app0 = Buffer.from([0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01, 0x01, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00]);
   const sos = Buffer.from([0xff, 0xda, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3f, 0x00, 0x12, 0x34]);
-  return Buffer.concat([Buffer.from([0xff, 0xd8]), app0, Buffer.from([0xff]), sof, sos, Buffer.from([0xff, 0xd9])]);
+  return Buffer.concat([Buffer.from([0xff, 0xd8]), app0, Buffer.from([0xff]), sof0(width, height), sos, Buffer.from([0xff, 0xd9])]);
 }
 
 async function runCli(argv) {
@@ -1287,5 +1292,42 @@ test('screenshot rejects a PNG response when JPEG was requested', async () => {
     assert.equal(failure.reason, 'internal');
     assert.equal(failure.message, 'Engine did not return a JPEG');
     assert.equal(existsSync(file), false);
+  } finally { server.close(); }
+});
+
+test('screenshot rejects malformed or incomplete JPEG responses', async () => {
+  const { createServer: createHttpServer } = await import('node:http');
+  let body = Buffer.alloc(0);
+  const server = createHttpServer((request, response) => {
+    response.writeHead(200, { 'content-type': 'image/jpeg' });
+    response.end(body);
+  });
+  server.listen(0, '127.0.0.1');
+  await new Promise((listening) => server.once('listening', listening));
+  try {
+    const valid = jpegImage(320, 240);
+    const zeroComponents = sof0(320, 240, 1);
+    zeroComponents[9] = 0;
+    const shortSof = sof0(320, 240, 3);
+    shortSof.writeUInt16BE(10, 2);
+    const mismatchedSof = sof0(320, 240, 3);
+    mismatchedSof.writeUInt16BE(12, 2);
+    const cases = [
+      ['SOF without SOS', Buffer.concat([Buffer.from([0xff, 0xd8]), sof0(320, 240), Buffer.from([0xff, 0xd9])])],
+      ['SOF with zero components', Buffer.concat([Buffer.from([0xff, 0xd8]), zeroComponents, Buffer.from([0xff, 0xd9])])],
+      ['SOF length below the minimum', Buffer.concat([Buffer.from([0xff, 0xd8]), shortSof, Buffer.from([0xff, 0xd9])])],
+      ['SOF length mismatched with components', Buffer.concat([Buffer.from([0xff, 0xd8]), mismatchedSof, Buffer.from([0xff, 0xd9])])],
+      ['early EOI before SOF', Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xd9]), valid.subarray(2)])],
+    ];
+    for (const [name, jpeg] of cases) {
+      body = jpeg;
+      const file = join(directory, `${name.replaceAll(' ', '-')}.jpg`);
+      const result = await runCli(['screenshot', file, '--format', 'jpeg', '--json', '--url', `http://127.0.0.1:${server.address().port}`]);
+      assert.equal(result.status, 1, `${name}: ${result.stderr}`);
+      const failure = JSON.parse(result.stderr);
+      assert.equal(failure.reason, 'internal', name);
+      assert.equal(failure.message, 'Engine did not return a JPEG', name);
+      assert.equal(existsSync(file), false, name);
+    }
   } finally { server.close(); }
 });

@@ -165,13 +165,13 @@ A WebRTC session carries the same desktop audio on its own Opus track. The track
 
 ## Screenshots
 
-`GET /screenshot.png` and `GET /screenshot` return the desktop without the cursor, even when another client owns input. With no query parameters, the response is a full-resolution PNG. The image is limited to 8 MiB and the engine closes the request after 5 seconds. A second concurrent screenshot returns HTTP 503 `busy`.
+`GET /screenshot.png` and `GET /screenshot` return the desktop without the cursor, even when another client owns input. With no query parameters, the response is a PNG. The image is limited to 8 MiB; to fit the limit, the engine may scale either PNG or JPEG output down further. The engine closes the request after 5 seconds. A second concurrent screenshot returns HTTP 503 `busy`.
 
 These optional query parameters control the output:
 
 | Parameter | Value |
 | --- | --- |
-| `width` | Integer from 1 to 16384. Downscales the image to this width and keeps the aspect ratio. A width at or above the image width keeps the full size. |
+| `width` | Integer from 1 to 16384. Upper bound on the output width: downscales to at most this width and keeps the aspect ratio. Never upscales. |
 | `format` | `png` or `jpeg`. Default `png`. A JPEG response has content type `image/jpeg`. |
 | `quality` | Integer from 1 to 100. Default `75`. Requires `format=jpeg`. |
 
@@ -179,7 +179,7 @@ An invalid value also returns HTTP 400 `invalid_query`.
 
 ## Damage events
 
-`GET /events` streams desktop damage as Server-Sent Events with `Content-Type: text/event-stream`. The request needs the session token; a grant cannot open it. Up to 8 clients can subscribe at once, and another gets HTTP 503 `busy`. The engine observes damage only while at least one client is subscribed. With no video viewer connected, it reports damage without encoding video.
+`GET /events` streams desktop damage as Server-Sent Events with `Content-Type: text/event-stream`. When the session has a token, `/events` requires the session bearer token, matching `/screenshot.png` and `/windows`; a grant cannot open it. Up to 8 clients can subscribe at once, and another gets HTTP 503 `busy`. The engine observes damage only while at least one client is subscribed. With no video viewer connected, it reports damage without encoding video. On Wayland, `wlr-screencopy` delivers damage through `copy_with_damage` while subscribed, still with zero H.264 encoding, and the engine cancels the request when the last subscriber disconnects.
 
 A new subscription first receives:
 
@@ -198,7 +198,7 @@ data: {"sequence":42,"timestamp_us":1234567,"width":1920,"height":1080,"full":fa
 
 | Field | Meaning |
 | --- | --- |
-| `sequence` | Increases by one for each damage event and matches the SSE `id`. Starts at 1. |
+| `sequence` | Monotonically increasing counter across engine damage events, matching the SSE `id`. A new subscription can start above 1, and queue overflow that coalesces events leaves gaps. |
 | `timestamp_us` | Time of the event in microseconds. |
 | `width`, `height` | Surface size for this event. |
 | `full` | `true` when the whole surface changed. `rects` is empty when `full` is `true`. |

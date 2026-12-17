@@ -141,7 +141,7 @@ The audio helpers use only Node built-ins: no native addons, no FFmpeg, and no d
 
 ## Damage events
 
-`await damageEvents(options)` and `await createClient().damageEvents({ signal })` open `GET /events` and resolve with a `DamageEventStream` after the initial `ready` event. The engine observes damage only while at least one client is subscribed, and encodes no video when no video viewer is connected.
+`await damageEvents(options)` and `await createClient().damageEvents({ signal })` open `GET /events` and resolve with a `DamageEventStream` after the initial `ready` event. `timeout` applies only to opening the stream through the `ready` event; after that, the stream stays open until `close()`, exiting the loop, or aborting `signal`. The engine observes damage only while at least one client is subscribed, and encodes no video when no video viewer is connected.
 
 ```js
 import { createClient } from 'screen-relay';
@@ -164,7 +164,7 @@ try {
 | `close()` | Close the event stream. Breaking out of iteration also closes it. |
 | `AsyncIterable<DamageEvent>` | Yields each `DamageEvent`: `sequence`, `timestampUs` (event time in microseconds), `width`, `height`, `full`, and `rects`, each rectangle `{ x, y, width, height }`. `full` is `true` when the whole surface changed, and `rects` is then empty. |
 
-Up to 8 streams can be open at once. An event with more than 64 rectangles arrives as a full-surface event. When a client's queue is full, the newest event replaces the last queued event with a full-surface event. The stream sends a `: keepalive` comment every 15 seconds on an idle connection. See [HTTP API](/docs/protocol#damage-events) for the wire format.
+Up to 8 streams can be open at once. An event with more than 64 rectangles arrives as a full-surface event. Each stream queues up to 32 events; when its queue is full, the newest event replaces the last queued event with a full-surface event. The SDK buffers up to 64 unread events locally; further overflow coalesces into a single `full: true` tail event, so consumers do not silently miss screen changes. The stream sends a `: keepalive` comment every 15 seconds on an idle connection. See [HTTP API](/docs/protocol#damage-events) for the wire format.
 
 ## Methods
 
@@ -302,7 +302,7 @@ Pass these options to `createClient`, the standalone functions, or `connect`. `c
 | --- | --- |
 | `url` | Origin only; default `http://127.0.0.1:8080`. HTTP only for `localhost` and `127.0.0.1`; HTTPS elsewhere. No credentials, path, query, or fragment. |
 | `token` | 64 lowercase hexadecimal characters. Required for remote hosts. See [Tokens](/docs/remote-access#tokens). |
-| `timeout` | Integer from 1 to 2147483647 milliseconds; default 10000. Per HTTP request, control or audio connection, and input acknowledgement. |
+| `timeout` | Integer from 1 to 2147483647 milliseconds; default 10000. Per HTTP request, control or audio connection, input acknowledgement, and opening a damage event stream through the `ready` event. |
 | `ca` | PEM file of CA certificates to trust for HTTPS instead of the system's. The server's certificate must match the URL host name. |
 | `certificate` | PEM file with the exact server certificate to require for HTTPS. The host name is not checked, so a self-signed certificate works even when it names another host. Use this or `ca`, not both. |
 | `connect` | Address to dial instead of the URL host. The URL host remains the `Host` header and, unless the certificate is pinned, the name the certificate must match. |
@@ -310,7 +310,7 @@ Pass these options to `createClient`, the standalone functions, or `connect`. `c
 
 - Redirects are not followed.
 - The engine closes screenshot requests after 5 seconds.
-- Screenshots larger than 8 MiB are rejected.
+- The engine may scale either PNG or JPEG output down further to fit the 8 MiB response limit.
 
 ## Errors
 
