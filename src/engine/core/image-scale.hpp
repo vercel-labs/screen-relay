@@ -47,10 +47,16 @@ struct RgbaScaleTable {
 /** Area-averages a rectangular destination region of a 4-byte-per-pixel BGRA/ARGB surface. */
 inline void scaleRgbaRect(const uint8_t* src, int src_stride, const RgbaScaleTable& table,
                           uint8_t* dst, int dst_stride, const DamageRect& rect) {
-  const int dx0 = std::clamp(rect.x, 0, table.dst_width);
-  const int dy0 = std::clamp(rect.y, 0, table.dst_height);
-  const int dx1 = std::clamp(rect.x + rect.width, dx0, table.dst_width);
-  const int dy1 = std::clamp(rect.y + rect.height, dy0, table.dst_height);
+  const uint64_t total = uint64_t(table.src_width) * uint64_t(table.src_height);
+  if (!total) return;
+  const int sw = table.src_width;
+  const int sh = table.src_height;
+  const int dw = table.dst_width;
+  const int dh = table.dst_height;
+  const int dx0 = std::clamp(rect.x, 0, dw);
+  const int dy0 = std::clamp(rect.y, 0, dh);
+  const int dx1 = std::clamp(rect.x + rect.width, dx0, dw);
+  const int dy1 = std::clamp(rect.y + rect.height, dy0, dh);
   for (int dy = dy0; dy < dy1; ++dy) {
     const int sy0 = table.y0[size_t(dy)];
     const int sy1 = table.y1[size_t(dy)];
@@ -58,25 +64,30 @@ inline void scaleRgbaRect(const uint8_t* src, int src_stride, const RgbaScaleTab
     for (int dx = dx0; dx < dx1; ++dx) {
       const int sx0 = table.x0[size_t(dx)];
       const int sx1 = table.x1[size_t(dx)];
-      uint32_t c0 = 0, c1 = 0, c2 = 0, c3 = 0;
-      uint32_t count = 0;
+      uint64_t c0 = 0, c1 = 0, c2 = 0, c3 = 0;
       for (int sy = sy0; sy < sy1; ++sy) {
+        const int64_t wy = std::min(int64_t(dy + 1) * sh, int64_t(sy + 1) * dh) -
+                           std::max(int64_t(dy) * sh, int64_t(sy) * dh);
+        uint32_t r0 = 0, r1 = 0, r2 = 0, r3 = 0;
         const uint8_t* in_row = src + size_t(sy) * size_t(src_stride) + size_t(sx0) * 4u;
         for (int sx = sx0; sx < sx1; ++sx, in_row += 4) {
-          c0 += in_row[0];
-          c1 += in_row[1];
-          c2 += in_row[2];
-          c3 += in_row[3];
-          ++count;
+          const int64_t wx = std::min(int64_t(dx + 1) * sw, int64_t(sx + 1) * dw) -
+                             std::max(int64_t(dx) * sw, int64_t(sx) * dw);
+          r0 += uint32_t(wx) * in_row[0];
+          r1 += uint32_t(wx) * in_row[1];
+          r2 += uint32_t(wx) * in_row[2];
+          r3 += uint32_t(wx) * in_row[3];
         }
+        c0 += uint64_t(r0) * uint64_t(wy);
+        c1 += uint64_t(r1) * uint64_t(wy);
+        c2 += uint64_t(r2) * uint64_t(wy);
+        c3 += uint64_t(r3) * uint64_t(wy);
       }
-      if (!count) continue;
-      const uint32_t half = count / 2u;
       uint8_t* out = out_row + size_t(dx) * 4u;
-      out[0] = uint8_t((c0 + half) / count);
-      out[1] = uint8_t((c1 + half) / count);
-      out[2] = uint8_t((c2 + half) / count);
-      out[3] = uint8_t((c3 + half) / count);
+      out[0] = uint8_t((c0 + total / 2u) / total);
+      out[1] = uint8_t((c1 + total / 2u) / total);
+      out[2] = uint8_t((c2 + total / 2u) / total);
+      out[3] = uint8_t((c3 + total / 2u) / total);
     }
   }
 }

@@ -181,7 +181,7 @@ build/image-crop-test: tests/unit/image-crop-test.cpp src/engine/core/image-crop
 test-image-crop: build/image-crop-test
 	./build/image-crop-test
 
-build/screenshot-query-test: tests/unit/screenshot-query-test.cpp src/engine/core/screenshot-query.hpp src/engine/core/image-crop.hpp
+build/screenshot-query-test: tests/unit/screenshot-query-test.cpp src/engine/core/screenshot-query.hpp src/engine/core/image-crop.hpp src/engine/core/jpeg-encode.hpp src/engine/core/image-scale.hpp
 	mkdir -p build
 	$(CXX) -Isrc/engine $(CXXFLAGS) tests/unit/screenshot-query-test.cpp -o $@
 
