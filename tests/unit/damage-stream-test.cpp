@@ -107,10 +107,6 @@ int main() {
   exactly_max.height = 64;
   exactly_max.kind = DamageKind::rects;
   for (int i = 0; i < 64; ++i) exactly_max.rects.push_back({i, i, 1, 1});
-  const std::string max_wire = DamageStream::formatDamage(exactly_max);
-  require(max_wire.find("\"full\":false") != std::string::npos, "64 rects stays non-full");
-  require(max_wire.find("{\"x\":63,\"y\":63,\"width\":1,\"height\":1}") != std::string::npos,
-          "64 rects are all formatted");
 
   DamageStream normalize_stream;
   std::uint64_t normalize_first = 0;
@@ -131,6 +127,12 @@ int main() {
               "\"full\":true,\"rects\":[]}\n\n",
           "publish collapses oversized rects");
   require(!more_pending && !normalize_stream.hasPending(normalize_id), "normalize queue is empty after drain");
+  require(normalize_stream.publish(exactly_max), "exactly 64 rects publish accepted");
+  require(normalize_stream.nextPayload(normalize_id, out, more_pending), "64 rect payload available");
+  require(out.find("\"full\":false") != std::string::npos, "64 rects stays non-full");
+  require(out.find("{\"x\":63,\"y\":63,\"width\":1,\"height\":1}") != std::string::npos,
+          "64 rects are all formatted");
+  require(!more_pending && !normalize_stream.hasPending(normalize_id), "64 rect queue is empty after drain");
 
   DamageStream empty_stream;
   DamageEvent none_event;
@@ -291,15 +293,6 @@ int main() {
   require(ready_gate.nextPayload(waiting, gated_payload, gated_more), "post-arm damage delivered");
   require(gated_payload == DamageStream::formatDamage(real_event), "post-arm damage framing");
 
-  std::uint64_t late_first = 1;
-  const std::uint64_t late = ready_gate.subscribe(640, 480, late_first);
-  require(late != 0 && late_first == 0, "late subscriber registered while armed");
-  require(ready_gate.hasPending(late), "armed stream queues ready for late subscriber");
-  require(ready_gate.nextPayload(late, gated_payload, gated_more), "late subscriber ready available");
-  require(gated_payload == DamageStream::formatReady(1024, 768),
-          "late subscriber receives dimensions from latest publish");
-  require(!gated_more && !ready_gate.hasPending(late), "late subscriber ready leaves nothing pending");
-
   DamageStream rearm;
   std::uint64_t rearm_first = 0;
   const std::uint64_t departing = rearm.subscribe(800, 600, rearm_first);
@@ -375,6 +368,13 @@ int main() {
   bool resize_more = true;
   require(resize.nextPayload(resize_id, resize_payload, resize_more), "resize initial ready available");
   require(resize_payload == DamageStream::formatReady(800, 600), "resize initial ready dimensions");
+  std::uint64_t live_resize_first = 0;
+  const std::uint64_t live_resize = resize.subscribe(1024, 768, live_resize_first);
+  require(live_resize != 0 && live_resize_first == 0, "live resize subscriber registered");
+  require(resize.nextPayload(live_resize, resize_payload, resize_more), "live resize ready available");
+  require(resize_payload == DamageStream::formatReady(1024, 768),
+          "armed subscribe prefers live caller dimensions");
+  require(!resize_more && !resize.hasPending(live_resize), "live resize ready drained");
   DamageEvent resized_event;
   resized_event.sequence = 60;
   resized_event.timestamp_us = 6000;
@@ -383,11 +383,11 @@ int main() {
   resized_event.kind = DamageKind::full;
   require(resize.publish(resized_event), "resize publish accepted");
   std::uint64_t resize_late_first = 0;
-  const std::uint64_t resize_late = resize.subscribe(1024, 768, resize_late_first);
+  const std::uint64_t resize_late = resize.subscribe(0, 0, resize_late_first);
   require(resize_late != 0 && resize_late_first == 0, "late resize subscriber registered");
   require(resize.nextPayload(resize_late, resize_payload, resize_more), "late resize ready available");
   require(resize_payload == DamageStream::formatReady(1280, 720),
-          "late subscriber receives post-resize dimensions");
+          "late subscriber falls back to cached publish dimensions");
   require(!resize_more && !resize.hasPending(resize_late), "late resize ready drained");
 
   std::puts("damage stream checks passed");

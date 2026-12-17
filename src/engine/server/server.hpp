@@ -180,6 +180,7 @@ struct Server {
   void expireGrants();
   /** Reloads the host token file, revokes owner (or all) grants, and closes master-token connections. */
   bool rotateToken(bool revoke_all_grants, size_t& revoked_count);
+  void dropDamageClients();
   /** Sends a close code from the timer callback; defaults to the takeover code. */
   void evict(lws* wsi, uint16_t code = close_taken, const char* reason = "taken");
   bool holdsInput() const;

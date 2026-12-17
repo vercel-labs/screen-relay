@@ -23,6 +23,12 @@
 #include <netinet/in.h>
 #include <linux/tcp.h>
 #endif
+#if LWS_LIBRARY_VERSION_NUMBER < 4003002 && !defined(_WIN32)
+#include <cerrno>
+#ifndef __linux__
+#include <sys/socket.h>
+#endif
+#endif
 
 namespace relay {
 namespace {
@@ -81,7 +87,7 @@ Server::Server(Config settings)
           [w = wake] { w->cancel(); }) {
   hub.setAudioPolicy(config.audio_policy);
   hub.setDamageSink([this](DamageEvent event) {
-    if (damage.publish(event)) wake->cancel();
+    if (damage.publish(std::move(event))) wake->cancel();
   });
   hub.setDamageReadySink([this](uint64_t epoch, int width, int height) {
     if (damage.markArmed(epoch, width, height)) wake->cancel();
@@ -367,6 +373,16 @@ void Server::end() {
   damage_clients.clear();
 }
 
+void Server::dropDamageClients() {
+  if (damage_clients.empty()) return;
+  damage.closeAll();
+  hub.setDamageObserved(false);
+  for (lws* client : damage_clients) {
+    if (auto* response = static_cast<HttpResponse*>(lws_wsi_user(client))) response->closing = true;
+    lws_set_timer_usecs(client, 1);
+  }
+}
+
 void Server::expireGrants() {
   const auto now = Grants::Clock::now();
   auto expired = [&](lws* wsi) {
@@ -398,8 +414,21 @@ void Server::expireGrants() {
   assignRtcInput();
 #endif
   if (!damage_clients.empty() && !hub.error().empty()) {
-    for (lws* client : damage_clients) lws_set_timer_usecs(client, 1);
+    dropDamageClients();
   }
+#if LWS_LIBRARY_VERSION_NUMBER < 4003002 && !defined(_WIN32)
+  for (lws* client : damage_clients) {
+    auto* response = static_cast<HttpResponse*>(lws_wsi_user(client));
+    if (!response || response->closing) continue;
+    const int fd = lws_get_socket_fd(client);
+    char peek = 0;
+    const ssize_t n = fd >= 0 ? ::recv(fd, &peek, 1, MSG_PEEK | MSG_DONTWAIT) : -1;
+    if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
+      response->closing = true;
+      lws_set_timer_usecs(client, 1);
+    }
+  }
+#endif
 }
 
 bool Server::rotateToken(bool revoke_all_grants, size_t& revoked_count) {
@@ -872,6 +901,7 @@ void closeDamageClient(Server* s, lws* wsi, HttpResponse* response) {
   const uint64_t id = response->damage_subscriber;
   response->damage_subscriber = 0;
   response->damage_write_waiting = false;
+  response->closing = false;
   lws_set_timer_usecs(wsi, -1);
   s->damage_clients.erase(std::remove(s->damage_clients.begin(), s->damage_clients.end(), wsi),
                           s->damage_clients.end());
@@ -1489,6 +1519,9 @@ int serve(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t le
             return -1;
           }
           lws_http_mark_sse(wsi);
+#if LWS_LIBRARY_VERSION_NUMBER < 4003002
+          lws_rx_flow_control(wsi, 0);
+#endif
           response->damage_subscriber = id;
           s->damage_clients.push_back(wsi);
           if (first_epoch) s->hub.setDamageObserved(true, first_epoch);
@@ -1558,14 +1591,9 @@ int serve(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t le
       auto* response = static_cast<HttpResponse*>(user);
       if (!response) return -1;
       if (response->damage_subscriber) {
-        if (!s->hub.error().empty()) {
+        if (response->closing || !s->hub.error().empty()) {
           closeDamageClient(s, wsi, response);
           return -1;
-        }
-        if (lws_partial_buffered(wsi)) {
-          response->damage_write_waiting = true;
-          lws_callback_on_writable(wsi);
-          return 0;
         }
         std::string payload;
         bool more = false;
@@ -2087,7 +2115,7 @@ int serve(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t le
       }
       if (s->control == wsi) return 0;
       if (auto* response = static_cast<HttpResponse*>(user); response && response->damage_subscriber) {
-        if (!s->hub.error().empty() || response->damage_write_waiting || lws_partial_buffered(wsi)) {
+        if (response->closing || !s->hub.error().empty() || response->damage_write_waiting || lws_partial_buffered(wsi)) {
           closeDamageClient(s, wsi, response);
           return -1;
         }
