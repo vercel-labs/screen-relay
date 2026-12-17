@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { stripVTControlCharacters } from 'node:util';
 import { after, test } from 'node:test';
@@ -901,6 +901,146 @@ test('clipboard help describes the fields each subcommand prints', async () => {
       const printed = JSON.parse(stdout);
       assert.deepEqual(Object.keys(schemas[action]).sort(), Object.keys(printed).sort());
       assert.deepEqual(Object.keys(schemas[action].clipboard).sort(), Object.keys(printed.clipboard).sort());
+    }
+  } finally { server.close(); }
+});
+
+test('screenshot accepts width, format, and quality values and rejects invalid combinations', () => {
+  const parsed = parseCommand(['screenshot', '--width', '1024', '--format', 'jpeg', '--quality', '55', 'shot.jpg'], {});
+  assert.equal(parsed.command, 'screenshot');
+  assert.equal(parsed.file, 'shot.jpg');
+  assert.equal(parsed.width, 1024);
+  assert.equal(parsed.format, 'jpeg');
+  assert.equal(parsed.quality, 55);
+  assert.equal(parseCommand(['screenshot'], {}).file, 'screen.png');
+  assert.equal(parseCommand(['screenshot', '--format', 'png', 'shot.png'], {}).format, 'png');
+  assert.throws(() => parseCommand(['screenshot', '--quality', '55'], {}), (error) => error.reason === 'invalid_input' && error.message === '--quality requires --format jpeg');
+  assert.throws(() => parseCommand(['screenshot', '--format', 'png', '--quality', '55'], {}), /--quality requires --format jpeg/);
+  assert.throws(() => parseCommand(['screenshot', '--format', 'webp'], {}), /Invalid format: 'webp'\. Expected png, jpeg\./);
+  assert.throws(() => parseCommand(['screenshot', '-', '--json'], {}), /--json cannot be combined with binary image output on stdout/);
+  for (const width of ['0', '-1', '16385', '12.5', 'wide']) {
+    assert.throws(() => parseCommand(['screenshot', '--width', width], {}), /Invalid width/, width);
+  }
+  for (const quality of ['0', '-1', '101', '50.5', 'high']) {
+    assert.throws(() => parseCommand(['screenshot', '--format', 'jpeg', '--quality', quality], {}), /Invalid quality/, quality);
+  }
+  assert.equal(parseCommand(['screenshot', '--width', '1'], {}).width, 1);
+  assert.equal(parseCommand(['screenshot', '--width', '16384'], {}).width, 16384);
+  assert.equal(parseCommand(['screenshot', '--format', 'jpeg', '--quality', '1'], {}).quality, 1);
+  assert.equal(parseCommand(['screenshot', '--format', 'jpeg', '--quality', '100'], {}).quality, 100);
+});
+
+function sof0(width, height, components = 3) {
+  const sof = Buffer.alloc(10 + components * 3);
+  sof.set([0xff, 0xc0, 0x00, 8 + components * 3, 0x08]);
+  sof.writeUInt16BE(height, 5);
+  sof.writeUInt16BE(width, 7);
+  sof[9] = components;
+  for (let component = 1; component <= components; component++) sof.set([component, 0x11, 0x00], 10 + (component - 1) * 3);
+  return sof;
+}
+
+function sos(selector) {
+  return Buffer.from([0xff, 0xda, 0x00, 0x08, 0x01, selector, 0x00, 0x00, 0x3f, 0x00]);
+}
+
+const sampleJpeg = Buffer.concat([Buffer.from([0xff, 0xd8]), sof0(1920, 1080), sos(1), Buffer.from([0x12, 0x34, 0xff, 0xd9])]);
+
+async function runCli(argv) {
+  const child = spawn(process.execPath, [cli, ...argv], {
+    timeout: 15000, env: { ...process.env, SCREEN_RELAY_URL: '', SCREEN_RELAY_TOKEN_FILE: '' },
+  });
+  let stdout = '', stderr = '';
+  child.stdout.on('data', (chunk) => { stdout += chunk; });
+  child.stderr.on('data', (chunk) => { stderr += chunk; });
+  const status = await new Promise((closed) => child.on('close', closed));
+  return { status, stdout, stderr };
+}
+
+test('screenshot with width, format, and quality saves a JPEG from /screenshot and reports its dimensions', async () => {
+  const { createServer: createHttpServer } = await import('node:http');
+  const jpeg = sampleJpeg;
+  let requested = '';
+  const server = createHttpServer((request, response) => {
+    requested = request.url;
+    response.writeHead(200, { 'content-type': 'image/jpeg' });
+    response.end(jpeg);
+  });
+  server.listen(0, '127.0.0.1');
+  await new Promise((listening) => server.once('listening', listening));
+  try {
+    const file = join(directory, 'downscaled.jpg');
+    const result = await runCli(['screenshot', file, '--width', '1024', '--format', 'jpeg', '--quality', '55', '--json', '--url', `http://127.0.0.1:${server.address().port}`]);
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(requested, '/screenshot?width=1024&format=jpeg&quality=55');
+    assert.deepEqual(readFileSync(file), jpeg);
+    assert.deepEqual(JSON.parse(result.stdout), { screenshot: { path: resolve(file), bytes: jpeg.length, width: 1920, height: 1080 }, outcome: 'saved' });
+  } finally { server.close(); }
+});
+
+test('screenshot without image flags still saves a PNG and reports its dimensions', async () => {
+  const { createServer: createHttpServer } = await import('node:http');
+  const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64');
+  const server = createHttpServer((request, response) => {
+    response.writeHead(200, { 'content-type': 'image/png' });
+    response.end(png);
+  });
+  server.listen(0, '127.0.0.1');
+  await new Promise((listening) => server.once('listening', listening));
+  try {
+    const file = join(directory, 'plain.png');
+    const result = await runCli(['screenshot', file, '--json', '--url', `http://127.0.0.1:${server.address().port}`]);
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(readFileSync(file), png);
+    assert.deepEqual(JSON.parse(result.stdout), { screenshot: { path: resolve(file), bytes: png.length, width: 1, height: 1 }, outcome: 'saved' });
+  } finally { server.close(); }
+});
+
+test('screenshot rejects a PNG response when JPEG was requested', async () => {
+  const { createServer: createHttpServer } = await import('node:http');
+  const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64');
+  const server = createHttpServer((request, response) => {
+    response.writeHead(200, { 'content-type': 'image/png' });
+    response.end(png);
+  });
+  server.listen(0, '127.0.0.1');
+  await new Promise((listening) => server.once('listening', listening));
+  try {
+    const file = join(directory, 'not-jpeg.jpg');
+    const result = await runCli(['screenshot', file, '--format', 'jpeg', '--json', '--url', `http://127.0.0.1:${server.address().port}`]);
+    assert.equal(result.status, 1, result.stderr);
+    const failure = JSON.parse(result.stderr);
+    assert.equal(failure.reason, 'internal');
+    assert.equal(failure.message, 'Engine did not return a JPEG');
+    assert.equal(existsSync(file), false);
+  } finally { server.close(); }
+});
+
+test('screenshot rejects malformed or incomplete JPEG responses', async () => {
+  const { createServer: createHttpServer } = await import('node:http');
+  let body = Buffer.alloc(0);
+  const server = createHttpServer((request, response) => {
+    response.writeHead(200, { 'content-type': 'image/jpeg' });
+    response.end(body);
+  });
+  server.listen(0, '127.0.0.1');
+  await new Promise((listening) => server.once('listening', listening));
+  try {
+    const cases = [
+      ['SOF without SOS', Buffer.concat([Buffer.from([0xff, 0xd8]), sof0(320, 240), Buffer.from([0xff, 0xd9])])],
+      ['truncated without EOI', Buffer.concat([Buffer.from([0xff, 0xd8]), sof0(320, 240), sos(1), Buffer.from([0x12, 0x34])])],
+      ['SOS without scan bytes', Buffer.concat([Buffer.from([0xff, 0xd8]), sof0(320, 240), sos(1), Buffer.from([0xff, 0xd9])])],
+      ['early EOI before SOF', Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xd9]), sof0(320, 240), sos(1), Buffer.from([0x12, 0xff, 0xd9])])],
+    ];
+    for (const [name, jpeg] of cases) {
+      body = jpeg;
+      const file = join(directory, `${name.replaceAll(' ', '-')}.jpg`);
+      const result = await runCli(['screenshot', file, '--format', 'jpeg', '--json', '--url', `http://127.0.0.1:${server.address().port}`]);
+      assert.equal(result.status, 1, `${name}: ${result.stderr}`);
+      const failure = JSON.parse(result.stderr);
+      assert.equal(failure.reason, 'internal', name);
+      assert.equal(failure.message, 'Engine did not return a JPEG', name);
+      assert.equal(existsSync(file), false, name);
     }
   } finally { server.close(); }
 });

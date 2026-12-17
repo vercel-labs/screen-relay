@@ -80,7 +80,7 @@ A single-connection grant opens one connection, a WebSocket or a WebRTC session.
 
 Audio follows the scope. A watch grant that opens a stream with an `audio=` flag receives desktop audio output and never sends microphone audio. A control grant sends microphone audio only while it owns input.
 
-A grant never opens a URL with `clipboard=1`, and a WebRTC session opened with a grant receives no clipboard notices on its `events` data channel. The HTTP endpoints that accept a grant are `GET /rtc/config`, `POST /rtc`, `DELETE /rtc/session`, and `DELETE /rtc/sessions/ID`. A grant can end only the WebRTC session it created; any other session returns HTTP 403 `forbidden`. Every other HTTP request, including `/clipboard`, `/input`, `/screenshot.png`, `/capabilities`, `/metrics`, and `/grants`, still needs the session token. Grant connections share up to three browser slots. One of the four browser slots is reserved for a connection that uses the session token.
+A grant never opens a URL with `clipboard=1`, and a WebRTC session opened with a grant receives no clipboard notices on its `events` data channel. The HTTP endpoints that accept a grant are `GET /rtc/config`, `POST /rtc`, `DELETE /rtc/session`, and `DELETE /rtc/sessions/ID`. A grant can end only the WebRTC session it created; any other session returns HTTP 403 `forbidden`. Every other HTTP request, including `/clipboard`, `/input`, `/screenshot.png`, `/screenshot`, `/capabilities`, `/metrics`, `/events`, and `/grants`, still needs the session token. Grant connections share up to three browser slots. One of the four browser slots is reserved for a connection that uses the session token.
 
 A grant can open connections until it ends. It ends when its lifetime runs out, or when you send `DELETE /grants/ID` with the session token, which returns 200. The engine then closes the connections opened with that grant and refuses new ones. Connections opened with the session token or another grant stay open. The engine keeps at most 32 active grants in memory. A request to create a grant returns HTTP 503 `grant_limit` when that limit is reached, HTTP 400 `invalid_ttl` when the requested lifetime is outside 1 to 3600 whole seconds, HTTP 400 `invalid_connections` when `connections` is anything but `1` or appears twice, or HTTP 400 `invalid_query` when a query parameter is 64 characters or longer. If two connections with an unused single-connection grant arrive at once, the one that opens second is refused: a WebSocket closes with code `1008` and reason `grant used`, and a WebRTC offer returns HTTP 401 `unauthorized`. Stopping the session ends them all. A live WebSocket closed because its grant ended receives close code `1008` with reason `grant ended`. A WebRTC session closed because its grant ended has no WebSocket close code; its peer connection closes.
 
@@ -155,6 +155,49 @@ A WebRTC session carries the same desktop audio on its own Opus track. The track
 | Disconnect | Held input is released. Reconnecting does not replay requests. |
 | Clipboard | Only a `/stream` opened with `clipboard=1` receives type 7, so a client that rejects unknown types keeps working. Several changes close together can arrive as one notice, and one change can arrive as more than one. |
 
+## Screenshots
+
+`GET /screenshot.png` and `GET /screenshot` return the desktop without the cursor, even when another client owns input. With no query parameters, the response is a PNG. The image is limited to 8 MiB; to fit the limit, the engine may scale either PNG or JPEG output down further. The engine closes the request after 5 seconds. A second concurrent screenshot returns HTTP 503 `busy`.
+
+These optional query parameters control the output:
+
+| Parameter | Value |
+| --- | --- |
+| `width` | Integer from 1 to 16384. Upper bound on the output width: downscales to at most this width and keeps the aspect ratio. Never upscales. |
+| `format` | `png` or `jpeg`. Default `png`. A JPEG response has content type `image/jpeg`. |
+| `quality` | Integer from 1 to 100. Default `75`. Requires `format=jpeg`. |
+
+An invalid value also returns HTTP 400 `invalid_query`.
+
+## Damage events
+
+`GET /events` streams desktop damage as Server-Sent Events with `Content-Type: text/event-stream`. When the session has a token, `/events` requires the session bearer token, matching `/screenshot.png` and `/windows`; a grant cannot open it. Up to 8 clients can subscribe at once, and another gets HTTP 503 `busy`. The engine observes damage only while at least one client is subscribed. With no video viewer connected, it reports damage without encoding video. On Wayland, `wlr-screencopy` delivers damage through `copy_with_damage` while subscribed, still with zero H.264 encoding; when no video stream has started, disconnecting the last subscriber cancels the pending `copy_with_damage` request.
+
+A new subscription first receives:
+
+```text
+event: ready
+data: {"width":1920,"height":1080}
+```
+
+`ready` reports the current surface size. Each later change sends a `damage` event whose SSE `id` is the sequence:
+
+```text
+id: 42
+event: damage
+data: {"sequence":42,"timestamp_us":1234567,"width":1920,"height":1080,"full":false,"rects":[{"x":1,"y":2,"width":3,"height":4}]}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `sequence` | Monotonically increasing counter across engine damage events, matching the SSE `id`. A new subscription can start above 1, and queue overflow that coalesces events leaves gaps. |
+| `timestamp_us` | Time of the event in microseconds. |
+| `width`, `height` | Surface size for this event. |
+| `full` | `true` when the whole surface changed. `rects` is empty when `full` is `true`. |
+| `rects` | Changed rectangles as `{x, y, width, height}` in surface pixels. |
+
+An event with more than 64 rectangles is sent as a full-surface event with `full: true` and an empty `rects` array. A surface resize sends a full-surface event with the new dimensions. Each client queues up to 32 events; when its queue is full, the newest event replaces the last queued event with a full-surface event. On an idle connection, the engine sends a `: keepalive` comment every 15 seconds.
+
 ## Capabilities
 
 `GET /capabilities` keeps `audio` as a boolean and adds `audio_info`, an object with these fields.
@@ -167,3 +210,5 @@ A WebRTC session carries the same desktop audio on its own Opus track. The track
 | `loopback_mix` | boolean | Captured output is the host's own mix. |
 | `codecs` | string array | `"opus"` or `"pcm-s16le"`. |
 | `sample_rate` | number | `48000`. |
+
+`GET /capabilities` also returns `screenshot_formats`, an array with `"png"` and `"jpeg"`, and `events`, which is `"/events"`.

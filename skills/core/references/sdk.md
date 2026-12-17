@@ -12,13 +12,13 @@ import { createClient, connect, RelayError } from 'screen-relay';
 
 ## Options
 
-`createClient(options)` and `connect(options)` take the same connection options. `connect` also takes `audio`, `video`, and `viewOnly`; see [Audio](#audio).
+`createClient(options)`, `connect(options)`, and `damageEvents(options)` take the same connection options. `connect` also takes `audio`, `video`, and `viewOnly`; see [Audio](#audio).
 
 | Option | Default | Meaning |
 | --- | --- | --- |
 | `url` | `http://127.0.0.1:8080` | Engine origin. |
 | `token` | none | The 64-character session token. Required for a remote host. Read it with `screen-relay status --show-token --json`. |
-| `timeout` | `10000` | Milliseconds. The CLI's `--timeout` is in seconds (default 10), so `--timeout 10` is `timeout: 10000`. |
+| `timeout` | `10000` | Milliseconds. Applies per request, connection, input acknowledgement, and opening `/events` through the `ready` event. The CLI's `--timeout` is in seconds (default 10), so `--timeout 10` is `timeout: 10000`. |
 
 ## createClient
 
@@ -27,7 +27,7 @@ import { createClient, connect, RelayError } from 'screen-relay';
 ```ts
 status(): Promise<Status>                          // engine metrics, not the CLI's session record
 capabilities(): Promise<Capabilities>
-screenshot(): Promise<Uint8Array>                  // PNG bytes
+screenshot(options?: ScreenshotOptions): Promise<Uint8Array>  // PNG by default, JPEG with format: 'jpeg'
 click(x, y, { button?: 'left' | 'middle' | 'right' })
 move(x, y)
 scroll(x, y, { dx?, dy? })
@@ -38,9 +38,12 @@ clipboard(): Promise<string>                       // clipboard text, '' when it
 setClipboard(text): Promise<void>                  // UTF-8, up to 256 KiB; '' clears it
 recordAudio({ durationMs }): Promise<Uint8Array>   // 48 kHz stereo 16-bit WAV, 1 to 600000 ms
 injectAudio(data, { format? }): Promise<{ durationMs }>  // plays into the microphone; WAV or raw pcm-s16le
+damageEvents({ signal }?): Promise<DamageEventStream>  // desktop damage events from GET /events
 ```
 
-`Capabilities` includes `encoder` (the active encoder's name), `hardware_encoder`, `encoder_state`, `rtc` (whether WebRTC is available), `ice_servers` (how many are configured), and `transfer_tier` (`zero_copy`, `dirty_upload`, `full_upload`, or `software`). `auto` keeps a hardware encoder while it holds the frame budget and adapts back to `x264` when it fails or falls behind, so `encoder` can change during a session.
+`ScreenshotOptions` is `{ width?: number; format?: 'png' | 'jpeg'; quality?: number }`. `width` is 1 to 16384, keeps the aspect ratio, and never upscales. `quality` is 1 to 100, defaults to 75, and requires `format: 'jpeg'`. Invalid values reject with `invalid_option`.
+
+`Capabilities` includes `encoder` (the active encoder's name), `hardware_encoder`, `encoder_state`, `rtc` (whether WebRTC is available), `ice_servers` (how many are configured), `transfer_tier` (`zero_copy`, `dirty_upload`, `full_upload`, or `software`), `screenshot_formats` (`['png', 'jpeg']`), and `events` (`'/events'`). `auto` keeps a hardware encoder while it holds the frame budget and adapts back to `x264` when it fails or falls behind, so `encoder` can change during a session.
 
 ## connect
 
@@ -50,7 +53,7 @@ injectAudio(data, { format? }): Promise<{ durationMs }>  // plays into the micro
 surface: { width, height }
 capabilities(): Promise<Capabilities>
 status(): Promise<Status>
-screenshot(path?): Promise<Uint8Array>             // writes a file when path is set
+screenshot(path?, options?: ScreenshotOptions): Promise<Uint8Array>  // writes a file when path is set
 input(event): Promise<void>                        // one raw SDK input event
 close(): void
 ```
@@ -85,6 +88,22 @@ await writeFile('out.wav', await client.recordAudio({ durationMs: 5000 }));
 const desktop = await connect({ audio: true });
 for await (const chunk of desktop.audio.output) console.log(chunk.timestampUs);
 ```
+
+## Damage events
+
+`await damageEvents(options)` and `await client.damageEvents({ signal })` open `GET /events` and resolve with a `DamageEventStream` after the initial `ready` event. `timeout` applies only to opening the stream through the `ready` event; after that, the stream stays open until `close()`, exiting the loop, or aborting `signal`. The engine observes damage only while a stream is subscribed and encodes no video when no video viewer is connected.
+
+```ts
+surface: { width, height }       // from the initial ready event
+close(): void
+AsyncIterable<DamageEvent>       // sequence, timestampUs, width, height, full, rects[{ x, y, width, height }]
+```
+
+- Up to 8 streams can be open at once.
+- `full: true` means the whole surface changed and `rects` is empty. More than 64 rectangles, a surface resize, or a full client queue arrives as a full-surface event.
+- The SDK buffers up to 64 unread events locally; further overflow coalesces into a single `full: true` tail event, so consumers do not silently miss screen changes.
+- The engine sends a `: keepalive` comment every 15 seconds on an idle connection.
+- Breaking out of iteration also closes the stream. Damage events do not need input control.
 
 ## Errors
 
