@@ -54,7 +54,7 @@ Run these on the VM, or on another machine with `--url` and a token file. Each o
 
 ```sh
 screen-relay status [--name NAME] [--url URL] [--token-file FILE] [--timeout SECONDS] [--show-token]
-screen-relay screenshot [file] [--url URL] [--token-file FILE] [--timeout SECONDS]
+screen-relay screenshot [file] [--width PIXELS] [--format png|jpeg] [--quality N] [--url URL] [--token-file FILE] [--timeout SECONDS]
 screen-relay click <x> <y> [--button left|middle|right]
 screen-relay move <x> <y>
 screen-relay scroll <x> <y> [--dx NUMBER] [--dy NUMBER]
@@ -75,7 +75,7 @@ screen-relay audio inject <file|-> [--format wav|pcm-s16le]
   - `backend`: `x11`, `wayland`, `android`, `macos` or `windows`.
   - `waylandDisplay`: the Wayland socket, such as `wayland-1`. Wayland only.
   - `runtimeDir`: the runtime directory of the sway session. Wayland only, when screen-relay starts sway. `down` deletes it.
-- `screenshot` writes `screen.png` by default. `-` writes PNG bytes to stdout (not with `--json`).
+- `screenshot` writes `screen.png` by default, as a full-resolution PNG. `--width PIXELS` downscales to at most that width, 1 to 16384, keeping the aspect ratio and never upscaling. `--format jpeg` selects JPEG, and `--quality N` sets its quality from 1 to 100, default 75, only with `--format jpeg`. `--format` sets the encoding; the file name does not. `-` writes PNG or JPEG bytes to stdout (not with `--json`).
 - `click` defaults to the left button. `move` only moves the pointer.
 - `scroll` needs a nonzero `--dx` or `--dy`. `--dy` is vertical wheel notches, positive down. `--dx` is horizontal, positive right. Scrolling moves the pointer to the given point first.
 - `key` presses each physical combo in order, for example `ctrl+l`, `Enter`, `alt+Tab` and `cmd+shift+t`.
