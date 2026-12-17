@@ -166,6 +166,7 @@ struct Server {
   void endRtc();
   void end();
   void expireGrants();
+  void dropDamageClients();
   /** Sends a close code from the timer callback; defaults to the takeover code. */
   void evict(lws* wsi, uint16_t code = close_taken, const char* reason = "taken");
   bool holdsInput() const;

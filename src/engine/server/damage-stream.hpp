@@ -32,8 +32,8 @@ class DamageStream {
     if (armed_) {
       sub.awaiting_ready = false;
       sub.ready_pending = true;
-      sub.ready_width = armed_width_ > 0 ? armed_width_ : width;
-      sub.ready_height = armed_height_ > 0 ? armed_height_ : height;
+      sub.ready_width = width > 0 ? width : armed_width_;
+      sub.ready_height = height > 0 ? height : armed_height_;
     } else {
       sub.awaiting_ready = true;
     }
@@ -45,13 +45,7 @@ class DamageStream {
   /// Marks observation armed for the epoch at the given surface size and queues ready frames for waiting subscribers.
   bool markArmed(std::uint64_t epoch, int width, int height) {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (subscribers_.empty()) {
-      armed_ = false;
-      armed_width_ = 0;
-      armed_height_ = 0;
-      return false;
-    }
-    if (epoch != epoch_) return false;
+    if (subscribers_.empty() || epoch != epoch_) return false;
     armed_ = true;
     armed_width_ = width;
     armed_height_ = height;
@@ -76,7 +70,6 @@ class DamageStream {
       subscribers_.erase(it);
       last_subscriber = subscribers_.empty();
       if (last_subscriber) {
-        ++epoch_;
         armed_ = false;
         armed_width_ = 0;
         armed_height_ = 0;
@@ -87,27 +80,26 @@ class DamageStream {
   }
 
   /// Enqueues a damage event for every subscriber, coalescing into a full-surface tail when a queue is full.
-  bool publish(const DamageEvent& event) {
+  bool publish(DamageEvent event) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (event.kind == DamageKind::none || subscribers_.empty()) return false;
     if (armed_ && event.width > 0 && event.height > 0) {
       armed_width_ = event.width;
       armed_height_ = event.height;
     }
-    DamageEvent normalized = event;
-    if (normalized.kind == DamageKind::rects && normalized.rects.size() > max_wire_rects) {
-      normalized.kind = DamageKind::full;
-      normalized.rects.clear();
+    if (event.kind == DamageKind::rects && event.rects.size() > max_wire_rects) {
+      event.kind = DamageKind::full;
+      event.rects.clear();
     }
     bool queued = false;
     for (auto& sub : subscribers_) {
       if (sub.awaiting_ready) continue;
       queued = true;
       if (sub.events.size() < max_queued_events) {
-        sub.events.push_back(normalized);
+        sub.events.push_back(event);
       } else {
-        sub.events.back() = DamageEvent{normalized.sequence, normalized.timestamp_us, normalized.width,
-                                        normalized.height, DamageKind::full, {}};
+        sub.events.back() = DamageEvent{event.sequence, event.timestamp_us, event.width,
+                                        event.height, DamageKind::full, {}};
       }
     }
     return queued;
@@ -164,7 +156,6 @@ class DamageStream {
   /// Drops every subscriber without emitting anything.
   void closeAll() {
     std::lock_guard<std::mutex> lock(mutex_);
-    ++epoch_;
     subscribers_.clear();
     armed_ = false;
     armed_width_ = 0;
