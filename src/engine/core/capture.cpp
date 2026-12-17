@@ -586,6 +586,8 @@ struct CaptureEncoder::Impl {
         uint32_t gen = 0;
         uint64_t rev = 0, rate = 0;
         bool admitted = false, cursor_active = false, queue_empty = false;
+        bool observing = false, video_active = false;
+        uint64_t observe_gen = 0, observe_token = 0;
         unsigned inflight_pipeline = unsigned(pending_jobs.size());
         const unsigned max_pipeline = p->controller.active().maxInflight();
 
@@ -601,41 +603,37 @@ struct CaptureEncoder::Impl {
             reset_refinement();
             pending_cursor_refresh = true;
             flush_for_revision = true;
-          } else if (keyframe_requested) {
-            keyframe_requested = false;
-            video_dirty = true;
-            force_idr = true;
-            reset_refinement();
-            pending_cursor_refresh = true;
+          } else {
+            if (keyframe_requested) {
+              keyframe_requested = false;
+              video_dirty = true;
+              force_idr = true;
+              reset_refinement();
+              pending_cursor_refresh = true;
+            }
+            gen = generation;
+            rev = revision;
+            rate = bitrate;
+            observing = damage_observing && has_damage_sink;
+            observe_gen = damage_observe_gen;
+            observe_token = damage_observe_token;
+            video_active = (gen != 0 && active);
+            cursor_active = gen != 0 && active && bool(publish_cursor);
+            queue_empty = (sequence == acknowledged) && (inflight_pipeline == 0);
+            const bool idr_blocked = force_idr && inflight_pipeline > 0;
+            admitted = gen != 0 && active && !paused && !idr_blocked &&
+                       (!admit_until_us || uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
+                           Clock::now().time_since_epoch()).count()) < admit_until_us) &&
+                       (sequence - acknowledged) + inflight_pipeline < window &&
+                       inflight_pipeline < max_pipeline &&
+                       sequence < std::numeric_limits<uint32_t>::max();
           }
         }
         if (flush_for_revision) {
           std::vector<EncodeResult> discarded;
           p->controller.active().flush(discarded);
           pending_jobs.clear();
-          inflight_pipeline = 0;
-        }
-        bool observing = false, video_active = false;
-        uint64_t observe_gen = 0, observe_token = 0;
-        {
-          std::lock_guard<std::mutex> lock(mutex);
-          if (stopping) break;
-          gen = generation;
-          rev = revision;
-          rate = bitrate;
-          observing = damage_observing && has_damage_sink;
-          observe_gen = damage_observe_gen;
-          observe_token = damage_observe_token;
-          video_active = (gen != 0 && active);
-          cursor_active = gen != 0 && active && bool(publish_cursor);
-          queue_empty = (sequence == acknowledged) && (inflight_pipeline == 0);
-          const bool idr_blocked = force_idr && inflight_pipeline > 0;
-          admitted = gen != 0 && active && !paused && !idr_blocked &&
-                     (!admit_until_us || uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
-                         Clock::now().time_since_epoch()).count()) < admit_until_us) &&
-                     (sequence - acknowledged) + inflight_pipeline < window &&
-                     inflight_pipeline < max_pipeline &&
-                     sequence < std::numeric_limits<uint32_t>::max();
+          continue;
         }
         if (observing != source_observing || (observing && observe_gen != seen_observe_gen)) {
           const bool rearming = source_observing && observing;
