@@ -562,24 +562,21 @@ class MacCapture final : public CaptureSource {
     return pendingFull || !pending.empty();
   }
   DamageReport consumeDamage() override {
-    DamageReport report;
-    {
-      std::lock_guard<std::mutex> lock(mutex);
-      if (pendingFull) {
-        pendingFull = false;
-        pending.clear();
-        report = {DamageKind::full, {}};
-      } else if (!pending.empty()) {
-        report = {DamageKind::rects, std::move(pending)};
-        pending.clear();
-      }
+    std::lock_guard<std::mutex> stateLock(state->mutex);
+    if (!state->failure.empty()) throw std::runtime_error(state->failure);
+    if (state->resize_epoch != seen_epoch) return {DamageKind::none, {}};
+    std::lock_guard<std::mutex> lock(mutex);
+    if (pendingFull) {
+      pendingFull = false;
+      pending.clear();
+      return {DamageKind::full, {}};
     }
-    {
-      std::lock_guard<std::mutex> stateLock(state->mutex);
-      if (!state->failure.empty()) throw std::runtime_error(state->failure);
-      if (state->resize_epoch != seen_epoch) return {DamageKind::none, {}};
+    if (!pending.empty()) {
+      DamageReport report{DamageKind::rects, std::move(pending)};
+      pending.clear();
+      return report;
     }
-    return report;
+    return {DamageKind::none, {}};
   }
   DamageReport captureDamage() override {
     std::lock_guard<std::mutex> lock(mutex);

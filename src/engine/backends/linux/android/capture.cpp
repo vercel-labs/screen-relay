@@ -285,12 +285,11 @@ class AndroidCaptureSource final : public CaptureSource {
     if (pending_settle_ && cur_buf_ && (!has_frame_ || nowMs() - last_present_ms_ >= 35)) {
       seq = std::max(seq, cur_seq_);
     }
+    frame_dirty_ = false;
     if (seq > observed_seq_) {
       observed_seq_ = seq;
-      frame_dirty_ = false;
       return {DamageKind::full, {}};
     }
-    if (published_seq_ <= observed_seq_) frame_dirty_ = false;
     return {DamageKind::none, {}};
   }
   DamageReport captureDamage() override {
