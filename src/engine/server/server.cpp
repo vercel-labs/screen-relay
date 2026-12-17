@@ -773,6 +773,9 @@ void closeDamageClient(Server* s, lws* wsi, HttpResponse* response) {
   response->damage_subscriber = 0;
   response->damage_write_waiting = false;
   response->closing = false;
+  delete response->damage_payload;
+  response->damage_payload = nullptr;
+  response->offset = 0;
   lws_set_timer_usecs(wsi, -1);
   s->damage_clients.erase(std::remove(s->damage_clients.begin(), s->damage_clients.end(), wsi),
                           s->damage_clients.end());
@@ -1306,6 +1309,8 @@ int serve(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t le
           }
           lws_http_mark_sse(wsi);
           response->damage_subscriber = id;
+          response->damage_payload = nullptr;
+          response->offset = 0;
           s->damage_clients.push_back(wsi);
           if (first_epoch) s->hub.setDamageObserved(true, first_epoch);
           response->damage_write_waiting = true;
@@ -1378,22 +1383,43 @@ int serve(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t le
           closeDamageClient(s, wsi, response);
           return -1;
         }
-        std::string payload;
-        bool more = false;
-        if (!s->damage.nextPayload(response->damage_subscriber, payload, more)) {
-          response->damage_write_waiting = s->damage.awaitingReady(response->damage_subscriber);
+        const lws_filepos_t allowance = lws_get_peer_write_allowance(wsi);
+        if (allowance == 0) {
+          response->damage_write_waiting = response->damage_payload != nullptr ||
+                                           s->damage.hasPending(response->damage_subscriber) ||
+                                           s->damage.awaitingReady(response->damage_subscriber);
           return 0;
         }
-        std::vector<unsigned char> frame(LWS_PRE + payload.size());
-        std::memcpy(frame.data() + LWS_PRE, payload.data(), payload.size());
-        if (lws_write(wsi, frame.data() + LWS_PRE, payload.size(), LWS_WRITE_HTTP) != int(payload.size())) {
+        bool more = false;
+        if (!response->damage_payload) {
+          std::string payload;
+          if (!s->damage.nextPayload(response->damage_subscriber, payload, more)) {
+            response->damage_write_waiting = s->damage.awaitingReady(response->damage_subscriber);
+            return 0;
+          }
+          response->damage_payload = new std::string(std::move(payload));
+          response->offset = 0;
+        }
+        const size_t remaining = response->damage_payload->size() - response->offset;
+        const size_t count = allowance > 0 ? std::min<size_t>(remaining, size_t(allowance)) : remaining;
+        std::vector<unsigned char> frame(LWS_PRE + count);
+        std::memcpy(frame.data() + LWS_PRE, response->damage_payload->data() + response->offset, count);
+        if (lws_write(wsi, frame.data() + LWS_PRE, count, LWS_WRITE_HTTP) != int(count)) {
           closeDamageClient(s, wsi, response);
           return -1;
         }
+        response->offset += count;
+        if (response->offset >= response->damage_payload->size()) {
+          delete response->damage_payload;
+          response->damage_payload = nullptr;
+          response->offset = 0;
+        }
+        const bool pending_chunk = response->damage_payload != nullptr;
         const bool partial = lws_partial_buffered(wsi) != 0;
+        if (!pending_chunk && !more) more = s->damage.hasPending(response->damage_subscriber);
         lws_set_timer_usecs(wsi, DamageStream::keepalive_interval_us);
-        response->damage_write_waiting = more || partial;
-        if (more || partial) lws_callback_on_writable(wsi);
+        response->damage_write_waiting = pending_chunk || more || partial;
+        if (pending_chunk || more || partial) lws_callback_on_writable(wsi);
         return 0;
       }
       if (response->closing) return completeResponse(wsi, response);

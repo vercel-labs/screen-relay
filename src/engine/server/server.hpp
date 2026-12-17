@@ -29,6 +29,7 @@ struct HttpResponse {
   size_t length, input_length, input_expected;
   std::vector<uint8_t>* image;
   std::string* upload;
+  std::string* damage_payload;
   size_t offset;
   Target target;
   uint64_t upload_expected, grant_id, rtc_session_id;
