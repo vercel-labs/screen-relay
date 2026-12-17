@@ -1,4 +1,5 @@
 #include "core/encoder.hpp"
+#include "core/x264-vbv.hpp"
 #include <cassert>
 #include <cstdio>
 #include <cstring>
@@ -391,6 +392,33 @@ int main() {
     assert(keyframes == 3);
   }
 
-  std::puts("encoder state machine checks passed");
+  {
+    const X264VbvLimits baseline{10000, 4000, false};
+    assert(!baseline.needsReconfigure({9600, 4000, false}));
+    assert(baseline.needsReconfigure({9500, 4000, false}));
+    assert(baseline.needsReconfigure({9400, 4000, false}));
+    assert(!baseline.needsReconfigure({10900, 4000, false}));
+    assert(baseline.needsReconfigure({11000, 4000, false}));
+    assert(!baseline.needsReconfigure({10000, 4399, false}));
+    assert(baseline.needsReconfigure({10000, 4400, false}));
+    assert(!baseline.needsReconfigure(baseline));
+    assert(baseline.needsReconfigure({10000, 4000, true}));
+  }
+
+  {
+    const EncoderConfig config{"x264", 320, 240, 30, 2'000'000, true};
+    std::string err;
+    const auto encoder = createX264Encoder(config, err);
+    EncodeRequest req{};
+    req.bitrate_bps = 4'000'000;
+    assert(encoder && encoder->submit(req, err) && encoder->reset(err));
+    req.pts_us = 33'333;
+    assert(encoder->submit(req, err));
+    std::vector<EncodeResult> out;
+    assert(encoder->poll(out, false) && out.size() == 1 && out[0].status == EncodeStatus::encoded &&
+           out[0].keyframe && hasNalUnit(out[0].annex_b, 5));
+  }
+
+  std::puts("encoder state machine and VBV reconfiguration checks passed");
   return 0;
 }
