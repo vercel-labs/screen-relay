@@ -62,7 +62,7 @@ screen-relay share [--control] [--ttl DURATION] [--label NAME] [--url URL] [--to
 screen-relay grants [--url URL] [--token-file FILE] [--timeout SECONDS]
 screen-relay revoke <id> [--url URL] [--token-file FILE] [--timeout SECONDS]
 screen-relay revoke --all [--url URL] [--token-file FILE] [--timeout SECONDS]
-screen-relay screenshot [file] [--url URL] [--token-file FILE] [--timeout SECONDS]
+screen-relay screenshot [file] [--width PIXELS] [--format png|jpeg] [--quality N] [--url URL] [--token-file FILE] [--timeout SECONDS]
 screen-relay click <x> <y> [--button left|middle|right]
 screen-relay move <x> <y>
 screen-relay scroll <x> <y> [--dx NUMBER] [--dy NUMBER]
@@ -88,7 +88,7 @@ screen-relay audio inject <file|-> [--format wav|pcm-s16le]
 - `link` and `share` need a token-protected session and return `invalid_option` without one. `--label` is 1 to 32 letters, digits, `.`, `_` or `-`, and appears in `grants`. `--ttl` accepts `30s`, `15m` or `1h` (up to `12h` for `link`); a bare number is seconds.
 - `grants` lists active grants with id, scope, optional label, `pending` or `redeemed`, and remaining time. It never prints a ticket or token.
 - `revoke <id>` ends one grant, and `revoke --all` ends every grant. Give one or the other, and give a positive integer id. A revoke closes that grant's live WebSocket and WebRTC connections at once.
-- `screenshot` writes `screen.png` by default. `-` writes PNG bytes to stdout (not with `--json`).
+- `screenshot` writes `screen.png` by default, as a full-resolution PNG. `--width PIXELS` downscales to at most that width, 1 to 16384, keeping the aspect ratio and never upscaling. `--format jpeg` selects JPEG, and `--quality N` sets its quality from 1 to 100, default 75, only with `--format jpeg`. `--format` sets the encoding; the file name does not. `-` writes PNG or JPEG bytes to stdout (not with `--json`).
 - `click` defaults to the left button. `move` only moves the pointer.
 - `scroll` needs a nonzero `--dx` or `--dy`. `--dy` is vertical wheel notches, positive down. `--dx` is horizontal, positive right. Scrolling moves the pointer to the given point first.
 - `key` presses each physical combo in order, for example `ctrl+l`, `Enter`, `alt+Tab` and `cmd+shift+t`.

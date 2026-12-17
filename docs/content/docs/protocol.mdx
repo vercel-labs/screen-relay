@@ -27,6 +27,22 @@ For a session with a token:
 
    For other authenticated requests, keep this pipeline and `-H @-` so `curl` reads the header from stdin and the token stays out of the command line. To send a request body, use `--data-binary @FILE` for a file or `--data-raw` for literal text, as in the [clipboard example](#read-and-set-the-clipboard).
 
+`GET /screenshot.png` and `GET /screenshot` return the desktop without the cursor, even when another client owns input. With no query parameters they return a full-resolution PNG. These optional query parameters change the output:
+
+| Parameter | Value |
+| --- | --- |
+| `width` | `1` to `16384`. Downscales to at most this width and keeps the aspect ratio. Never upscales. |
+| `format` | `png` (default) or `jpeg`. |
+| `quality` | `1` to `100` for JPEG, default `75`. Requires `format=jpeg`. |
+
+For example, this saves a downscaled JPEG:
+
+```sh
+curl -fsS 'http://127.0.0.1:8080/screenshot?width=1024&format=jpeg&quality=75' -o screen.jpg
+```
+
+Invalid values return `400 invalid_query`. The image is limited to 8 MiB, and the engine closes the request after 5 seconds.
+
 ## Send input
 
 <span id="text-events" />
@@ -116,6 +132,35 @@ A WebRTC session carries the same desktop audio on its own Opus track. The track
 
 `/stream?audio=pcm&video=0` is an audio-control socket. It uses `/stream` rules, not `/control` ones. It receives no type 4 `controlReady` or type 5 `inputResponse`. Type 10 arrives first with the connection generation. Send input as type 3 with sequence 0 and that generation. It closes with code 4003 when input has another owner and code 4001 when a viewer takes control. `/stream?view=1&audio=pcm&video=0` is a read-only audio tap. An audio socket uses one of the four stream slots.
 
+## Damage events
+
+`GET /events` streams desktop damage as Server-Sent Events with `text/event-stream`. It needs the session token, and a grant cannot open it. Up to 8 clients can subscribe at once; another gets `503 busy`. The engine observes damage only while at least one client is subscribed. With no video viewer connected, it reports damage without encoding video.
+
+Each connection starts with a `ready` event carrying the desktop size:
+
+```text
+event: ready
+data: {"width":1920,"height":1080}
+```
+
+Each later change sends a `damage` event whose SSE `id` is the sequence:
+
+```text
+id: 42
+event: damage
+data: {"sequence":42,"timestamp_us":1234567,"width":1920,"height":1080,"full":false,"rects":[{"x":1,"y":2,"width":3,"height":4}]}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `sequence` | Increases by one for each event and matches the SSE `id`. Starts at 1. |
+| `timestamp_us` | Time of the event in microseconds. |
+| `width`, `height` | Surface size for this event. |
+| `full` | `true` when the whole surface changed. `rects` is empty when `full` is `true`. |
+| `rects` | Changed rectangles as `{x, y, width, height}` in surface pixels. |
+
+An event with more than 64 rectangles is sent as a full-surface event with `full: true` and an empty `rects` array. A surface resize sends a full-surface event with the new dimensions. Each client queues up to 32 events; when its queue is full, the newest event replaces the last queued event with a full-surface event. On an idle connection, the engine sends a `: keepalive` comment every 15 seconds. See the [Node SDK](/docs/sdk#damage-events) for a client that consumes this stream.
+
 ## Endpoints
 
 When the session has a token, the endpoints that return session data require the host token or a redeemed `owner` grant. The WebSocket endpoints accept the host token, a `watch` or `control` grant token, or a redeemed `owner` grant token. A `watch` or `control` grant also works on `GET /rtc/config`, `POST /rtc`, `DELETE /rtc/session`, and `DELETE /rtc/sessions/ID`. A redeemed `owner` grant works on the owner endpoints, but grant management and token rotation still require the host token.
@@ -123,7 +168,8 @@ When the session has a token, the endpoints that return session data require the
 | Method | Path | What it does |
 | --- | --- | --- |
 | `GET` | <span id="get-capabilities" />`/capabilities` | Returns the desktop size, backend, features, and input limits as JSON. |
-| `GET` | `/screenshot.png` | Returns a PNG without the cursor, even when another client owns input; maximum 8 MiB and a 5-second timeout. |
+| `GET` | `/screenshot.png`, `/screenshot` | Returns the desktop without the cursor, even when another client owns input: PNG by default, or JPEG with `format=jpeg`. Optional `width` (1 to 16384), `format` (`png` or `jpeg`), and `quality` (1 to 100, JPEG only). Maximum 8 MiB and a 5-second timeout. |
+| `GET` | <span id="get-events" />`/events` | Streams damage events as Server-Sent Events. Needs the session token. Up to 8 concurrent clients. |
 | `POST` | <span id="post-input" />`/input` | Sends a batch of binary input records. |
 | `GET`, `POST` | <span id="clipboard" />`/clipboard` | Reads or replaces the clipboard text. |
 | `GET` | <span id="get-metrics" />`/metrics` | Returns stream and resource metrics as JSON. |
@@ -141,17 +187,17 @@ When the session has a token, the endpoints that return session data require the
 | WebSocket | `/stream` | Streams video and cursor images when supported. With no query parameter, it claims idle input. Use `?view=1` to watch without input or `?take=1` to take input from the current owner, which closes with code 4001. Add `clipboard=1` to a claiming or takeover stream to receive clipboard notices. Add `audio=1` for Opus or `audio=pcm` for 48 kHz stereo PCM16, and `video=0` with `audio` for an audio-only socket. A claiming `/stream` (including `/stream?audio=pcm&video=0` and a guest `/stream?take=1` blocked by an owner input holder) closes with code 4003 (`busy`) when input has another owner and code 4001 when a viewer takes control. A `/stream` refused because all four viewer slots are occupied fails its WebSocket handshake on a tokenless session, and closes after authentication with code 1013 (`full`) on a token-protected session. |
 | WebSocket | `/control` | Sends input and receives a response for each event, without video. It can run next to a view-only `/stream`, and closes with code 4001 when a viewer takes control or code 4003 when it connects while input is owned. |
 
-`/capabilities` reports `audio`, a boolean, and `audio_info`, an object with `output`, `microphone`, `mic_demand`, and `loopback_mix` booleans, `codecs`, an array of `"opus"` or `"pcm-s16le"`, and `sample_rate`, which is 48000. `mic_demand` says whether the engine can tell when a desktop app starts or stops recording from the session microphone; live demand arrives in type 10 on the stream. It also reports `encoder`, the name of the active encoder; `hardware_encoder`; `encoder_state`, one of `uninitialized`, `probing`, `hardware_active`, `hardware_degraded`, `software_active`, or `failed`; `rtc`, which is `true` when the engine offers WebRTC; `ice_servers`, the number of configured STUN and TURN servers; and `transfer_tier`, one of `zero_copy`, `dirty_upload`, `full_upload`, or `software`, which names how captured frames reach the encoder.
+`/capabilities` reports `audio`, a boolean, and `audio_info`, an object with `output`, `microphone`, `mic_demand`, and `loopback_mix` booleans, `codecs`, an array of `"opus"` or `"pcm-s16le"`, and `sample_rate`, which is 48000. `mic_demand` says whether the engine can tell when a desktop app starts or stops recording from the session microphone; live demand arrives in type 10 on the stream. It also reports `encoder`, the name of the active encoder; `hardware_encoder`; `encoder_state`, one of `uninitialized`, `probing`, `hardware_active`, `hardware_degraded`, `software_active`, or `failed`; `rtc`, which is `true` when the engine offers WebRTC; `ice_servers`, the number of configured STUN and TURN servers; `transfer_tier`, one of `zero_copy`, `dirty_upload`, `full_upload`, or `software`, which names how captured frames reach the encoder; `screenshot_formats`, an array of `"png"` and `"jpeg"`; and `events`, which is `"/events"`.
 
 The viewer HTML is served with `Content-Security-Policy: frame-ancestors 'none'` and `X-Frame-Options: DENY`, so another site cannot embed it and forward clicks to the desktop.
 
-The engine sends no CORS headers. A browser page on another origin can open a WebSocket with the host token or an `owner` grant when its origin is allowed, or with a `watch` or `control` grant from any origin. The browser still blocks its HTTP requests, including `/capabilities`, `/metrics`, `/screenshot.png`, and `/rtc/config`. See [Embedded viewers and CORS](/docs/remote-access#embedded-viewers-and-cors).
+The engine sends no CORS headers. A browser page on another origin can open a WebSocket with the host token or an `owner` grant when its origin is allowed, or with a `watch` or `control` grant from any origin. The browser still blocks its HTTP requests, including `/capabilities`, `/metrics`, `/screenshot.png`, `/screenshot`, `/events`, and `/rtc/config`. See [Embedded viewers and CORS](/docs/remote-access#embedded-viewers-and-cors).
 
 ## Authentication
 
 - When the session has a token, send `Authorization: Bearer TOKEN` for HTTP requests. For a WebSocket, send `Sec-WebSocket-Protocol: nsl1` during the handshake, then send a type 12 `AUTH` message as the first binary message. Its 20-byte NSL1 header has `type=12`, `generation=0`, `sequence=0`, and `length=32`, and the payload is the 32 raw bytes decoded from the 64 lowercase hexadecimal characters of the token. Do not put the token in a request URL or in a subprotocol. A connection that needs a token and does not send a valid one closes with code `1008`. See [Tokens](/docs/remote-access#tokens).
 - A grant's `token` works in place of the host token on the WebSocket endpoints and on the WebRTC HTTP endpoints. Send it in the same type 12 `AUTH` frame for a WebSocket and as `Authorization: Bearer TOKEN` for an HTTP request. A watch grant opens `/stream?view=1` and view-only WebRTC sessions. A control grant opens `/stream`, `/stream?take=1`, `/stream?view=1`, and `/control`, and WebRTC sessions that can send input, or view-only sessions with `POST /rtc?view=1`. A redeemed owner grant works on the owner endpoints and opens any viewer socket, including `/stream?clipboard=1`. Neither watch nor control opens a URL with `clipboard=1`, and neither receives clipboard notices on the WebRTC `events` data channel.
-- For HTTP requests, a watch or control grant authorizes only `GET /rtc/config`, `POST /rtc`, `DELETE /rtc/session`, and `DELETE /rtc/sessions/ID`. A redeemed owner grant authorizes the owner endpoints, including `/capabilities`, `/metrics`, `/screenshot.png`, `/input`, `/clipboard`, `/health`, and `/windows`. `/grants` and `/token` require the host token. A watch or control grant WebSocket connects from any origin, including `null`. HTTP requests with any grant, and host-token or owner-grant WebSockets, follow the `Host` and `Origin` rules. See [Grants](/docs/remote-access#grants).
+- For HTTP requests, a watch or control grant authorizes only `GET /rtc/config`, `POST /rtc`, `DELETE /rtc/session`, and `DELETE /rtc/sessions/ID`. A redeemed owner grant authorizes the owner endpoints, including `/capabilities`, `/metrics`, `/screenshot.png`, `/screenshot`, `/events`, `/input`, `/clipboard`, `/health`, and `/windows`. `/grants` and `/token` require the host token. A watch or control grant WebSocket connects from any origin, including `null`. HTTP requests with any grant, and host-token or owner-grant WebSockets, follow the `Host` and `Origin` rules. See [Grants](/docs/remote-access#grants).
 - The `Host` must be `localhost`, `127.0.0.1`, or the authority configured with `--public`, with its port if specified. For the `--public` authority, an uppercase host name and port 443 are normalized before the comparison.
 - `Origin` is optional. Requests without it still need an accepted `Host` and any required token. If present, `Origin` must match the configured `--public` origin, an entry in `--allow-origin`, or a loopback origin whose host and port match the loopback `Host` header. Without `--public`, loopback origins on other ports are also accepted. Other values, including `null`, are rejected. A watch or control grant WebSocket is the exception; it connects from any origin. See [Browser origins](/docs/remote-access#browser-origins) for accepted formats and browser HTTP limits.
 
@@ -164,7 +210,7 @@ The engine sends no CORS headers. A browser page on another origin can open a We
 | 400 `invalid_input` | Send a nonempty batch of valid records with the correct `Content-Length`. |
 | 400 `invalid_text` | Send clipboard text as UTF-8 without NUL characters. |
 | 400 `invalid_offer` | Send a valid SDP offer with a `Content-Length` from 1 byte to 64 KiB. |
-| 400 `invalid_query` | Use a supported query parameter. Grant requests accept `ttl` and `label`, `POST /token` accepts `revoke_grants=1`, and `POST /rtc` accepts `view=1`. |
+| 400 `invalid_query` | Use a supported query parameter or value. Grant requests accept `ttl` and `label`, `POST /token` accepts `revoke_grants=1`, `POST /rtc` accepts `view=1`, and `quality` requires `format=jpeg`. |
 | 400 `invalid_ttl` | Use a `ttl` from 1 to 3600 seconds for `watch` and `control`, or 1 to 43200 seconds for `owner`. |
 | 400 `invalid_label` | Use a label of 1 to 32 letters, digits, `.`, `_`, or `-`. |
 | 400 `no_h264` | Send an SDP offer that includes an H.264 video codec. |
@@ -177,7 +223,7 @@ The engine sends no CORS headers. A browser page on another origin can open a We
 | 413 `too_large` | Send no more than 256 input records per request or 256 KiB of clipboard text. |
 | 413 `clipboard_too_large` | The clipboard holds more than the 256 KiB read limit. |
 | 422 `unsupported_input` | Change the input or keyboard layout. |
-| 503 `busy` | Wait for the other screenshot request to finish. |
+| 503 `busy` | Wait for the other screenshot request to finish, or close an `/events` client. |
 | 503 `grant_limit` | Revoke a grant, then retry. The engine keeps at most 32 active grants. |
 | 503 `rtc_busy` | Send the offer again. The engine interrupted the previous offer before its body arrived. |
 | 503 `rtc_failed` | The WebRTC session failed to gather or connect. Send the offer again. |

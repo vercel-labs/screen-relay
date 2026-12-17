@@ -265,15 +265,25 @@ screen-relay revoke --all
 
 ### screenshot
 
-Saves a PNG, including while a viewer is connected.
+Saves a PNG or JPEG of the screen, including while a viewer is connected.
 
 ```sh
 screen-relay screenshot /tmp/relay.png
+screen-relay screenshot /tmp/relay.jpg --width 1024 --format jpeg --quality 55
 ```
 
 | Argument | Meaning |
 | --- | --- |
-| `file` | Destination, default `screen.png`. `-` writes PNG bytes to stdout; incompatible with `--json`. |
+| `file` | Destination, default `screen.png`. `-` writes PNG or JPEG bytes to stdout; incompatible with `--json`. |
+
+| Option | Meaning |
+| --- | --- |
+| `--width PIXELS` | Downscale to at most this width, 1 to 16384, keeping the aspect ratio. Never upscales. |
+| `--format png\|jpeg` | Image format. Default `png`. |
+| `--quality N` | JPEG quality, 1 to 100. Default `75`; requires `--format jpeg`. |
+
+- With neither `--format jpeg` nor `--width`, it saves a full-resolution PNG.
+- `--format` selects the encoding; the file name does not.
 
 ### click
 

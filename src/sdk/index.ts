@@ -3,6 +3,7 @@ import { request as httpRequest } from 'node:http';
 import { request as httpsRequest, type RequestOptions } from 'node:https';
 import { plan, type Plan } from './transport.js';
 import { AudioLink, MAX_RECORD_MS, decodeAudio, monoDurationMs, play, record, type AudioStream } from './audio.js';
+import { openDamageEvents, type DamageEventStream } from './events.js';
 import { closeError, decodeMessage, openSocket } from './socket.js';
 import {
   RelayError, networkError, responseError, baseUrl, integer, encodeInput, encodeInputBatch, comboEvents, textEvents,
@@ -13,8 +14,17 @@ import {
 export { RelayError, ERROR_REASONS } from '../protocol/index.js';
 export type { ErrorClass, ErrorReason, ErrorOptions, NextCommand } from '../protocol/index.js';
 export type { AudioStream, PcmChunk } from './audio.js';
+export type { DamageRect, DamageEvent, DamageEventStream } from './events.js';
 export type { InputEvent };
 export type Input = InputEvent;
+/** Screenshot image encoding: PNG by default, JPEG with optional quality. */
+export type ScreenshotFormat = 'png' | 'jpeg';
+/** Opt-in screenshot selection: downscale to `width`, encode as `format`, and set JPEG `quality`. */
+export interface ScreenshotOptions {
+  width?: number;
+  format?: ScreenshotFormat;
+  quality?: number;
+}
 /** Connection settings. `url` is the engine origin (default `http://127.0.0.1:8080`), `token` is the 64-character session token that remote hosts require, and `timeout` is in milliseconds (default 10000). `ca` trusts a CA bundle and still checks the URL host name; `certificate` pins one exact server certificate and skips the host name check. WebSocket sessions and the audio helpers reject `ca`, `certificate`, and `connect`. */
 export interface ClientOptions { url?: string; token?: string; timeout?: number; ca?: string; certificate?: string; connect?: string; signal?: AbortSignal }
 export type Options = ClientOptions;
@@ -60,12 +70,15 @@ export interface Capabilities {
   cursor: boolean; audio: boolean; clipboard: boolean; resize: boolean; ime: boolean;
   encoder?: string; hardware_encoder?: boolean; encoder_state?: string; rtc?: boolean; ice_servers?: number; transfer_tier?: string;
   clipboard_endpoint?: string; max_clipboard_bytes?: number; audio_info?: AudioInfo;
+  screenshot_formats?: ScreenshotFormat[]; events?: string;
 }
-/** Sends each call as its own request. Coordinates are fractions of the screen from 0 to 1, and `screenshot` resolves to PNG bytes. */
+/** Sends each call as its own request. Coordinates are fractions of the screen from 0 to 1, and `screenshot` resolves to PNG bytes unless options choose JPEG or a width. */
 export interface Client {
   status(): Promise<Status>;
   capabilities(): Promise<Capabilities>;
-  screenshot(): Promise<Uint8Array>;
+  screenshot(options?: ScreenshotOptions): Promise<Uint8Array>;
+  /** Opens the desktop damage event stream and resolves after its ready frame; call `close()` or break out of iteration to unsubscribe. */
+  damageEvents(options?: { signal?: AbortSignal }): Promise<DamageEventStream>;
   click(x: number, y: number, options?: { button?: 'left' | 'middle' | 'right' }): Promise<InputResult>;
   move(x: number, y: number): Promise<InputResult>;
   scroll(x: number, y: number, options?: { dx?: number; dy?: number }): Promise<InputResult>;
@@ -88,7 +101,7 @@ export interface Session {
   surface: { width: number; height: number };
   capabilities(): Promise<Capabilities>;
   status(): Promise<Status>;
-  screenshot(path?: string): Promise<Uint8Array>;
+  screenshot(path?: string, options?: ScreenshotOptions): Promise<Uint8Array>;
   input(event: InputEvent): Promise<void>;
   close(): void;
 }
@@ -269,13 +282,39 @@ export async function status(options: ClientOptions = {}): Promise<Status> {
   return request(target(options), '/metrics');
 }
 
-export async function screenshot(options: ClientOptions = {}, path?: string): Promise<Uint8Array> {
-  const bytes = await request<Uint8Array>(target(options), '/screenshot.png', true);
+/** Builds the `/screenshot` request target for the given options, keeping the bare PNG path when none are set. */
+export function screenshotPath(options: ScreenshotOptions = {}): string {
+  const { width, format, quality } = options ?? {};
+  if (width === undefined && format === undefined && quality === undefined) return '/screenshot.png';
+  const params = new URLSearchParams();
+  if (width !== undefined) {
+    if (!Number.isInteger(width) || width < 1 || width > 16384) throw new RelayError('invalid_option', 'width must be an integer between 1 and 16384.');
+    params.set('width', String(width));
+  }
+  if (format !== undefined) {
+    if (format !== 'png' && format !== 'jpeg') throw new RelayError('invalid_option', 'format must be "png" or "jpeg".');
+    params.set('format', format);
+  }
+  if (quality !== undefined) {
+    if (format !== 'jpeg') throw new RelayError('invalid_option', 'quality is only supported when format is "jpeg".');
+    if (!Number.isInteger(quality) || quality < 1 || quality > 100) throw new RelayError('invalid_option', 'quality must be an integer between 1 and 100.');
+    params.set('quality', String(quality));
+  }
+  return `/screenshot?${params.toString()}`;
+}
+
+export async function screenshot(options: ClientOptions & ScreenshotOptions = {}, path?: string): Promise<Uint8Array> {
+  const bytes = await request<Uint8Array>(target(options), screenshotPath(options), true);
   if (path !== undefined) {
     try { await writeFile(path, bytes); }
     catch (error) { throw new RelayError('io_error', `Screenshot write failed: ${error instanceof Error ? error.message : String(error)}`); }
   }
   return bytes;
+}
+
+/** Opens the desktop damage event stream and resolves after its ready frame. */
+export async function damageEvents(options: ClientOptions = {}): Promise<DamageEventStream> {
+  return openDamageEvents(target(options));
 }
 
 export function createClient(options: ClientOptions = {}): Client {
@@ -307,7 +346,12 @@ export function createClient(options: ClientOptions = {}): Client {
   return {
     capabilities: () => request(server, '/capabilities'),
     status: () => request(server, '/metrics'),
-    screenshot: () => request(server, '/screenshot.png', true),
+    async screenshot(screenshotOptions) {
+      return request(server, screenshotPath(screenshotOptions), true);
+    },
+    async damageEvents(options) {
+      return openDamageEvents(withSignal(server, options?.signal));
+    },
     async click(x, y, { button = 'left' } = {}) {
       const buttons = { left: 1, middle: 2, right: 3 } as const;
       if (!Object.hasOwn(buttons, button)) throw new RelayError('invalid_input', 'Invalid button');
@@ -424,10 +468,10 @@ function sessionBase(server: Server, options: ClientOptions, getEnded: () => Rel
   return {
     capabilities: () => request(server, '/capabilities'),
     status: () => request(server, '/metrics'),
-    async screenshot(path) {
+    async screenshot(path, screenshotOptions) {
       const ended = getEnded();
       if (ended) throw ended;
-      return screenshot({ ...options, url: server.base.href, timeout: server.timeout, token: server.token }, path);
+      return screenshot({ ...options, ...screenshotOptions, url: server.base.href, timeout: server.timeout, token: server.token }, path);
     },
   };
 }

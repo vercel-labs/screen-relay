@@ -77,7 +77,7 @@ Send `POST /redeem` with `Authorization: Bearer TICKET` from an allowed origin t
 | --- | --- |
 | `watch` | `/stream?view=1`, desktop audio output, and view-only WebRTC sessions. No clipboard, no input, no microphone. |
 | `control` | `watch` access plus `/stream`, `/stream?take=1`, `/control`, microphone audio while owning input, and interactive WebRTC sessions. No clipboard. |
-| `owner` | Full desktop viewer access, including clipboard, `/capabilities`, `/metrics`, `/screenshot.png`, `/input`, `/clips`, `/windows`, `/health`, and owner viewer-slot priority. Cannot call `/grants`, `/grants/*`, or `/token`. |
+| `owner` | Full desktop viewer access, including clipboard, `/capabilities`, `/metrics`, `/screenshot.png`, `/screenshot`, `/events`, `/input`, `/clips`, `/windows`, `/health`, and owner viewer-slot priority. Cannot call `/grants`, `/grants/*`, or `/token`. |
 
 A WebSocket opened with a `watch` or `control` grant connects from any page origin, `Origin: null` included, so embedded viewers on opaque or per-load origins can connect. A WebSocket or HTTP request with the host token or an `owner` grant requires an allowed origin, and HTTP requests with any grant also require an allowed origin; see [Browser origins](https://screen-relay.dev/docs/remote-access#browser-origins).
 
@@ -163,6 +163,49 @@ A WebRTC session carries the same desktop audio on its own Opus track. The track
 | Disconnect | Held input is released. Reconnecting does not replay requests. |
 | Clipboard | Only a `/stream` opened with `clipboard=1` receives type 7, so a client that rejects unknown types keeps working. Several changes close together can arrive as one notice, and one change can arrive as more than one. |
 
+## Screenshots
+
+`GET /screenshot.png` and `GET /screenshot` return the desktop without the cursor, even when another client owns input. With no query parameters, the response is a full-resolution PNG. The image is limited to 8 MiB and the engine closes the request after 5 seconds. A second concurrent screenshot returns HTTP 503 `busy`.
+
+These optional query parameters control the output:
+
+| Parameter | Value |
+| --- | --- |
+| `width` | Integer from 1 to 16384. Downscales the image to this width and keeps the aspect ratio. A width at or above the image width keeps the full size. |
+| `format` | `png` or `jpeg`. Default `png`. A JPEG response has content type `image/jpeg`. |
+| `quality` | Integer from 1 to 100. Default `75`. Requires `format=jpeg`. |
+
+An invalid value also returns HTTP 400 `invalid_query`.
+
+## Damage events
+
+`GET /events` streams desktop damage as Server-Sent Events with `Content-Type: text/event-stream`. The request needs the session token; a grant cannot open it. Up to 8 clients can subscribe at once, and another gets HTTP 503 `busy`. The engine observes damage only while at least one client is subscribed. With no video viewer connected, it reports damage without encoding video.
+
+A new subscription first receives:
+
+```text
+event: ready
+data: {"width":1920,"height":1080}
+```
+
+`ready` reports the current surface size. Each later change sends a `damage` event whose SSE `id` is the sequence:
+
+```text
+id: 42
+event: damage
+data: {"sequence":42,"timestamp_us":1234567,"width":1920,"height":1080,"full":false,"rects":[{"x":1,"y":2,"width":3,"height":4}]}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `sequence` | Increases by one for each damage event and matches the SSE `id`. Starts at 1. |
+| `timestamp_us` | Time of the event in microseconds. |
+| `width`, `height` | Surface size for this event. |
+| `full` | `true` when the whole surface changed. `rects` is empty when `full` is `true`. |
+| `rects` | Changed rectangles as `{x, y, width, height}` in surface pixels. |
+
+An event with more than 64 rectangles is sent as a full-surface event with `full: true` and an empty `rects` array. A surface resize sends a full-surface event with the new dimensions. Each client queues up to 32 events; when its queue is full, the newest event replaces the last queued event with a full-surface event. On an idle connection, the engine sends a `: keepalive` comment every 15 seconds.
+
 ## Capabilities
 
 `GET /capabilities` keeps `audio` as a boolean and adds `audio_info`, an object with these fields.
@@ -175,3 +218,5 @@ A WebRTC session carries the same desktop audio on its own Opus track. The track
 | `loopback_mix` | boolean | Captured output is the host's own mix. |
 | `codecs` | string array | `"opus"` or `"pcm-s16le"`. |
 | `sample_rate` | number | `48000`. |
+
+`GET /capabilities` also returns `screenshot_formats`, an array with `"png"` and `"jpeg"`, and `events`, which is `"/events"`.
