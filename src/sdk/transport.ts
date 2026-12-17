@@ -7,9 +7,6 @@ import type { Duplex } from 'node:stream';
 import { checkServerIdentity, type PeerCertificate, type TLSSocket } from 'node:tls';
 import { RelayError } from '../protocol/index.js';
 
-/** Largest HTTP response body the SDK reads into memory. */
-export const MAX_HTTP_RESPONSE_BYTES = 8 * 1024 * 1024;
-
 interface TransportTarget {
   url: URL;
   timeout: number;
@@ -151,77 +148,4 @@ export function plan(target: TransportTarget): Plan {
   const where = route(target);
   if (target.url.protocol !== 'https:') return { kind: 'node', dial: where.dial, agent: new HttpAgent({ keepAlive: true }) };
   return { kind: 'node', dial: where.dial, agent: httpsAgent(where, trust(target), target.timeout, target.signal) };
-}
-
-/** A growable byte buffer capped at a fixed size. */
-export class BoundedBytes {
-  private buffer = Buffer.alloc(0);
-  private size = 0;
-
-  constructor(private readonly maxBytes: number) {}
-
-  get length(): number { return this.size; }
-
-  private ensure(next: number): boolean {
-    if (next > this.maxBytes) return false;
-    if (next > this.buffer.length) {
-      const grown = Buffer.allocUnsafe(Math.min(this.maxBytes, Math.max(next, this.buffer.length ? this.buffer.length * 2 : 4096)));
-      this.buffer.copy(grown, 0, 0, this.size);
-      this.buffer = grown;
-    }
-    return true;
-  }
-
-  append(chunk: Uint8Array): boolean {
-    if (chunk.length === 0) return true;
-    if (!this.ensure(this.size + chunk.length)) return false;
-    Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength).copy(this.buffer, this.size);
-    this.size += chunk.length;
-    return true;
-  }
-
-  appendByte(byte: number): boolean {
-    if (!this.ensure(this.size + 1)) return false;
-    this.buffer[this.size++] = byte;
-    return true;
-  }
-
-  view(): Buffer {
-    return this.buffer.subarray(0, this.size);
-  }
-
-  take(): Buffer {
-    const bytes = this.size === this.buffer.length ? this.buffer : Buffer.from(this.buffer.subarray(0, this.size));
-    this.release();
-    return bytes;
-  }
-
-  clear(): void {
-    this.size = 0;
-  }
-
-  release(): void {
-    this.buffer = Buffer.alloc(0);
-    this.size = 0;
-  }
-}
-
-/** Reads a fetch response body while keeping it under the shared size cap. */
-export async function readBoundedBody(response: Response): Promise<Buffer> {
-  const stream = response.body;
-  if (!stream) return Buffer.alloc(0);
-  const bytes = new BoundedBytes(MAX_HTTP_RESPONSE_BYTES);
-  const reader = stream.getReader();
-  try {
-    for (;;) {
-      const chunk = await reader.read();
-      if (chunk.done) break;
-      if (!bytes.append(chunk.value)) {
-        bytes.release();
-        void reader.cancel().catch(() => {});
-        throw new RelayError('protocol_error', 'Response exceeds 8 MiB');
-      }
-    }
-  } finally { reader.releaseLock(); }
-  return bytes.take();
 }

@@ -1,7 +1,7 @@
 import { writeFile } from 'node:fs/promises';
 import { request as httpRequest } from 'node:http';
 import { request as httpsRequest, type RequestOptions } from 'node:https';
-import { BoundedBytes, MAX_HTTP_RESPONSE_BYTES, plan, readBoundedBody, type Plan } from './transport.js';
+import { plan, type Plan } from './transport.js';
 import { AudioLink, MAX_RECORD_MS, decodeAudio, monoDurationMs, play, record, type AudioStream } from './audio.js';
 import { openDamageEvents, type DamageEventStream } from './events.js';
 import { closeError, decodeMessage, openSocket } from './socket.js';
@@ -105,8 +105,32 @@ function decode<Result>(data: Buffer, binary: boolean): Result {
   catch { throw new RelayError('protocol_error', 'Invalid JSON response'); }
 }
 
+const MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
+
 function disconnectedResponse(): RelayError {
   return new RelayError('disconnected', 'The connection closed before the response completed.');
+}
+
+/** Reads a fetch response body while keeping it under the shared size cap. */
+async function readResponseBody(response: Awaited<ReturnType<typeof fetch>>): Promise<Buffer> {
+  const stream = response.body;
+  if (!stream) return Buffer.alloc(0);
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  const reader = stream.getReader();
+  try {
+    for (;;) {
+      const chunk = await reader.read();
+      if (chunk.done) break;
+      size += chunk.value.length;
+      if (size > MAX_RESPONSE_BYTES) {
+        void reader.cancel().catch(() => {});
+        throw new RelayError('protocol_error', 'Response exceeds 8 MiB');
+      }
+      chunks.push(chunk.value);
+    }
+  } finally { reader.releaseLock(); }
+  return Buffer.concat(chunks, size);
 }
 
 function nodeRequest<Result>(server: Server, where: Extract<Plan, { kind: 'node' }>, path: string, binary: boolean, body?: Uint8Array): Promise<Result> {
@@ -128,12 +152,11 @@ function nodeRequest<Result>(server: Server, where: Extract<Plan, { kind: 'node'
   return new Promise((resolve, reject) => {
     let settled = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
-    let responseBytes: BoundedBytes | undefined;
     const settle = (run: () => void) => {
       if (settled) return;
       settled = true;
       if (timer) clearTimeout(timer);
-      try { run(); } finally { responseBytes?.release(); }
+      run();
     };
     const fail = (error: unknown) => settle(() => {
       if (server.signal?.aborted) reject(new RelayError('canceled', 'Request canceled.'));
@@ -143,23 +166,24 @@ function nodeRequest<Result>(server: Server, where: Extract<Plan, { kind: 'node'
     const incomplete = () => fail(disconnectedResponse());
     const transport = base.protocol === 'https:' ? httpsRequest : httpRequest;
     const sent = transport(options, (response) => {
-      const bytes = new BoundedBytes(MAX_HTTP_RESPONSE_BYTES);
-      responseBytes = bytes;
+      const chunks: Buffer[] = [];
+      let size = 0;
       response.on('data', (chunk: Buffer) => {
         if (settled) return;
-        if (!bytes.append(chunk)) {
-          settle(() => { reject(new RelayError('protocol_error', 'Response exceeds 8 MiB')); });
+        size += chunk.length;
+        if (size > MAX_RESPONSE_BYTES) {
+          settle(() => reject(new RelayError('protocol_error', 'Response exceeds 8 MiB')));
           sent.destroy();
           return;
         }
+        chunks.push(chunk);
       });
       response.once('error', incomplete);
       response.once('aborted', incomplete);
       response.once('close', () => { if (!response.complete) incomplete(); });
       response.once('end', () => settle(() => {
         const status = response.statusCode ?? 0;
-        responseBytes = undefined;
-        const data = bytes.take();
+        const data = Buffer.concat(chunks, size);
         if (status >= 400) {
           let detail: { error?: string; index?: number } | null = null;
           try { detail = JSON.parse(data.toString('utf8')); } catch {}
@@ -209,7 +233,7 @@ async function request<Result>(
       method: body === undefined ? 'GET' : 'POST', body: body === undefined ? undefined : Buffer.from(body),
     }).catch(error => fail(error, networkError));
     if (response.ok && binary && !response.body) throw new RelayError('protocol_error', 'Missing screenshot body');
-    const data = await readBoundedBody(response).catch(error => fail(error, disconnectedResponse));
+    const data = await readResponseBody(response).catch(error => fail(error, disconnectedResponse));
     if (!response.ok) {
       let detail: { error?: string; index?: number } | null = null;
       try { detail = JSON.parse(data.toString('utf8')); } catch {}
