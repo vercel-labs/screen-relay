@@ -67,7 +67,7 @@ struct DamageEvent {
 };
 
 using DamageCallback = std::function<void(DamageEvent)>;
-using DamageReadyCallback = std::function<void(int width, int height)>;
+using DamageReadyCallback = std::function<void(uint64_t generation, int width, int height)>;
 
 /** Platform capture source providing damage wakeups, pixels or native GPU surfaces, and optional cursor images. */
 class CaptureSource {
@@ -99,6 +99,8 @@ class CaptureSource {
   virtual void setDamageObserve(bool /*enabled*/) {}
   /// Consumes pending damage metadata without reading pixels when observing without encoding.
   virtual DamageReport consumeDamage() { return {DamageKind::full, {}}; }
+  /// Returns real source damage consumed by the most recent capture call, separate from forced full-frame requests.
+  virtual DamageReport captureDamage() { return {DamageKind::none, {}}; }
 };
 
 using CaptureSourceFactory = std::function<std::unique_ptr<CaptureSource>()>;

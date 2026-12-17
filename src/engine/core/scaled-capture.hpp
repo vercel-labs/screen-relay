@@ -119,11 +119,10 @@ class ScaledCaptureSource final : public CaptureSource {
     DamageReport report = inner_->consumeDamage();
     if (report.kind == DamageKind::none) return report;
     state_ = SourceState::awaiting_full;
-    if (report.kind == DamageKind::full) return report;
-    std::vector<DamageRect> mapped = mapToStream(report.rects);
-    if (mapped.empty()) return {DamageKind::none, {}};
-    return {DamageKind::rects, std::move(mapped)};
+    return mapDamageReport(std::move(report));
   }
+
+  DamageReport captureDamage() override { return mapDamageReport(inner_->captureDamage()); }
 
  private:
   /** Source pixels the scaler reads: none yet (next capture must be full), full views direct from the source, or a full-resolution shadow kept current from partial views. */
@@ -142,6 +141,13 @@ class ScaledCaptureSource final : public CaptureSource {
       if (m.width > 0 && m.height > 0) mapped.push_back(m);
     }
     return mapped;
+  }
+
+  DamageReport mapDamageReport(DamageReport report) const {
+    if (report.kind != DamageKind::rects) return report;
+    std::vector<DamageRect> mapped = mapToStream(report.rects);
+    if (mapped.empty()) return {DamageKind::none, {}};
+    return {DamageKind::rects, std::move(mapped)};
   }
 
   void validateSourceView(const FrameView& view, bool require_full) const {

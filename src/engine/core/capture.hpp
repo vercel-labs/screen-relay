@@ -75,8 +75,8 @@ class CaptureEncoder {
   /// Installs the callback that fires with the committed stream size when damage observation arms and stale damage has been discarded.
   /// Runs on the capture thread, must not call stop(), restart(), or setter methods, and replacing or clearing it waits for any in-flight call to finish.
   void setDamageReadyCallback(DamageReadyCallback on_ready);
-  /// Enables or disables metadata-only damage observation when no video session is encoding.
-  void setDamageObserver(bool enabled);
+  /// Enables or disables metadata-only damage observation when no video session is encoding; a nonzero generation identifies the observation epoch.
+  void setDamageObserver(bool enabled, uint64_t generation = 0);
   CaptureStats stats() const;
   /** Returns the stream width and height after fitting the capture surface to the H.264 budget. */
   std::pair<int, int> dimensions() const;

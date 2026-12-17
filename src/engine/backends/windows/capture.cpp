@@ -202,16 +202,25 @@ class WindowsCapture final : public CaptureSource {
     return pendingFull || !pending.empty();
   }
   DamageReport consumeDamage() override {
-    duplicator->checkFailure();
-    std::lock_guard<std::mutex> lock(mutex);
-    if (!pendingFull && pending.empty()) return {DamageKind::none, {}};
-    if (pendingFull) {
-      pendingFull = false;
-      pending.clear();
-      return {DamageKind::full, {}};
+    DamageReport report;
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      if (pendingFull) {
+        pendingFull = false;
+        pending.clear();
+        report = {DamageKind::full, {}};
+      } else if (!pending.empty()) {
+        report = {DamageKind::rects, std::move(pending)};
+        pending.clear();
+      }
     }
-    DamageReport report{DamageKind::rects, std::move(pending)};
-    pending.clear();
+    duplicator->checkFailure();
+    return report;
+  }
+  DamageReport captureDamage() override {
+    std::lock_guard<std::mutex> lock(mutex);
+    DamageReport report = std::move(last_capture_damage);
+    last_capture_damage = {};
     return report;
   }
   FrameView capture() override { return captureChanged(true); }
@@ -219,10 +228,14 @@ class WindowsCapture final : public CaptureSource {
     std::vector<DamageRect> rects;
     {
       std::lock_guard<std::mutex> lock(mutex);
+      const bool had_full = pendingFull;
       lastFull = full || pendingFull;
       rects.swap(pending);
       pendingFull = false;
       last = lastFull ? std::vector<DamageRect>{} : rects;
+      if (had_full) last_capture_damage = {DamageKind::full, {}};
+      else if (!rects.empty()) last_capture_damage = {DamageKind::rects, rects};
+      else last_capture_damage = {DamageKind::none, {}};
     }
     duplicator->copy(front, lastFull ? nullptr : &rects);
     return {front.data(), width * 4, width, height, PixelFormat::BGRA};
@@ -270,6 +283,7 @@ class WindowsCapture final : public CaptureSource {
   std::vector<uint8_t> front;
   std::vector<DamageRect> pending, last;
   bool pendingFull = true, lastFull = true;
+  DamageReport last_capture_damage;
   std::optional<CursorImage> cursorPending;
 };
 void Duplicator::subscribe(WindowsCapture* source) {

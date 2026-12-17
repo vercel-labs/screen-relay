@@ -268,6 +268,7 @@ struct CaptureEncoder::Impl {
   DamageReadyCallback on_damage_ready;
   bool has_damage_sink = false;
   uint64_t damage_observe_gen = 0;
+  uint64_t damage_observe_token = 0;
   uint64_t damage_sequence = 0;
   bool damage_observing = false;
   int stream_width = 0, stream_height = 0;
@@ -523,11 +524,15 @@ struct CaptureEncoder::Impl {
         }
       };
 
-      auto emit_ready = [&](int w, int h) {
-        std::lock_guard<std::mutex> lock(sink_mutex);
+      auto emit_ready = [&](uint64_t ready_gen, uint64_t ready_token, int w, int h) {
+        std::lock_guard<std::mutex> sink_lock(sink_mutex);
         if (!on_damage_ready) return;
+        {
+          std::lock_guard<std::mutex> lock(mutex);
+          if (!damage_observing || damage_observe_gen != ready_gen) return;
+        }
         try {
-          on_damage_ready(w, h);
+          on_damage_ready(ready_token, w, h);
         } catch (const std::exception& e) {
           std::fprintf(stderr, "damage ready callback failed: %s\n", e.what());
         } catch (...) {
@@ -611,7 +616,7 @@ struct CaptureEncoder::Impl {
           inflight_pipeline = 0;
         }
         bool observing = false, video_active = false;
-        uint64_t observe_gen = 0;
+        uint64_t observe_gen = 0, observe_token = 0;
         {
           std::lock_guard<std::mutex> lock(mutex);
           if (stopping) break;
@@ -620,6 +625,7 @@ struct CaptureEncoder::Impl {
           rate = bitrate;
           observing = damage_observing && has_damage_sink;
           observe_gen = damage_observe_gen;
+          observe_token = damage_observe_token;
           video_active = (gen != 0 && active);
           cursor_active = gen != 0 && active && bool(publish_cursor);
           queue_empty = (sequence == acknowledged) && (inflight_pipeline == 0);
@@ -636,16 +642,14 @@ struct CaptureEncoder::Impl {
           seen_observe_gen = observe_gen;
           source->setDamageObserve(source_observing);
           if (source_observing) {
-            if (!admitted) {
-              source->drainDamage();
-              DamageReport discarded = source->consumeDamage();
-              source_dirty = false;
-              if (video_active && discarded.kind != DamageKind::none) {
-                video_dirty = true;
-                force_idr = true;
-              }
+            const bool had_pending = source_dirty || source->drainDamage();
+            const DamageReport discarded = source->consumeDamage();
+            source_dirty = false;
+            if (video_active && (had_pending || discarded.kind != DamageKind::none)) {
+              video_dirty = true;
+              force_idr = true;
             }
-            emit_ready(width, height);
+            emit_ready(observe_gen, observe_token, width, height);
             if (source->drainDamage()) {
               source_dirty = true;
               video_dirty = true;
@@ -723,10 +727,8 @@ struct CaptureEncoder::Impl {
                         "invalid native capture frame");
                 native_handle = view.native_handle;
                 rects = {{view.x, view.y, view.width, view.height}};
-                if (observing && had_source_damage) {
-                  if (submit_idr) {
-                    frame_damage = {DamageKind::full, {}};
-                  } else if (source->changedRects(frame_damage.rects)) {
+                if (observing && !submit_idr && had_source_damage) {
+                  if (source->changedRects(frame_damage.rects)) {
                     frame_damage.kind = DamageKind::rects;
                   } else {
                     frame_damage = {DamageKind::full, {}};
@@ -769,14 +771,20 @@ struct CaptureEncoder::Impl {
                     continue;
                   }
                 }
-                if (observing && had_source_damage) {
-                  if (submit_idr) {
-                    frame_damage = {DamageKind::full, {}};
-                  } else if (had_rects) {
+                if (observing && !submit_idr && had_source_damage) {
+                  if (had_rects) {
                     frame_damage = {DamageKind::rects, rects};
                   } else {
                     frame_damage = {DamageKind::full, {}};
                   }
+                }
+              }
+              if (observing && submit_idr) {
+                DamageReport captured_damage = source->captureDamage();
+                if (captured_damage.kind != DamageKind::none) {
+                  frame_damage = std::move(captured_damage);
+                } else if (had_source_damage) {
+                  frame_damage = {DamageKind::full, {}};
                 }
               }
               converted = Clock::now();
@@ -976,15 +984,13 @@ void CaptureEncoder::requestKeyframe() {
 
 void CaptureEncoder::setDamageCallback(DamageCallback on_damage) {
   auto& i = *impl_;
-  bool present = false;
+  std::lock_guard<std::mutex> sink_lock(i.sink_mutex);
+  i.on_damage = std::move(on_damage);
   {
-    std::lock_guard<std::mutex> lock(i.sink_mutex);
-    i.on_damage = std::move(on_damage);
-    present = bool(i.on_damage);
+    std::lock_guard<std::mutex> lock(i.mutex);
+    i.has_damage_sink = bool(i.on_damage);
+    i.wake();
   }
-  std::lock_guard<std::mutex> lock(i.mutex);
-  i.has_damage_sink = present;
-  i.wake();
 }
 
 void CaptureEncoder::setDamageReadyCallback(DamageReadyCallback on_ready) {
@@ -993,12 +999,21 @@ void CaptureEncoder::setDamageReadyCallback(DamageReadyCallback on_ready) {
   i.on_damage_ready = std::move(on_ready);
 }
 
-void CaptureEncoder::setDamageObserver(bool enabled) {
+void CaptureEncoder::setDamageObserver(bool enabled, uint64_t generation) {
   auto& i = *impl_;
   std::lock_guard<std::mutex> lock(i.mutex);
-  if (i.damage_observing == enabled) return;
-  i.damage_observing = enabled;
-  if (enabled) ++i.damage_observe_gen;
+  if (!enabled) {
+    if (!i.damage_observing) return;
+    i.damage_observing = false;
+    ++i.damage_observe_gen;
+    i.damage_observe_token = 0;
+    i.wake();
+    return;
+  }
+  if (i.damage_observing && (generation == 0 || i.damage_observe_token == generation)) return;
+  i.damage_observing = true;
+  ++i.damage_observe_gen;
+  i.damage_observe_token = generation ? generation : i.damage_observe_gen;
   i.wake();
 }
 
