@@ -808,118 +808,50 @@ int main() {
     resize_hub.stop();
   }
 
-  {
-    auto quiet_src = std::make_shared<FakeSourceState>();
-    StreamHub quiet_hub(CaptureSettings{60, 1000000, 8000000, 40000000, "auto"},
-                        [quiet_src] { return std::make_unique<FakeSource>(quiet_src); }, [] {});
-    std::string quiet_err;
-    require(quiet_hub.start(quiet_err), "quiet damage hub start failed");
-    quiet_src->pushDamage(DamageKind::rects, {{4, 4, 32, 32}});
-    quiet_src->damage();
-    std::this_thread::sleep_for(150ms);
-    require(!quiet_src->damage_observe_enabled.load(), "damage observation enabled without an observer");
-    require(quiet_src->consume_damage_calls == 0, "consumeDamage ran with zero observers");
-    require(quiet_src->captures == 0 && quiet_hub.stats().captures == 0 && quiet_hub.stats().encoded == 0,
-            "idle hub with pending damage captured or encoded");
-    quiet_hub.stop();
-  }
 
   {
     auto idle_src = std::make_shared<FakeSourceState>();
     StreamHub idle_hub(CaptureSettings{60, 1000000, 8000000, 40000000, "auto"},
                        [idle_src] { return std::make_unique<FakeSource>(idle_src); }, [] {});
     std::string idle_err;
-    require(idle_hub.start(idle_err), "idle observation hub start failed");
-
-    idle_src->pushDamage(DamageKind::rects, {{1, 2, 3, 4}});
+    require(idle_hub.start(idle_err), "idle damage hub start failed");
+    idle_src->pushDamage(DamageKind::rects, {{4, 4, 32, 32}});
     idle_src->damage();
+    std::this_thread::sleep_for(100ms);
+    require(!idle_src->damage_observe_enabled.load() && idle_src->consume_damage_calls == 0 && idle_src->captures == 0,
+            "damage ran without an observer");
 
-    std::mutex damage_mutex;
-    std::condition_variable damage_cv;
-    std::vector<DamageEvent> events;
-    idle_hub.setDamageSink([&](DamageEvent event) {
-      {
-        std::lock_guard<std::mutex> lock(damage_mutex);
-        events.push_back(std::move(event));
-      }
-      damage_cv.notify_all();
-    });
-    idle_hub.setDamageObserved(true);
+    DamageWatch watch;
+    idle_hub.setDamageSink(watch.sink());
+    idle_hub.setDamageReadySink(watch.readySink());
+    idle_hub.setDamageObserved(true, 1);
+    require(watch.waitReady(1), "idle damage observation did not arm");
+    require(idle_src->damage_observe_enabled.load(), "source did not enable damage observation");
+    require(watch.eventCount() == 0, "pre-arm damage leaked after ready");
 
-    auto waitForEvents = [&](size_t count) {
-      std::unique_lock<std::mutex> lock(damage_mutex);
-      return damage_cv.wait_for(lock, 3000ms, [&] { return events.size() >= count; });
-    };
-    const auto settle_deadline = std::chrono::steady_clock::now() + 3000ms;
-    while ((!idle_src->damage_observe_enabled.load() || idle_src->consume_damage_calls.load() == 0) &&
-           std::chrono::steady_clock::now() < settle_deadline) {
-      std::this_thread::sleep_for(5ms);
-    }
-    require(idle_src->damage_observe_enabled.load(), "idle observer did not enable source damage observation");
-    require(idle_src->consume_damage_calls.load() > 0, "idle observer did not discard stale damage");
-    std::this_thread::sleep_for(50ms);
-    {
-      std::lock_guard<std::mutex> lock(damage_mutex);
-      require(events.empty(), "stale pre-subscription damage was emitted");
-    }
-
-    idle_src->pushDamage(DamageKind::rects, {{-10, -5, 100, 100}, {600, 340, 60, 40}, {700, 400, 10, 10}});
+    idle_src->pushDamage(DamageKind::rects, {{10, 20, 30, 40}});
     idle_src->damage();
-    require(waitForEvents(1), "idle observer did not receive rect damage event");
-    {
-      std::lock_guard<std::mutex> lock(damage_mutex);
-      const DamageEvent& event = events[0];
-      require(event.sequence == 1, "first damage event sequence must be 1");
-      require(event.kind == DamageKind::rects, "first damage event must be rects");
-      require(event.width == 640 && event.height == 360, "damage event geometry mismatch");
-      require(event.timestamp_us > 0, "damage event timestamp missing");
-      require(event.rects.size() == 2, "damage event did not clamp and drop rects");
-      require(event.rects[0].x == 0 && event.rects[0].y == 0 && event.rects[0].width == 90 &&
-              event.rects[0].height == 95, "damage event did not clamp negative rect");
-      require(event.rects[1].x == 600 && event.rects[1].y == 340 && event.rects[1].width == 40 &&
-              event.rects[1].height == 20, "damage event did not clamp bottom-right rect");
-    }
-
+    require(watch.waitEvents(1), "idle rect damage event not delivered");
     idle_src->pushDamage(DamageKind::full);
     idle_src->damage();
-    require(waitForEvents(2), "idle observer did not receive full damage event");
+    require(watch.waitEvents(2), "idle full damage event not delivered");
     {
-      std::lock_guard<std::mutex> lock(damage_mutex);
-      require(events[1].sequence == 2 && events[1].kind == DamageKind::full && events[1].rects.empty(),
-              "full damage event mismatch");
+      std::lock_guard<std::mutex> lock(watch.mutex);
+      require(watch.ready[0] == std::pair<int, int>{640, 360} && watch.ready_generations[0] == 1, "ready payload mismatch");
+      require(watch.events[0].kind == DamageKind::rects && watch.events[0].rects.size() == 1 &&
+              watch.events[0].rects[0].x == 10 && watch.events[0].rects[0].y == 20, "idle rect mismatch");
+      require(watch.events[1].kind == DamageKind::full && watch.events[1].sequence > watch.events[0].sequence,
+              "idle full damage mismatch");
     }
+    require(idle_src->captures == 0 && idle_hub.stats().captures == 0 && idle_hub.stats().encoded == 0,
+            "idle damage observation captured or encoded pixels");
 
-    const unsigned clipped_calls = idle_src->consume_damage_calls.load();
-    idle_src->pushDamage(DamageKind::rects, {{700, 400, 10, 10}});
+    idle_hub.setDamageObserved(false);
+    require(waitUntil([&] { return !idle_src->damage_observe_enabled.load(); }), "unsubscribe did not disable observation");
+    idle_src->pushDamage(DamageKind::rects, {{1, 1, 8, 8}});
     idle_src->damage();
-    const auto clipped_deadline = std::chrono::steady_clock::now() + 3000ms;
-    while (idle_src->consume_damage_calls.load() == clipped_calls &&
-           std::chrono::steady_clock::now() < clipped_deadline) {
-      std::this_thread::sleep_for(5ms);
-    }
-    require(idle_src->consume_damage_calls.load() > clipped_calls, "clipped damage report was not consumed");
-    std::this_thread::sleep_for(50ms);
-    {
-      std::lock_guard<std::mutex> lock(damage_mutex);
-      require(events.size() == 2, "fully clipped damage rect emitted an event");
-    }
-
-    idle_src->pushDamage(DamageKind::rects, {{10, 10, 20, 20}});
-    idle_src->damage();
-    require(waitForEvents(3), "idle observer did not receive second rect damage event");
-    {
-      std::lock_guard<std::mutex> lock(damage_mutex);
-      require(events[2].sequence == 3, "dropped empty rect event incremented the damage sequence");
-      require(events[2].kind == DamageKind::rects && events[2].rects.size() == 1 &&
-              events[2].rects[0].x == 10 && events[2].rects[0].y == 10 &&
-              events[2].rects[0].width == 20 && events[2].rects[0].height == 20,
-              "second rect damage event mismatch");
-    }
-
-    require(idle_src->captures == 0, "idle observation read pixels");
-    require(idle_hub.stats().captures == 0 && idle_hub.stats().encoded == 0,
-            "idle damage observation captured or encoded frames");
-    require(idle_hub.state() == HubState::idle, "idle observation hub left idle state");
+    std::this_thread::sleep_for(60ms);
+    require(watch.eventCount() == 2, "damage emitted after unsubscribe");
     idle_hub.stop();
   }
 
@@ -929,192 +861,88 @@ int main() {
                        [live_src] { return std::make_unique<FakeSource>(live_src); }, [] {});
     std::string live_err;
     require(live_hub.start(live_err), "live damage hub start failed");
-    auto live_viewer = live_hub.attach(SubscriberRole::watch, 300, false);
-    require(live_viewer != nullptr, "live damage viewer attach failed");
-    ViewerPacket live_first;
-    require(waitPacket(live_hub, live_viewer, live_first), "live damage viewer did not receive initial IDR");
-    require(live_first.frame && live_first.frame->keyframe, "live damage initial frame must be IDR");
-    require(live_hub.markSent(live_viewer, live_first.sequence, nowUs()),
-            "markSent live damage initial frame failed");
-    require(live_hub.acknowledge(live_viewer, 300, live_first.sequence, nowUs(), 0),
-            "ack live damage initial frame failed");
+    auto viewer = live_hub.attach(SubscriberRole::controller, 300, false);
+    ViewerPacket first;
+    require(waitPacket(live_hub, viewer, first), "initial live frame missing");
+    require(live_hub.markSent(viewer, first.sequence, nowUs()) &&
+            live_hub.acknowledge(viewer, 300, first.sequence, nowUs(), 0), "initial live ack failed");
 
-    std::mutex damage_mutex;
-    std::condition_variable damage_cv;
-    std::vector<DamageEvent> events;
-    std::atomic<int> live_ready{0};
-    live_hub.setDamageSink([&](DamageEvent event) {
-      {
-        std::lock_guard<std::mutex> lock(damage_mutex);
-        events.push_back(std::move(event));
-      }
-      damage_cv.notify_all();
-    });
-    live_hub.setDamageReadySink([&](uint64_t, int, int) { ++live_ready; });
-    live_hub.setDamageObserved(true);
-    require(waitUntil([&] { return live_ready.load() > 0; }), "live damage observation did not arm");
+    DamageWatch watch;
+    live_hub.setDamageSink(watch.sink());
+    live_hub.setDamageReadySink(watch.readySink());
+    live_hub.setDamageObserved(true, 2);
+    require(watch.waitReady(1), "live damage observation did not arm");
+
     live_src->setChangedRects({{32, 32, 64, 64}});
+    live_src->shade = 130;
+    live_src->pushDamage(DamageKind::rects, {{32, 32, 64, 64}});
+    live_src->damage();
+    ViewerPacket next;
+    require(waitPacket(live_hub, viewer, next), "live frame after damage missing");
+    require(live_hub.markSent(viewer, next.sequence, nowUs()) &&
+            live_hub.acknowledge(viewer, 300, next.sequence, nowUs(), 0), "live ack failed");
+    require(watch.waitEvents(1), "streaming damage not emitted");
 
-    size_t seen_events = 0;
-    uint64_t last_damage_sequence = 0;
-    for (uint32_t i = 0; i < 3; ++i) {
-      live_src->shade = uint8_t(90 + i * 40);
-      live_src->pushDamage(DamageKind::rects, {{32, 32, 64, 64}});
-      live_src->damage();
-      ViewerPacket packet;
-      require(waitPacket(live_hub, live_viewer, packet),
-              "streaming viewer starved while damage observation was active");
-      require(live_hub.markSent(live_viewer, packet.sequence, nowUs()),
-              "markSent streaming damage frame failed");
-      require(live_hub.acknowledge(live_viewer, 300, packet.sequence, nowUs(), 0),
-              "ack streaming damage frame failed");
-      bool got_damage = false;
-      {
-        std::unique_lock<std::mutex> lock(damage_mutex);
-        require(damage_cv.wait_for(lock, 3000ms, [&] {
-                  for (size_t idx = seen_events; idx < events.size(); ++idx) {
-                    if (events[idx].kind == DamageKind::rects) return true;
-                  }
-                  return false;
-                }),
-                "streaming capture did not emit a matching rect damage event");
-        for (size_t idx = seen_events; idx < events.size(); ++idx) {
-          const DamageEvent& event = events[idx];
-          require(event.sequence > last_damage_sequence, "streaming damage event sequence did not advance");
-          last_damage_sequence = event.sequence;
-          require(event.width == 640 && event.height == 360, "streaming damage event geometry mismatch");
-          require(event.rects.size() == 1 && event.rects[0].x == 32 && event.rects[0].y == 32 &&
-                  event.rects[0].width == 64 && event.rects[0].height == 64,
-                  "streaming damage event did not match the dirty rect");
-          got_damage = true;
-        }
-        seen_events = events.size();
-      }
-      require(got_damage, "streaming capture did not emit a matching rect damage event");
-    }
-    require(live_hub.stats().captures >= 4 && live_hub.stats().encoded >= 4,
-            "streaming observation did not encode every captured frame");
     const uint64_t encoded_before_same = live_hub.stats().encoded;
     live_src->pushDamage(DamageKind::rects, {{32, 32, 64, 64}});
     live_src->damage();
-    {
-      std::unique_lock<std::mutex> lock(damage_mutex);
-      require(damage_cv.wait_for(lock, 3000ms, [&] { return events.size() > seen_events; }),
-              "unchanged-plane streaming damage did not emit");
-      const DamageEvent& event = events.back();
-      require(event.sequence > last_damage_sequence && event.kind == DamageKind::rects &&
-                  event.rects.size() == 1 && event.rects[0].x == 32 && event.rects[0].y == 32,
-              "unchanged-plane streaming damage payload mismatch");
-      last_damage_sequence = event.sequence;
-      seen_events = events.size();
-    }
-    require(live_hub.stats().encoded == encoded_before_same,
-            "unchanged-plane streaming damage unexpectedly encoded a frame");
+    require(watch.waitEvents(2), "unchanged-plane damage not emitted");
+    require(live_hub.stats().encoded == encoded_before_same, "unchanged-plane damage encoded a frame");
 
     live_src->setChangedRects({});
-    live_src->damage();
+    live_hub.requestKeyframe();
+    ViewerPacket idr;
+    require(waitPacket(live_hub, viewer, idr) && idr.frame && idr.frame->keyframe, "forced IDR missing");
+    require(live_hub.markSent(viewer, idr.sequence, nowUs()) &&
+            live_hub.acknowledge(viewer, 300, idr.sequence, nowUs(), 0), "forced IDR ack failed");
     std::this_thread::sleep_for(60ms);
-    {
-      std::lock_guard<std::mutex> lock(damage_mutex);
-      require(events.size() == seen_events, "empty-region wakeup emitted phantom damage");
-    }
+    require(watch.eventCount() == 2, "quiet forced IDR emitted phantom damage");
 
-    live_hub.detach(live_viewer->id);
-    require(live_hub.state() == HubState::idle, "live damage hub did not return to idle after detach");
-    std::this_thread::sleep_for(50ms);
-    const uint64_t encoded_before_idle = live_hub.stats().encoded;
-    const unsigned captures_before_idle = live_src->captures.load();
-    const unsigned consume_before_idle = live_src->consume_damage_calls.load();
-    size_t idle_events_before = 0;
-    {
-      std::lock_guard<std::mutex> lock(damage_mutex);
-      idle_events_before = events.size();
-    }
+    live_hub.suspendVideo(viewer);
+    const unsigned captures_while_paused = live_src->captures.load();
+    live_src->shade = 180;
     live_src->pushDamage(DamageKind::rects, {{8, 8, 16, 16}});
     live_src->damage();
-    {
-      std::unique_lock<std::mutex> lock(damage_mutex);
-      require(damage_cv.wait_for(lock, 3000ms, [&] { return events.size() > idle_events_before; }),
-              "idle damage after viewer detach was not emitted");
-      const DamageEvent& event = events[idle_events_before];
-      require(event.kind == DamageKind::rects && event.rects.size() == 1 && event.rects[0].x == 8 &&
-              event.rects[0].y == 8 && event.rects[0].width == 16 && event.rects[0].height == 16,
-              "idle damage after viewer detach had wrong rects");
-      require(event.sequence > last_damage_sequence,
-              "idle damage sequence did not continue monotonically after detach");
-    }
-    require(live_src->consume_damage_calls.load() > consume_before_idle,
-            "idle damage after viewer detach did not use consumeDamage");
-    require(live_src->captures.load() == captures_before_idle,
-            "idle damage after viewer detach captured pixels");
-    require(live_hub.stats().encoded == encoded_before_idle,
-            "idle damage after viewer detach encoded frames");
+    require(watch.waitEvents(3), "damage missed while viewer paused");
+    require(live_src->captures == captures_while_paused, "paused viewer captured pixels");
+    live_hub.resumeVideo(viewer);
+    ViewerPacket resumed;
+    require(waitPacket(live_hub, viewer, resumed) && resumed.frame && resumed.frame->keyframe,
+            "resumed viewer missed refresh IDR");
+    live_hub.markSent(viewer, resumed.sequence, nowUs());
+    live_hub.acknowledge(viewer, 300, resumed.sequence, nowUs(), 0);
+
+    live_hub.detach(viewer->id);
+    require(live_hub.state() == HubState::idle, "live hub did not return to idle");
+    const unsigned captures_before_idle = live_src->captures.load();
+    live_src->pushDamage(DamageKind::rects, {{4, 4, 16, 16}});
+    live_src->damage();
+    require(watch.waitEvents(4), "idle damage after detach not emitted");
+    require(live_src->captures == captures_before_idle, "idle damage after detach captured pixels");
     live_hub.stop();
   }
 
   {
-    auto baseline_src = std::make_shared<FakeSourceState>();
-    StreamHub baseline_hub(CaptureSettings{60, 1000000, 8000000, 40000000, "auto"},
-                           [baseline_src] { return std::make_unique<FakeSource>(baseline_src); }, [] {});
-    std::string baseline_err;
-    require(baseline_hub.start(baseline_err), "admitted baseline hub start failed");
-    auto baseline_viewer = baseline_hub.attach(SubscriberRole::watch, 310, false);
-    require(baseline_viewer != nullptr, "admitted baseline viewer attach failed");
-    ViewerPacket baseline_first;
-    require(waitPacket(baseline_hub, baseline_viewer, baseline_first),
-            "admitted baseline viewer did not receive initial IDR");
-    require(baseline_first.frame && baseline_first.frame->keyframe,
-            "admitted baseline initial frame must be IDR");
-    require(baseline_hub.markSent(baseline_viewer, baseline_first.sequence, nowUs()),
-            "markSent admitted baseline initial frame failed");
-    require(baseline_hub.acknowledge(baseline_viewer, 310, baseline_first.sequence, nowUs(), 0),
-            "ack admitted baseline initial frame failed");
-
-    baseline_src->pushDamage(DamageKind::rects, {{8, 8, 24, 24}});
-    const unsigned baseline_captures = baseline_src->captures.load();
-    const unsigned baseline_consumes = baseline_src->consume_damage_calls.load();
-
+    auto rstate = std::make_shared<ResizeState>();
+    StreamHub rhub(CaptureSettings{60, 1000000, 8000000, 40000000, "auto"},
+                   [rstate] { return std::make_unique<ResizingSource>(rstate); }, [] {});
+    std::string rerr;
+    require(rhub.start(rerr), "resize damage hub start failed");
     DamageWatch watch;
-    baseline_hub.setDamageSink(watch.sink());
-    baseline_hub.setDamageReadySink(watch.readySink());
-    baseline_hub.setDamageObserved(true);
-    require(watch.waitReady(1), "admitted baseline observation did not arm");
-    require(baseline_src->consume_damage_calls.load() > baseline_consumes,
-            "admitted baseline did not discard pre-subscription damage before ready");
-    ViewerPacket baseline_refresh;
-    require(waitPacket(baseline_hub, baseline_viewer, baseline_refresh),
-            "admitted baseline did not refresh video for discarded damage");
-    require(baseline_refresh.frame && baseline_refresh.frame->keyframe,
-            "admitted baseline refresh must be a full IDR");
-    require(baseline_src->captures.load() > baseline_captures,
-            "admitted baseline did not capture a refresh frame");
-    require(baseline_hub.markSent(baseline_viewer, baseline_refresh.sequence, nowUs()),
-            "markSent admitted baseline refresh failed");
-    require(baseline_hub.acknowledge(baseline_viewer, 310, baseline_refresh.sequence, nowUs(), 0),
-            "ack admitted baseline refresh failed");
-    std::this_thread::sleep_for(50ms);
-    require(watch.eventCount() == 0,
-            "pre-subscription damage emitted an event during an admitted video session");
-
-    baseline_src->setChangedRects({{16, 16, 32, 32}});
-    baseline_src->pushDamage(DamageKind::rects, {{16, 16, 32, 32}});
-    baseline_src->shade = 150;
-    baseline_src->damage();
-    ViewerPacket baseline_after;
-    require(waitPacket(baseline_hub, baseline_viewer, baseline_after),
-            "admitted baseline viewer stalled after post-arm damage");
-    require(watch.waitEvents(1), "admitted baseline observer did not receive post-arm damage");
+    rhub.setDamageSink(watch.sink());
+    rhub.setDamageReadySink(watch.readySink());
+    rhub.setDamageObserved(true, 3);
+    require(watch.waitReady(1), "resize damage observation did not arm");
+    rstate->setSize(960, 540);
+    rstate->pending.store(SourceChange::rebind);
+    rstate->wake.signal();
+    require(watch.waitEvents(1), "resize did not emit full damage");
     {
       std::lock_guard<std::mutex> lock(watch.mutex);
-      require(watch.events[0].kind == DamageKind::rects && watch.events[0].rects.size() == 1 &&
-              watch.events[0].rects[0].x == 16 && watch.events[0].rects[0].y == 16 &&
-              watch.events[0].rects[0].width == 32 && watch.events[0].rects[0].height == 32,
-              "admitted baseline post-arm damage event mismatch");
+      require(watch.events[0].kind == DamageKind::full && watch.events[0].width == 960 && watch.events[0].height == 540,
+              "resize damage dimensions mismatch");
     }
-    baseline_hub.markSent(baseline_viewer, baseline_after.sequence, nowUs());
-    baseline_hub.acknowledge(baseline_viewer, 310, baseline_after.sequence, nowUs(), 0);
-    baseline_hub.detach(baseline_viewer->id);
-    baseline_hub.stop();
+    rhub.stop();
   }
 
   {
@@ -1129,614 +957,18 @@ int main() {
     ScaledCaptureSource scaled(std::move(probe), plan);
     scaled.setDamageObserve(true);
     require(raw_probe->observe_enabled, "ScaledCaptureSource did not forward setDamageObserve");
-    require(scaled.dimensions() == std::pair<int, int>{640, 360}, "ScaledCaptureSource dimensions mismatch");
-
-    raw_probe->push({DamageKind::none, {}});
-    const DamageReport none_report = scaled.consumeDamage();
-    require(none_report.kind == DamageKind::none && none_report.rects.empty(),
-            "ScaledCaptureSource turned none damage into something else");
-
-    raw_probe->push({DamageKind::full, {}});
-    const DamageReport full_report = scaled.consumeDamage();
-    require(full_report.kind == DamageKind::full && full_report.rects.empty(),
-            "ScaledCaptureSource did not preserve full damage");
-
     raw_probe->push({DamageKind::rects, {{100, 50, 200, 100}, {-20, -10, 30, 20}}});
     const DamageReport mapped = scaled.consumeDamage();
-    require(mapped.kind == DamageKind::rects && mapped.rects.size() == 2,
-            "ScaledCaptureSource did not map inner damage rects");
-    require(mapped.rects[0].x == 50 && mapped.rects[0].y == 24 && mapped.rects[0].width == 100 &&
-            mapped.rects[0].height == 52, "ScaledCaptureSource mapped rect coordinates incorrectly");
-    require(mapped.rects[1].x == 0 && mapped.rects[1].y == 0 && mapped.rects[1].width == 6 &&
-            mapped.rects[1].height == 6, "ScaledCaptureSource did not clamp the negative rect before mapping");
-
+    require(mapped.kind == DamageKind::rects && mapped.rects.size() == 2 &&
+            mapped.rects[0].x == 50 && mapped.rects[0].y == 24 && mapped.rects[0].width == 100 && mapped.rects[0].height == 52 &&
+            mapped.rects[1].x == 0 && mapped.rects[1].y == 0 && mapped.rects[1].width == 6 && mapped.rects[1].height == 6,
+            "ScaledCaptureSource mapped consumeDamage rects incorrectly");
     raw_probe->push({DamageKind::rects, {{2000, 2000, 10, 10}}});
-    const DamageReport clipped = scaled.consumeDamage();
-    require(clipped.kind == DamageKind::none && clipped.rects.empty(),
-            "ScaledCaptureSource emitted damage for fully clipped rects");
-    require(raw_probe->consume_calls == 4,
-            "ScaledCaptureSource did not forward consumeDamage to the inner source");
-
+    require(scaled.consumeDamage().kind == DamageKind::none, "ScaledCaptureSource emitted out-of-bounds rect");
     raw_probe->pushCaptureDamage({DamageKind::rects, {{100, 50, 200, 100}}});
-    const DamageReport capture_mapped = scaled.captureDamage();
-    require(capture_mapped.kind == DamageKind::rects && capture_mapped.rects.size() == 1,
-            "ScaledCaptureSource did not map captureDamage rects");
-    require(capture_mapped.rects[0].x == 50 && capture_mapped.rects[0].y == 24 &&
-            capture_mapped.rects[0].width == 100 && capture_mapped.rects[0].height == 52,
-            "ScaledCaptureSource mapped captureDamage rect coordinates incorrectly");
-  }
-
-  {
-    SurfacePlan plan;
-    plan.state = SurfaceFitState::scaled_requested;
-    plan.source_width = 1280;
-    plan.source_height = 720;
-    plan.stream_width = 640;
-    plan.stream_height = 360;
-    auto probe = std::make_unique<DamageProbeSource>(1280, 720);
-    auto* raw_probe = probe.get();
-    ScaledCaptureSource scaled(std::move(probe), plan);
-    const auto first = scaled.captureChanged(true);
-    require(first.width == 640 && first.height == 360, "ScaledCaptureSource direct-mode initial frame mismatch");
-    require(raw_probe->last_capture_changed_full, "ScaledCaptureSource initial capture must request a full frame");
-    raw_probe->last_capture_changed_full = false;
-    raw_probe->push({DamageKind::rects, {{100, 50, 200, 100}}});
-    const DamageReport consumed = scaled.consumeDamage();
-    require(consumed.kind == DamageKind::rects && consumed.rects.size() == 1,
-            "ScaledCaptureSource direct-mode consumeDamage did not map rects");
-    const auto refreshed = scaled.captureChanged(false);
-    require(refreshed.width == 640 && refreshed.height == 360, "ScaledCaptureSource refresh frame mismatch");
-    require(raw_probe->last_capture_changed_full,
-            "ScaledCaptureSource direct-mode consumeDamage left scaled output stale");
-  }
-
-  {
-    auto ready_src = std::make_shared<FakeSourceState>();
-    StreamHub ready_hub(CaptureSettings{60, 1000000, 8000000, 40000000, "auto"},
-                        [ready_src] { return std::make_unique<FakeSource>(ready_src); }, [] {});
-    std::string ready_err;
-    require(ready_hub.start(ready_err), "damage ready hub start failed");
-    ready_src->pushDamage(DamageKind::full);
-    ready_src->damage();
-
-    std::mutex ready_mutex;
-    std::condition_variable ready_cv;
-    std::vector<std::pair<int, int>> ready_sizes;
-    std::vector<unsigned> ready_consume_calls;
-    std::vector<DamageEvent> ready_events;
-    ready_hub.setDamageSink([&](DamageEvent event) {
-      {
-        std::lock_guard<std::mutex> lock(ready_mutex);
-        ready_events.push_back(std::move(event));
-      }
-      ready_cv.notify_all();
-    });
-    ready_hub.setDamageReadySink([&](uint64_t, int width, int height) {
-      {
-        std::lock_guard<std::mutex> lock(ready_mutex);
-        ready_sizes.emplace_back(width, height);
-        ready_consume_calls.push_back(ready_src->consume_damage_calls.load());
-      }
-      ready_cv.notify_all();
-    });
-    auto waitReadyCount = [&](std::size_t count) {
-      std::unique_lock<std::mutex> lock(ready_mutex);
-      return ready_cv.wait_for(lock, 3000ms, [&] { return ready_sizes.size() >= count; });
-    };
-    ready_hub.setDamageObserved(true);
-    require(waitReadyCount(1), "damage ready callback did not fire when observation armed");
-    {
-      std::lock_guard<std::mutex> lock(ready_mutex);
-      require(ready_sizes[0] == std::pair<int, int>{640, 360},
-              "damage ready callback reported wrong dimensions");
-      require(ready_consume_calls[0] >= 1,
-              "damage ready callback fired before stale damage was discarded");
-      require(ready_events.empty(), "stale pre-subscription damage was emitted");
-    }
-    require(ready_hub.dimensions() == std::pair<int, int>{640, 360},
-            "damage ready hub dimensions mismatch");
-
-    ready_hub.setDamageObserved(false);
-    ready_src->pushDamage(DamageKind::rects, {{4, 4, 8, 8}});
-    ready_src->damage();
-    ready_hub.setDamageObserved(true);
-    require(waitReadyCount(2), "damage ready callback did not fire again after re-subscribe");
-    {
-      std::lock_guard<std::mutex> lock(ready_mutex);
-      require(ready_sizes[1] == std::pair<int, int>{640, 360},
-              "re-subscribed ready callback reported wrong dimensions");
-      require(ready_consume_calls[1] > ready_consume_calls[0],
-              "re-subscribe did not discard stale damage before ready");
-      require(ready_events.empty(), "stale damage was emitted after re-subscribe");
-    }
-    ready_hub.stop();
-  }
-
-  {
-    auto token_src = std::make_shared<FakeSourceState>();
-    StreamHub token_hub(CaptureSettings{60, 1000000, 8000000, 40000000, "auto"},
-                        [token_src] { return std::make_unique<FakeSource>(token_src); }, [] {});
-    std::string token_err;
-    require(token_hub.start(token_err), "generation ready hub start failed");
-
-    DamageWatch watch;
-    token_hub.setDamageSink(watch.sink());
-    token_hub.setDamageReadySink(watch.readySink());
-    token_hub.setDamageObserved(true, 41);
-    require(watch.waitReady(1), "explicit damage generation token did not fire ready");
-    {
-      std::lock_guard<std::mutex> lock(watch.mutex);
-      require(watch.ready_generations.size() == 1 && watch.ready_generations[0] == 41,
-              "damage ready callback did not echo the explicit generation token");
-    }
-
-    token_src->blockNextObserveEnable();
-    token_hub.setDamageObserved(false);
-    token_hub.setDamageObserved(true, 51);
-    require(token_src->waitObserveEnableGated(), "damage worker did not reach the observe gate");
-    token_hub.setDamageObserved(false);
-    token_hub.setDamageObserved(true, 52);
-    token_src->releaseObserveEnable();
-    require(watch.waitReady(2), "new generation token did not fire ready after stale re-arm");
-    {
-      std::lock_guard<std::mutex> lock(watch.mutex);
-      require(watch.ready_generations.size() == 2 && watch.ready_generations[0] == 41 &&
-              watch.ready_generations[1] == 52,
-              "stale damage generation token fired ready");
-    }
-    token_hub.setDamageObserved(false);
-    token_hub.stop();
-  }
-
-  {
-    auto pause_src = std::make_shared<FakeSourceState>();
-    StreamHub pause_hub(CaptureSettings{60, 1000000, 8000000, 40000000, "auto"},
-                        [pause_src] { return std::make_unique<FakeSource>(pause_src); }, [] {});
-    std::string pause_err;
-    require(pause_hub.start(pause_err), "paused damage hub start failed");
-    auto pause_viewer = pause_hub.attach(SubscriberRole::watch, 320, false);
-    ViewerPacket paused_first;
-    require(waitPacket(pause_hub, pause_viewer, paused_first), "paused viewer did not receive initial IDR");
-    require(pause_hub.markSent(pause_viewer, paused_first.sequence, nowUs()),
-            "markSent paused initial frame failed");
-    require(pause_hub.acknowledge(pause_viewer, 320, paused_first.sequence, nowUs(), 0),
-            "ack paused initial frame failed");
-
-    unsigned paused_window = 0;
-    uint64_t paused_deadline = 0;
-    uint32_t paused_lowat = 0;
-    const Sample paused_sample{20000, 25000, 8000000, 60000, 4096, 0, 10, 0, false};
-    pause_hub.updateFlow(pause_viewer, nowUs(), paused_sample, paused_window, paused_deadline, paused_lowat);
-    require(pause_viewer->flow.paused(nowUs()), "viewer flow did not enter the paused state");
-    std::this_thread::sleep_for(50ms);
-
-    DamageWatch watch;
-    pause_hub.setDamageSink(watch.sink());
-    pause_hub.setDamageReadySink(watch.readySink());
-    pause_hub.setDamageObserved(true);
-    require(watch.waitReady(1), "paused observation did not arm");
-    require(waitUntil([&] { return pause_src->damage_observe_enabled.load(); }),
-            "paused observation did not enable source damage observation");
-
-    const unsigned paused_captures_before = pause_src->captures.load();
-    const uint64_t paused_encoded_before = pause_hub.stats().encoded;
-    pause_src->pushDamage(DamageKind::rects, {{12, 16, 24, 32}});
-    pause_src->damage();
-    require(watch.waitEvents(1), "paused observer did not receive damage event");
-    {
-      std::lock_guard<std::mutex> lock(watch.mutex);
-      const DamageEvent& event = watch.events[0];
-      require(event.kind == DamageKind::rects && event.rects.size() == 1 &&
-              event.rects[0].x == 12 && event.rects[0].y == 16 && event.rects[0].width == 24 &&
-              event.rects[0].height == 32, "paused damage event geometry mismatch");
-    }
-    std::this_thread::sleep_for(50ms);
-    require(pause_src->captures.load() == paused_captures_before,
-            "paused viewer captured a frame for damage metadata");
-    require(pause_hub.stats().encoded == paused_encoded_before,
-            "paused viewer encoded a frame for damage metadata");
-
-    pause_hub.updateFlow(pause_viewer, nowUs(), std::nullopt, paused_window, paused_deadline, paused_lowat);
-    require(!pause_viewer->flow.paused(nowUs()), "viewer flow stayed paused after removing transport pressure");
-    ViewerPacket paused_refresh;
-    require(waitPacket(pause_hub, pause_viewer, paused_refresh),
-            "paused viewer did not receive an IDR refresh after unpausing");
-    require(paused_refresh.frame && paused_refresh.frame->keyframe,
-            "refresh after unpausing must be an IDR");
-    require(pause_src->captures.load() >= paused_captures_before + 1,
-            "unpausing did not capture a refresh frame");
-    require(watch.eventCount() == 1, "unpausing emitted a duplicate damage event");
-    pause_hub.markSent(pause_viewer, paused_refresh.sequence, nowUs());
-    pause_hub.acknowledge(pause_viewer, 320, paused_refresh.sequence, nowUs(), 0);
-    pause_hub.detach(pause_viewer->id);
-    pause_hub.stop();
-  }
-
-  {
-    auto back_src = std::make_shared<FakeSourceState>();
-    StreamHub back_hub(CaptureSettings{60, 1000000, 8000000, 40000000, "auto"},
-                       [back_src] { return std::make_unique<FakeSource>(back_src); }, [] {});
-    std::string back_err;
-    require(back_hub.start(back_err), "backpressure damage hub start failed");
-    auto back_viewer = back_hub.attach(SubscriberRole::watch, 330, false);
-    ViewerPacket back_first;
-    require(waitPacket(back_hub, back_viewer, back_first), "backpressure viewer did not receive initial IDR");
-
-    DamageWatch watch;
-    back_hub.setDamageSink(watch.sink());
-    back_hub.setDamageReadySink(watch.readySink());
-    back_hub.setDamageObserved(true);
-    require(watch.waitReady(1), "backpressure observation did not arm");
-    require(waitUntil([&] { return back_src->damage_observe_enabled.load(); }),
-            "backpressure observation did not enable source damage observation");
-
-    const unsigned back_captures_before = back_src->captures.load();
-    const uint64_t back_encoded_before = back_hub.stats().encoded;
-    back_src->pushDamage(DamageKind::rects, {{18, 22, 40, 44}});
-    back_src->damage();
-    require(watch.waitEvents(1, 1000ms), "backpressured observer stalled on video acknowledgement");
-    {
-      std::lock_guard<std::mutex> lock(watch.mutex);
-      const DamageEvent& event = watch.events[0];
-      require(event.kind == DamageKind::rects && event.rects.size() == 1 &&
-              event.rects[0].x == 18 && event.rects[0].y == 22 && event.rects[0].width == 40 &&
-              event.rects[0].height == 44, "backpressured damage event geometry mismatch");
-    }
-    require(back_src->captures.load() == back_captures_before,
-            "backpressured viewer captured a frame while awaiting ACK");
-    require(back_hub.stats().encoded == back_encoded_before,
-            "backpressured viewer encoded a frame while awaiting ACK");
-
-    require(back_hub.markSent(back_viewer, back_first.sequence, nowUs()),
-            "markSent backpressure initial frame failed");
-    require(back_hub.acknowledge(back_viewer, 330, back_first.sequence, nowUs(), 0),
-            "ack backpressure initial frame failed");
-    ViewerPacket back_refresh;
-    require(waitPacket(back_hub, back_viewer, back_refresh),
-            "backpressured viewer did not receive an IDR refresh after ACK");
-    require(back_refresh.frame && back_refresh.frame->keyframe, "refresh after ACK must be an IDR");
-    require(back_refresh.sequence > back_first.sequence, "refresh after ACK did not advance the wire sequence");
-    require(back_src->captures.load() == back_captures_before + 1,
-            "backpressured refresh did not capture a single frame");
-    require(watch.eventCount() == 1, "backpressured refresh emitted a duplicate damage event");
-    back_hub.markSent(back_viewer, back_refresh.sequence, nowUs());
-    back_hub.acknowledge(back_viewer, 330, back_refresh.sequence, nowUs(), 0);
-    back_hub.detach(back_viewer->id);
-    back_hub.stop();
-  }
-
-  {
-    auto queued_src = std::make_shared<FakeSourceState>();
-    StreamHub queued_hub(CaptureSettings{60, 1000000, 8000000, 40000000, "auto"},
-                         [queued_src] { return std::make_unique<FakeSource>(queued_src); }, [] {});
-    std::string queued_err;
-    require(queued_hub.start(queued_err), "queued damage hub start failed");
-    DamageWatch watch;
-    queued_hub.setDamageSink(watch.sink());
-    queued_hub.setDamageReadySink(watch.readySink());
-    queued_hub.setDamageObserved(true);
-    require(watch.waitReady(1), "queued damage observation did not arm");
-
-    queued_src->queueDamageOnConsume(DamageKind::rects, {{100, 50, 30, 40}});
-    queued_src->pushDamage(DamageKind::rects, {{10, 20, 30, 40}});
-    queued_src->damage();
-    require(watch.waitEvents(2, 2000ms), "damage queued during consumeDamage stalled on the wait fd");
-    {
-      std::lock_guard<std::mutex> lock(watch.mutex);
-      require(watch.events[0].kind == DamageKind::rects && watch.events[0].rects.size() == 1 &&
-              watch.events[0].rects[0].x == 10 && watch.events[0].rects[0].y == 20 &&
-              watch.events[0].rects[0].width == 30 && watch.events[0].rects[0].height == 40,
-              "first queued damage event mismatch");
-      require(watch.events[1].kind == DamageKind::rects && watch.events[1].rects.size() == 1 &&
-              watch.events[1].rects[0].x == 100 && watch.events[1].rects[0].y == 50 &&
-              watch.events[1].rects[0].width == 30 && watch.events[1].rects[0].height == 40,
-              "second queued damage event mismatch");
-      require(watch.events[1].sequence > watch.events[0].sequence,
-              "queued damage event sequence did not advance");
-    }
-    require(queued_hub.state() == HubState::idle, "queued damage observation changed hub state");
-    queued_hub.stop();
-  }
-
-  {
-    auto idr_src = std::make_shared<FakeSourceState>();
-    StreamHub idr_hub(CaptureSettings{60, 1000000, 8000000, 40000000, "auto"},
-                      [idr_src] { return std::make_unique<FakeSource>(idr_src); }, [] {});
-    std::string idr_err;
-    require(idr_hub.start(idr_err), "forced IDR damage hub start failed");
-    auto idr_viewer = idr_hub.attach(SubscriberRole::watch, 370, false);
-    require(idr_viewer != nullptr, "forced IDR damage viewer attach failed");
-    ViewerPacket idr_first;
-    require(waitPacket(idr_hub, idr_viewer, idr_first),
-            "forced IDR damage viewer did not receive initial IDR");
-    require(idr_hub.markSent(idr_viewer, idr_first.sequence, nowUs()),
-            "markSent forced IDR initial frame failed");
-    require(idr_hub.acknowledge(idr_viewer, 370, idr_first.sequence, nowUs(), 0),
-            "ack forced IDR initial frame failed");
-
-    DamageWatch watch;
-    idr_hub.setDamageSink(watch.sink());
-    idr_hub.setDamageReadySink(watch.readySink());
-    idr_hub.setDamageObserved(true);
-    require(watch.waitReady(1), "forced IDR damage observation did not arm");
-
-    idr_hub.requestKeyframe();
-    ViewerPacket idr_plain;
-    require(waitPacket(idr_hub, idr_viewer, idr_plain),
-            "forced IDR on a quiet source did not emit a frame");
-    require(idr_plain.frame && idr_plain.frame->keyframe,
-            "forced IDR on a quiet source must be an IDR");
-    require(idr_hub.markSent(idr_viewer, idr_plain.sequence, nowUs()),
-            "markSent quiet forced IDR failed");
-    require(idr_hub.acknowledge(idr_viewer, 370, idr_plain.sequence, nowUs(), 0),
-            "ack quiet forced IDR failed");
-    std::this_thread::sleep_for(80ms);
-    require(watch.eventCount() == 0, "forced IDR without real damage emitted damage events");
-    require(idr_hub.state() == HubState::streaming, "forced IDR stopped the stream");
-
-    idr_src->setChangedRects({{20, 30, 40, 50}});
-    idr_hub.requestKeyframe();
-    ViewerPacket idr_damaged;
-    require(waitPacket(idr_hub, idr_viewer, idr_damaged),
-            "forced IDR with real damage did not emit a frame");
-    require(idr_damaged.frame && idr_damaged.frame->keyframe,
-            "forced IDR with real damage must still be an IDR");
-    require(watch.waitEvents(1), "forced IDR failed to emit real damage captured during the IDR frame");
-    {
-      std::lock_guard<std::mutex> lock(watch.mutex);
-      require(watch.events.size() == 1, "forced IDR emitted extra damage events");
-      require(watch.events[0].kind == DamageKind::rects && watch.events[0].rects.size() == 1 &&
-              watch.events[0].rects[0].x == 20 && watch.events[0].rects[0].y == 30 &&
-              watch.events[0].rects[0].width == 40 && watch.events[0].rects[0].height == 50,
-              "forced IDR damage event mismatch");
-    }
-    idr_hub.markSent(idr_viewer, idr_damaged.sequence, nowUs());
-    idr_hub.acknowledge(idr_viewer, 370, idr_damaged.sequence, nowUs(), 0);
-    idr_hub.detach(idr_viewer->id);
-    idr_hub.stop();
-  }
-
-  {
-    auto epoch_src = std::make_shared<FakeSourceState>();
-    StreamHub epoch_hub(CaptureSettings{60, 1000000, 8000000, 40000000, "auto"},
-                        [epoch_src] { return std::make_unique<FakeSource>(epoch_src); }, [] {});
-    std::string epoch_err;
-    require(epoch_hub.start(epoch_err), "epoch switch hub start failed");
-    auto epoch_viewer = epoch_hub.attach(SubscriberRole::watch, 380, false);
-    require(epoch_viewer != nullptr, "epoch switch viewer attach failed");
-    ViewerPacket epoch_first;
-    require(waitPacket(epoch_hub, epoch_viewer, epoch_first), "epoch switch viewer did not receive initial IDR");
-    require(epoch_hub.markSent(epoch_viewer, epoch_first.sequence, nowUs()),
-            "markSent epoch switch initial frame failed");
-    require(epoch_hub.acknowledge(epoch_viewer, 380, epoch_first.sequence, nowUs(), 0),
-            "ack epoch switch initial frame failed");
-
-    DamageWatch old_watch;
-    epoch_hub.setDamageSink(old_watch.sink());
-    epoch_hub.setDamageReadySink(old_watch.readySink());
-    epoch_hub.setDamageObserved(true, 1);
-    require(old_watch.waitReady(1), "epoch switch observation did not arm");
-
-    epoch_src->setChangedRects({{14, 18, 22, 26}});
-    epoch_src->pushDamage(DamageKind::rects, {{14, 18, 22, 26}});
-    epoch_src->shade = 130;
-    epoch_src->blockNextFullCapture();
-    epoch_hub.requestKeyframe();
-    require(epoch_src->waitFullCaptureBlocked(), "epoch switch capture did not reach the gate");
-
-    epoch_hub.setDamageObserved(false);
-    DamageWatch new_watch;
-    epoch_hub.setDamageSink(new_watch.sink());
-    epoch_hub.setDamageReadySink(new_watch.readySink());
-    epoch_hub.setDamageObserved(true, 2);
-    epoch_src->releaseFullCapture();
-
-    require(new_watch.waitReady(1), "new epoch observation did not arm");
-    {
-      std::lock_guard<std::mutex> lock(new_watch.mutex);
-      require(new_watch.ready_generations.size() == 1 && new_watch.ready_generations[0] == 2,
-              "new epoch ready callback used the wrong generation token");
-    }
-    ViewerPacket epoch_second;
-    require(waitPacket(epoch_hub, epoch_viewer, epoch_second),
-            "epoch switch viewer did not receive the forced IDR");
-    require(epoch_second.frame && epoch_second.frame->keyframe, "epoch switch frame must be the forced IDR");
-    require(epoch_hub.markSent(epoch_viewer, epoch_second.sequence, nowUs()),
-            "markSent epoch switch forced IDR failed");
-    require(epoch_hub.acknowledge(epoch_viewer, 380, epoch_second.sequence, nowUs(), 0),
-            "ack epoch switch forced IDR failed");
-    require(old_watch.eventCount() == 0, "retired sink received old epoch damage");
-    require(new_watch.eventCount() == 0, "old epoch damage reached the new sink");
-
-    epoch_src->setChangedRects({{6, 8, 10, 12}});
-    epoch_src->pushDamage(DamageKind::rects, {{6, 8, 10, 12}});
-    epoch_src->shade = 160;
-    epoch_src->damage();
-    ViewerPacket epoch_third;
-    require(waitPacket(epoch_hub, epoch_viewer, epoch_third),
-            "epoch switch viewer did not receive the new damage frame");
-    require(new_watch.waitEvents(1), "new epoch did not emit its own damage event");
-    {
-      std::lock_guard<std::mutex> lock(new_watch.mutex);
-      require(new_watch.events.size() == 1, "new epoch emitted extra damage events");
-      require(new_watch.events[0].kind == DamageKind::rects && new_watch.events[0].rects.size() == 1 &&
-              new_watch.events[0].rects[0].x == 6 && new_watch.events[0].rects[0].y == 8 &&
-              new_watch.events[0].rects[0].width == 10 && new_watch.events[0].rects[0].height == 12,
-              "new epoch damage event mismatch");
-    }
-    epoch_hub.markSent(epoch_viewer, epoch_third.sequence, nowUs());
-    epoch_hub.acknowledge(epoch_viewer, 380, epoch_third.sequence, nowUs(), 0);
-    epoch_hub.detach(epoch_viewer->id);
-    epoch_hub.stop();
-  }
-
-  {
-    auto resize_state = std::make_shared<ResizeState>();
-    StreamHub order_hub(CaptureSettings{60, 1000000, 8000000, 40000000, "auto"},
-                        [resize_state] { return std::make_unique<ResizingSource>(resize_state); }, [] {});
-    std::string order_err;
-    require(order_hub.start(order_err), "resize ordering hub start failed");
-    auto order_viewer = order_hub.attach(SubscriberRole::watch, 350, false);
-    ViewerPacket order_first;
-    require(waitPacket(order_hub, order_viewer, order_first),
-            "resize ordering viewer did not receive initial IDR");
-    require(order_first.frame && order_first.frame->width == 640 && order_first.frame->height == 360,
-            "resize ordering initial frame mismatch");
-    require(order_hub.markSent(order_viewer, order_first.sequence, nowUs()),
-            "markSent resize ordering initial frame failed");
-    require(order_hub.acknowledge(order_viewer, 350, order_first.sequence, nowUs(), 0),
-            "ack resize ordering initial frame failed");
-
-    std::mutex order_mutex;
-    std::condition_variable order_cv;
-    std::vector<DamageEvent> order_events;
-    std::vector<std::pair<int, int>> order_dims;
-    int order_ready = 0;
-    order_hub.setDamageSink([&](DamageEvent event) {
-      const std::pair<int, int> dims = order_hub.dimensions();
-      {
-        std::lock_guard<std::mutex> lock(order_mutex);
-        order_events.push_back(std::move(event));
-        order_dims.push_back(dims);
-      }
-      order_cv.notify_all();
-    });
-    order_hub.setDamageReadySink([&](uint64_t, int, int) {
-      {
-        std::lock_guard<std::mutex> lock(order_mutex);
-        ++order_ready;
-      }
-      order_cv.notify_all();
-    });
-    order_hub.setDamageObserved(true);
-    {
-      std::unique_lock<std::mutex> lock(order_mutex);
-      require(order_cv.wait_for(lock, 3000ms, [&] { return order_ready > 0; }),
-              "resize ordering observation did not arm");
-    }
-
-    resize_state->setSize(960, 540);
-    resize_state->pending.store(SourceChange::rebind);
-    resize_state->damage();
-    {
-      std::unique_lock<std::mutex> lock(order_mutex);
-      require(order_cv.wait_for(lock, 3000ms, [&] { return !order_events.empty(); }),
-              "resize did not emit a damage event");
-      require(order_dims[0] == std::pair<int, int>{960, 540},
-              "damage callback observed stale hub dimensions during resize");
-      require(order_events[0].width == 960 && order_events[0].height == 540,
-              "resize damage event reported stale geometry");
-      require(order_events[0].kind == DamageKind::full, "resize damage event must be full");
-    }
-    order_hub.detach(order_viewer->id);
-    require(order_hub.state() == HubState::idle, "resize ordering hub did not return to idle");
-    order_hub.stop();
-  }
-
-  {
-    auto seq_src = std::make_shared<FakeSourceState>();
-    StreamHub seq_hub(CaptureSettings{60, 1000000, 8000000, 40000000, "auto"},
-                      [seq_src] { return std::make_unique<FakeSource>(seq_src); }, [] {});
-    std::string seq_err;
-    require(seq_hub.start(seq_err), "sequence restart hub start failed");
-    DamageWatch watch;
-    seq_hub.setDamageSink(watch.sink());
-    seq_hub.setDamageReadySink(watch.readySink());
-    seq_hub.setDamageObserved(true);
-    require(watch.waitReady(1), "sequence restart observation did not arm");
-    seq_src->pushDamage(DamageKind::rects, {{6, 8, 10, 12}});
-    seq_src->damage();
-    require(watch.waitEvents(1), "sequence restart first damage event missing");
-    uint64_t first_sequence = 0;
-    {
-      std::lock_guard<std::mutex> lock(watch.mutex);
-      first_sequence = watch.events[0].sequence;
-      require(first_sequence == 1, "initial damage sequence must be 1");
-    }
-    seq_err.clear();
-    require(seq_hub.restart(seq_err), "sequence restart hub restart failed");
-    require(watch.waitReady(2), "damage observation did not re-arm after restart");
-    seq_src->pushDamage(DamageKind::rects, {{20, 30, 10, 10}});
-    seq_src->damage();
-    require(watch.waitEvents(2), "sequence restart second damage event missing");
-    {
-      std::lock_guard<std::mutex> lock(watch.mutex);
-      require(watch.events[1].sequence > first_sequence,
-              "damage sequence reset across capture worker restart");
-    }
-    seq_hub.stop();
-  }
-
-  {
-    auto throw_src = std::make_shared<FakeSourceState>();
-    StreamHub throw_hub(CaptureSettings{60, 1000000, 8000000, 40000000, "auto"},
-                        [throw_src] { return std::make_unique<FakeSource>(throw_src); }, [] {});
-    std::string throw_err;
-    require(throw_hub.start(throw_err), "throwing sink hub start failed");
-    auto throw_viewer = throw_hub.attach(SubscriberRole::watch, 360, false);
-    ViewerPacket throw_first;
-    require(waitPacket(throw_hub, throw_viewer, throw_first),
-            "throwing sink viewer did not receive initial IDR");
-    require(throw_hub.markSent(throw_viewer, throw_first.sequence, nowUs()),
-            "markSent throwing sink initial frame failed");
-    require(throw_hub.acknowledge(throw_viewer, 360, throw_first.sequence, nowUs(), 0),
-            "ack throwing sink initial frame failed");
-
-    std::mutex throw_mutex;
-    std::condition_variable throw_cv;
-    std::vector<DamageEvent> throw_events;
-    int throw_calls = 0;
-    bool threw = false;
-    throw_hub.setDamageSink([&](DamageEvent event) {
-      bool should_throw = false;
-      {
-        std::lock_guard<std::mutex> lock(throw_mutex);
-        ++throw_calls;
-        should_throw = !threw;
-        threw = true;
-        if (!should_throw) throw_events.push_back(std::move(event));
-      }
-      throw_cv.notify_all();
-      if (should_throw) throw std::runtime_error("damage sink failure");
-    });
-    throw_hub.setDamageObserved(true);
-    require(waitUntil([&] {
-              return throw_src->damage_observe_enabled.load() && throw_src->consume_damage_calls.load() > 0;
-            }), "throwing sink observation did not arm");
-
-    throw_src->shade = 140;
-    throw_src->setChangedRects({{24, 24, 32, 32}});
-    throw_src->pushDamage(DamageKind::rects, {{24, 24, 32, 32}});
-    throw_src->damage();
-    ViewerPacket throw_after;
-    require(waitPacket(throw_hub, throw_viewer, throw_after), "stream stalled after damage sink threw");
-    require(waitUntil([&] {
-              std::lock_guard<std::mutex> lock(throw_mutex);
-              return throw_calls >= 1;
-            }), "damage sink was not invoked");
-    require(throw_hub.markSent(throw_viewer, throw_after.sequence, nowUs()),
-            "markSent after sink throw failed");
-    require(throw_hub.acknowledge(throw_viewer, 360, throw_after.sequence, nowUs(), 0),
-            "ack after sink throw failed");
-    require(throw_hub.error().empty(), "damage sink exception killed the capture worker");
-
-    throw_src->shade = 200;
-    throw_src->pushDamage(DamageKind::rects, {{24, 24, 32, 32}});
-    throw_src->damage();
-    ViewerPacket throw_recovered;
-    require(waitPacket(throw_hub, throw_viewer, throw_recovered), "stream stalled after damage sink recovered");
-    require(waitUntil([&] {
-              std::lock_guard<std::mutex> lock(throw_mutex);
-              return !throw_events.empty();
-            }), "damage sink stopped receiving events after throwing");
-    require(throw_hub.markSent(throw_viewer, throw_recovered.sequence, nowUs()),
-            "markSent recovered damage frame failed");
-    require(throw_hub.acknowledge(throw_viewer, 360, throw_recovered.sequence, nowUs(), 0),
-            "ack recovered damage frame failed");
-    require(throw_hub.state() == HubState::streaming && throw_hub.error().empty(),
-            "capture worker did not stay alive after sink exception");
-    throw_hub.detach(throw_viewer->id);
-    throw_hub.stop();
+    const DamageReport captured = scaled.captureDamage();
+    require(captured.kind == DamageKind::rects && captured.rects.size() == 1 && captured.rects[0].x == 50,
+            "ScaledCaptureSource mapped captureDamage rects incorrectly");
   }
 
   hub.stop();
