@@ -4,6 +4,7 @@
 #include "server/stream-hub.hpp"
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <deque>
 #include <memory>
 #include <mutex>
@@ -24,8 +25,34 @@ struct FakeSourceState {
   std::deque<relay::DamageReport> damage_reports;
   std::vector<relay::DamageRect> changed_rects;
   std::optional<relay::DamageReport> queue_after_consume;
+  std::optional<relay::DamageReport> pending_capture_damage;
+  relay::DamageReport last_capture_damage;
   bool pending_local_damage = false;
+  std::mutex observe_mutex;
+  std::condition_variable observe_cv;
+  bool block_next_observe_enable = false;
+  bool observe_enable_gated = false;
+  bool release_observe_enable = false;
   void damage() { wake.signal(); }
+  void setCaptureDamage(relay::DamageKind kind, std::vector<relay::DamageRect> rects = {}) {
+    std::lock_guard<std::mutex> lock(damage_mutex);
+    pending_capture_damage = relay::DamageReport{kind, std::move(rects)};
+  }
+  void blockNextObserveEnable() {
+    std::lock_guard<std::mutex> lock(observe_mutex);
+    block_next_observe_enable = true;
+    observe_enable_gated = false;
+    release_observe_enable = false;
+  }
+  bool waitObserveEnableGated(std::chrono::milliseconds timeout = std::chrono::milliseconds(3000)) {
+    std::unique_lock<std::mutex> lock(observe_mutex);
+    return observe_cv.wait_for(lock, timeout, [&] { return observe_enable_gated; });
+  }
+  void releaseObserveEnable() {
+    std::lock_guard<std::mutex> lock(observe_mutex);
+    release_observe_enable = true;
+    observe_cv.notify_all();
+  }
   void pushDamage(relay::DamageKind kind, std::vector<relay::DamageRect> rects = {}) {
     std::lock_guard<std::mutex> lock(damage_mutex);
     damage_reports.push_back({kind, std::move(rects)});
@@ -64,7 +91,18 @@ class FakeSource final : public relay::CaptureSource {
     rects = state_->changed_rects;
     return true;
   }
-  void setDamageObserve(bool enabled) override { state_->damage_observe_enabled = enabled; }
+  void setDamageObserve(bool enabled) override {
+    state_->damage_observe_enabled = enabled;
+    std::unique_lock<std::mutex> lock(state_->observe_mutex);
+    if (enabled && state_->block_next_observe_enable) {
+      state_->block_next_observe_enable = false;
+      state_->observe_enable_gated = true;
+      state_->observe_cv.notify_all();
+      state_->observe_cv.wait(lock, [&] { return state_->release_observe_enable; });
+      state_->observe_enable_gated = false;
+      state_->release_observe_enable = false;
+    }
+  }
   relay::DamageReport consumeDamage() override {
     ++state_->consume_damage_calls;
     std::lock_guard<std::mutex> lock(state_->damage_mutex);
@@ -82,6 +120,23 @@ class FakeSource final : public relay::CaptureSource {
       }
       state_->queue_after_consume.reset();
     }
+    return report;
+  }
+  relay::FrameView captureChanged(bool /*full*/) override {
+    {
+      std::lock_guard<std::mutex> lock(state_->damage_mutex);
+      state_->last_capture_damage = {};
+      if (state_->pending_capture_damage) {
+        state_->last_capture_damage = std::move(*state_->pending_capture_damage);
+        state_->pending_capture_damage.reset();
+      }
+    }
+    return capture();
+  }
+  relay::DamageReport captureDamage() override {
+    std::lock_guard<std::mutex> lock(state_->damage_mutex);
+    relay::DamageReport report = std::move(state_->last_capture_damage);
+    state_->last_capture_damage = {};
     return report;
   }
   relay::FrameView capture() override {

@@ -714,8 +714,8 @@ void StreamHub::setDamageReadySink(DamageReadyCallback on_ready) {
   capture_.setDamageReadyCallback(std::move(on_ready));
 }
 
-void StreamHub::setDamageObserved(bool enabled) {
-  capture_.setDamageObserver(enabled);
+void StreamHub::setDamageObserved(bool enabled, uint64_t generation) {
+  capture_.setDamageObserver(enabled, generation);
 }
 
 bool StreamHub::popOutbound(const std::shared_ptr<Subscriber>& sub, std::optional<ViewerPacket>& packet,

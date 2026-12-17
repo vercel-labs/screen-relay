@@ -178,8 +178,8 @@ class StreamHub {
   /// Installs the callback that fires with the committed stream size when damage observation arms and stale damage has been discarded.
   /// Runs on the capture thread, must not call stop(), restart(), or setter methods, and replacing or clearing it waits for any in-flight call to finish.
   void setDamageReadySink(DamageReadyCallback on_ready);
-  /// Enables or disables metadata-only damage observation on the shared capture worker.
-  void setDamageObserved(bool enabled);
+  /// Enables or disables metadata-only damage observation on the shared capture worker; a nonzero generation identifies the observation epoch.
+  void setDamageObserved(bool enabled, uint64_t generation = 0);
   void notifyClipboard();
 
   /** Pops the next cursor or video packet ready to write for sub; returns false if nothing is queued. */

@@ -293,6 +293,7 @@ class WaylandCaptureSource final : public CaptureSource {
     damage.clear();
     return report;
   }
+  DamageReport captureDamage() override { return consumeDamage(); }
 
   FrameView capture() override {
     captureBlocking(2);

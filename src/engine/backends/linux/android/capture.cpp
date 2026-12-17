@@ -271,7 +271,8 @@ class AndroidCaptureSource final : public CaptureSource {
       frame_dirty_ = false;
       return true;
     }
-    if (pending_settle_ && cur_buf_ && (!has_frame_ || nowMs() - last_present_ms_ >= 35)) {
+    if (pending_settle_ && cur_buf_ && cur_seq_ > observed_seq_ &&
+        (!has_frame_ || nowMs() - last_present_ms_ >= 35)) {
       return true;
     }
     return false;
@@ -285,6 +286,12 @@ class AndroidCaptureSource final : public CaptureSource {
     }
     if (seq <= observed_seq_) return {DamageKind::none, {}};
     observed_seq_ = seq;
+    return {DamageKind::full, {}};
+  }
+  DamageReport captureDamage() override {
+    std::lock_guard<std::mutex> lock(mtx_);
+    if (!last_capture_damaged_) return {DamageKind::none, {}};
+    last_capture_damaged_ = false;
     return {DamageKind::full, {}};
   }
 
@@ -319,6 +326,7 @@ class AndroidCaptureSource final : public CaptureSource {
         }
       }
     }
+    last_capture_damaged_ = published_seq_ > observed_seq_;
     observed_seq_ = std::max(observed_seq_, published_seq_);
     frame_dirty_ = false;
     std::memcpy(front_buf_.data(), ready_buf_.data(), front_buf_.size());
@@ -595,6 +603,7 @@ class AndroidCaptureSource final : public CaptureSource {
   bool has_frame_ = false;
   bool initial_wait_done_ = false;
   bool frame_dirty_ = false;
+  bool last_capture_damaged_ = false;
   std::vector<uint8_t> ready_buf_;
   std::vector<uint8_t> front_buf_;
   std::vector<uint8_t> settle_scratch_;
