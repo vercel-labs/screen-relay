@@ -689,9 +689,13 @@ bool backendCall(Fn&& call) {
 /// Reads the URI's query into name/value pairs; false when a fragment is too long to be valid.
 bool queryArguments(lws* wsi, std::vector<std::pair<std::string, std::string>>& args) {
   char fragment[256];
-  for (int index = 0; lws_hdr_fragment_length(wsi, WSI_TOKEN_HTTP_URI_ARGS, index) > 0; ++index) {
+  for (int index = 0;; ++index) {
+    const int frag_len = lws_hdr_fragment_length(wsi, WSI_TOKEN_HTTP_URI_ARGS, index);
+    if (frag_len >= int(sizeof(fragment))) return false;
     const int length = lws_hdr_copy_fragment(wsi, fragment, sizeof(fragment), WSI_TOKEN_HTTP_URI_ARGS, index);
-    if (length < 0) return false;
+    if (length == -2) return false;
+    if (length < 0) break;
+    if (length == 0) continue;
     const std::string pair(fragment, size_t(length));
     const auto equals = pair.find('=');
     if (equals == std::string::npos) args.emplace_back(pair, std::string{});
@@ -1187,8 +1191,7 @@ int serve(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t le
           std::vector<std::pair<std::string, std::string>> args;
           if (!queryArguments(wsi, args)) return errorResponse(wsi, response, HTTP_STATUS_BAD_REQUEST, "invalid_query");
           ScreenshotOptions options;
-          std::string optionsError;
-          if (!parseScreenshotOptions(args, options, optionsError)) return errorResponse(wsi, response, HTTP_STATUS_BAD_REQUEST, "invalid_query");
+          if (!parseScreenshotOptions(args, options)) return errorResponse(wsi, response, HTTP_STATUS_BAD_REQUEST, "invalid_query");
           CropRect rect;
           std::string regionError;
           const std::string* window = nullptr;

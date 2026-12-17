@@ -88,9 +88,8 @@ inline const char* screenshotContentType(ScreenshotFormat format) {
 
 /// Parse format, width, and quality from a screenshot query; absent keys keep their defaults.
 inline bool parseScreenshotOptions(const std::vector<std::pair<std::string, std::string>>& args,
-                                   ScreenshotOptions& options, std::string& error) {
+                                   ScreenshotOptions& options) {
   options = ScreenshotOptions{};
-  error.clear();
   const auto digits = [](const std::string& text, size_t max_digits, int& value) {
     if (text.empty() || text.size() > max_digits) return false;
     int parsed = 0;
@@ -106,49 +105,30 @@ inline bool parseScreenshotOptions(const std::vector<std::pair<std::string, std:
   bool has_quality = false;
   for (const auto& arg : args) {
     if (arg.first == "format") {
-      if (has_format) {
-        error = "duplicate format argument";
-        return false;
-      }
+      if (has_format) return false;
       has_format = true;
       if (arg.second == "png") {
         options.format = ScreenshotFormat::png;
-      } else if (arg.second == "jpeg" || arg.second == "jpg") {
+      } else if (arg.second == "jpeg") {
         options.format = ScreenshotFormat::jpeg;
       } else {
-        error = "format must be png or jpeg";
         return false;
       }
     } else if (arg.first == "width") {
-      if (has_width) {
-        error = "duplicate width argument";
-        return false;
-      }
+      if (has_width) return false;
       has_width = true;
       int value = 0;
-      if (!digits(arg.second, 5, value) || value < 1 || value > max_frame_width) {
-        error = "width must be a positive integer";
-        return false;
-      }
+      if (!digits(arg.second, 5, value) || value < 1 || value > max_frame_width) return false;
       options.max_width = value;
     } else if (arg.first == "quality") {
-      if (has_quality) {
-        error = "duplicate quality argument";
-        return false;
-      }
+      if (has_quality) return false;
       has_quality = true;
       int value = 0;
-      if (!digits(arg.second, 3, value) || value < min_jpeg_quality || value > max_jpeg_quality) {
-        error = "quality must be an integer between 1 and 100";
-        return false;
-      }
+      if (!digits(arg.second, 3, value) || value < min_jpeg_quality || value > max_jpeg_quality) return false;
       options.quality = value;
     }
   }
-  if (has_quality && options.format != ScreenshotFormat::jpeg) {
-    error = "quality is only supported for jpeg";
-    return false;
-  }
+  if (has_quality && options.format != ScreenshotFormat::jpeg) return false;
   return true;
 }
 
