@@ -172,6 +172,10 @@ class StreamHub {
 
   /** Requests an IDR on the shared encoder without restarting the capture session. */
   void requestKeyframe();
+  /// Installs the callback that receives metadata-only damage events while damage observation is active.
+  void setDamageSink(DamageCallback sink);
+  /// Enables or disables metadata-only damage observation on the shared capture worker.
+  void setDamageObserved(bool enabled);
   void notifyClipboard();
 
   /** Pops the next cursor or video packet ready to write for sub; returns false if nothing is queued. */

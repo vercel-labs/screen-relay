@@ -199,6 +199,11 @@ class X11CaptureSource final : public CaptureSource {
     out = rects;
     return true;
   }
+  DamageReport consumeDamage() override {
+    collectDamage();
+    if (!rects_valid || rects.empty()) return {DamageKind::none, {}};
+    return {DamageKind::rects, rects};
+  }
   void collectDamage() {
     XDamageSubtract(display, damage, None, parts);
     rects.clear(); rects_valid = false;

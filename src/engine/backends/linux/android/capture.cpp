@@ -276,6 +276,17 @@ class AndroidCaptureSource final : public CaptureSource {
     return false;
   }
 
+  DamageReport consumeDamage() override {
+    std::lock_guard<std::mutex> lock(mtx_);
+    const bool settled = pending_settle_ && cur_buf_ && (!has_frame_ || nowMs() - last_present_ms_ >= 35);
+    if (settled) {
+      published_seq_ = cur_seq_;
+      pending_settle_ = false;
+    }
+    frame_dirty_ = false;
+    return {DamageKind::full, {}};
+  }
+
   FrameView capture() override {
     const size_t total = static_cast<size_t>(width_) * static_cast<size_t>(height_);
     std::unique_lock<std::mutex> lock(mtx_);

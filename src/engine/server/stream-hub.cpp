@@ -706,6 +706,14 @@ void StreamHub::requestKeyframe() {
   capture_.requestKeyframe();
 }
 
+void StreamHub::setDamageSink(DamageCallback sink) {
+  capture_.setDamageCallback(std::move(sink));
+}
+
+void StreamHub::setDamageObserved(bool enabled) {
+  capture_.setDamageObserver(enabled);
+}
+
 bool StreamHub::popOutbound(const std::shared_ptr<Subscriber>& sub, std::optional<ViewerPacket>& packet,
                             std::optional<CursorImage>& cursor, bool& failed, bool& more_pending) {
   packet.reset();

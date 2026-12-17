@@ -196,6 +196,18 @@ class WindowsCapture final : public CaptureSource {
     ResetEvent(ready);
     return pendingFull || !pending.empty();
   }
+  DamageReport consumeDamage() override {
+    std::lock_guard<std::mutex> lock(mutex);
+    if (!pendingFull && pending.empty()) return {DamageKind::none, {}};
+    if (pendingFull) {
+      pendingFull = false;
+      pending.clear();
+      return {DamageKind::full, {}};
+    }
+    DamageReport report{DamageKind::rects, std::move(pending)};
+    pending.clear();
+    return report;
+  }
   FrameView capture() override { return captureChanged(true); }
   FrameView captureChanged(bool full) override {
     std::vector<DamageRect> rects;
