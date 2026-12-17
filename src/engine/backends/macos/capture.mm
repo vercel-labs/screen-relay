@@ -646,8 +646,7 @@ class MacCapture final : public CaptureSource {
     rects.swap(pending);
     pendingFull = false;
     last = lastFull ? std::vector<DamageRect>{} : rects;
-    if (!full) last_capture_damage = {};
-    else if (had_full) last_capture_damage = {DamageKind::full, {}};
+    if (had_full) last_capture_damage = {DamageKind::full, {}};
     else if (!rects.empty()) last_capture_damage = {DamageKind::rects, rects};
     else last_capture_damage = {DamageKind::none, {}};
   }

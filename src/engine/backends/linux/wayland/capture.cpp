@@ -126,10 +126,11 @@ class WaylandCaptureSource final : public CaptureSource {
   std::array<std::unique_ptr<Buffer>, 3> buffers;
   std::unique_ptr<Frame> frame;
   std::vector<DamageRect> damage;
+  DamageReport last_capture_damage;
   const int width, height;
   int current = -1;
   unsigned failures = 0;
-  bool observing = false, streaming = false;
+  bool streaming = false;
 
   void request(int target, bool damageCopy) {
     auto next = std::make_unique<Frame>();
@@ -268,17 +269,27 @@ class WaylandCaptureSource final : public CaptureSource {
   bool cursorSupported() const override { return false; }
   bool drainDamage() override { return dispatch(0); }
 
+  static DamageReport reportFrom(std::vector<DamageRect> rects, int width, int height) {
+    if (rects.empty()) return {DamageKind::none, {}};
+    if (rects.size() == 1 && rects[0].x == 0 && rects[0].y == 0 &&
+        rects[0].width == width && rects[0].height == height) {
+      return {DamageKind::full, {}};
+    }
+    return {DamageKind::rects, std::move(rects)};
+  }
+
   void setDamageObserve(bool enabled) override {
-    observing = enabled;
     if (enabled) {
-      if (!frame) {
-        if (current < 0) {
-          captureBlocking(0);
-          current = 0;
-        }
-        request(1 - current, true);
+      if (frame) {
+        frame.reset();
         flush();
       }
+      damage.clear();
+      last_capture_damage = {};
+      captureBlocking(0);
+      current = 0;
+      request(1, true);
+      flush();
     } else if (!streaming) {
       if (frame) {
         frame.reset();
@@ -286,21 +297,20 @@ class WaylandCaptureSource final : public CaptureSource {
       }
       current = -1;
       damage.clear();
+      last_capture_damage = {};
     }
   }
 
   DamageReport consumeDamage() override {
-    if (damage.empty()) return {DamageKind::none, {}};
-    if (damage.size() == 1 && damage[0].x == 0 && damage[0].y == 0 &&
-        damage[0].width == width && damage[0].height == height) {
-      damage.clear();
-      return {DamageKind::full, {}};
-    }
-    DamageReport report{DamageKind::rects, std::move(damage)};
+    DamageReport report = reportFrom(std::move(damage), width, height);
     damage.clear();
     return report;
   }
-  DamageReport captureDamage() override { return consumeDamage(); }
+  DamageReport captureDamage() override {
+    DamageReport report = std::move(last_capture_damage);
+    last_capture_damage = {};
+    return report;
+  }
 
   FrameView capture() override {
     captureBlocking(2);
@@ -322,6 +332,7 @@ class WaylandCaptureSource final : public CaptureSource {
       request(1 - current, true);
       flush();
     }
+    last_capture_damage = reportFrom(damage, width, height);
     return buffers[current]->view();
   }
 

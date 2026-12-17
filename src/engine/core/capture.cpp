@@ -347,7 +347,7 @@ struct CaptureEncoder::Impl {
       }
       ready.notify_all();
 
-      bool source_dirty = false, video_dirty = true, force_idr = true;
+      bool source_dirty = false, video_dirty = true, force_idr = true, pending_cursor_refresh = false;
       uint64_t seen_revision = 0;
       uint64_t seen_observe_gen = 0;
       uint64_t next_tag = 0;
@@ -589,7 +589,7 @@ struct CaptureEncoder::Impl {
 
         uint32_t gen = 0;
         uint64_t rev = 0, rate = 0;
-        bool admitted = false, cursor_active = false, queue_empty = false, refresh_cursor = false;
+        bool admitted = false, cursor_active = false, queue_empty = false;
         unsigned inflight_pipeline = unsigned(pending_jobs.size());
         const unsigned max_pipeline = p->controller.active().maxInflight();
 
@@ -603,14 +603,14 @@ struct CaptureEncoder::Impl {
             video_dirty = true;
             force_idr = true;
             reset_refinement();
-            refresh_cursor = true;
+            pending_cursor_refresh = true;
             flush_for_revision = true;
           } else if (keyframe_requested) {
             keyframe_requested = false;
             video_dirty = true;
             force_idr = true;
             reset_refinement();
-            refresh_cursor = true;
+            pending_cursor_refresh = true;
           }
         }
         if (flush_for_revision) {
@@ -656,16 +656,14 @@ struct CaptureEncoder::Impl {
               force_idr = true;
             }
             emit_ready(observe_gen, observe_token, width, height);
-            if (source->drainDamage()) {
-              source_dirty = true;
-              video_dirty = true;
-            }
             continue;
           }
         }
 
         bool cursor_published = false;
         if (cursor_active) {
+          const bool refresh_cursor = pending_cursor_refresh;
+          pending_cursor_refresh = false;
           if (auto cursor = source->cursor(refresh_cursor)) {
             publish_cursor(gen, std::move(*cursor));
             cursor_published = true;
@@ -688,17 +686,12 @@ struct CaptureEncoder::Impl {
               force_idr = true;
             }
           }
-          if (source->drainDamage()) {
-            source_dirty = true;
-            video_dirty = true;
-          }
           continue;
         }
 
         if (admitted && (video_dirty || (refinement_pending && queue_empty)) && now >= retry_after &&
             refinement_ready && bucket.ready(now_ns)) {
           bool refinement = !video_dirty;
-          const bool had_source_damage = !refinement && source_dirty;
           const bool captured_frame = !refinement;
           video_dirty = false;
           if (!refinement) source_dirty = false;
@@ -723,6 +716,7 @@ struct CaptureEncoder::Impl {
                   ? source->captureNative(submit_idr)
                   : source->captureChanged(submit_idr);
               captured = Clock::now();
+              if (observing) frame_damage = source->captureDamage();
               if (input_fmt == EncoderInput::native_handle && view.native_handle != nullptr) {
                 native_guard.handle = view.native_handle;
               }
@@ -733,13 +727,6 @@ struct CaptureEncoder::Impl {
                         "invalid native capture frame");
                 native_handle = view.native_handle;
                 rects = {{view.x, view.y, view.width, view.height}};
-                if (observing && !submit_idr && had_source_damage) {
-                  if (source->changedRects(frame_damage.rects)) {
-                    frame_damage.kind = DamageKind::rects;
-                  } else {
-                    frame_damage = {DamageKind::full, {}};
-                  }
-                }
               } else {
                 require(view.data && view.width > 0 && view.height > 0 &&
                         view.x >= 0 && view.x <= width && view.y >= 0 && view.y <= height &&
@@ -758,9 +745,6 @@ struct CaptureEncoder::Impl {
                   require(p->convertFull(view, planes, rgb_planes), "RGB conversion failed");
                 } else {
                   had_rects = source->changedRects(rects);
-                  if (observing && had_source_damage) {
-                    frame_damage = had_rects ? DamageReport{DamageKind::rects, rects} : DamageReport{DamageKind::full, {}};
-                  }
                   if (!had_rects) rects = {{view.x, view.y, view.width, view.height}};
                   changed = p->convertDamage(view, rects, planes, rgb_planes);
                 }
@@ -783,9 +767,6 @@ struct CaptureEncoder::Impl {
                     continue;
                   }
                 }
-              }
-              if (observing && submit_idr) {
-                frame_damage = source->captureDamage();
               }
               converted = Clock::now();
             }
@@ -988,7 +969,9 @@ void CaptureEncoder::setDamageCallback(DamageCallback on_damage) {
   i.on_damage = std::move(on_damage);
   {
     std::lock_guard<std::mutex> lock(i.mutex);
+    const bool had_sink = i.has_damage_sink;
     i.has_damage_sink = bool(i.on_damage);
+    if (i.damage_observing && had_sink != i.has_damage_sink) ++i.damage_observe_gen;
     i.wake();
   }
 }

@@ -152,24 +152,22 @@ class FakeSource final : public relay::CaptureSource {
     {
       std::lock_guard<std::mutex> lock(state_->damage_mutex);
       state_->last_capture_damage = {};
-      if (full) {
-        bool pending_full = false;
-        for (const auto& report : state_->damage_reports) {
-          if (report.kind == relay::DamageKind::full) {
-            pending_full = true;
-            break;
-          }
+      bool pending_full = false;
+      for (const auto& report : state_->damage_reports) {
+        if (report.kind == relay::DamageKind::full) {
+          pending_full = true;
+          break;
         }
-        if (pending_full) {
-          state_->last_capture_damage = {relay::DamageKind::full, {}};
-        } else if (!state_->changed_rects.empty()) {
-          state_->last_capture_damage = {relay::DamageKind::rects, state_->changed_rects};
-        } else {
-          for (const auto& report : state_->damage_reports) {
-            if (report.kind == relay::DamageKind::rects && !report.rects.empty()) {
-              state_->last_capture_damage = report;
-              break;
-            }
+      }
+      if (pending_full) {
+        state_->last_capture_damage = {relay::DamageKind::full, {}};
+      } else if (!state_->changed_rects.empty()) {
+        state_->last_capture_damage = {relay::DamageKind::rects, state_->changed_rects};
+      } else {
+        for (const auto& report : state_->damage_reports) {
+          if (report.kind == relay::DamageKind::rects && !report.rects.empty()) {
+            state_->last_capture_damage = report;
+            break;
           }
         }
       }
