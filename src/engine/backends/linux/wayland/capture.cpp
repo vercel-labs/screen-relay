@@ -268,6 +268,27 @@ class WaylandCaptureSource final : public CaptureSource {
   bool cursorSupported() const override { return false; }
   bool drainDamage() override { return dispatch(0); }
 
+  void setDamageObserve(bool enabled) override {
+    if (enabled && current < 0 && !frame) {
+      captureBlocking(0);
+      current = 0;
+      request(1, true);
+      flush();
+    }
+  }
+
+  DamageReport consumeDamage() override {
+    if (damage.empty()) return {DamageKind::none, {}};
+    if (damage.size() == 1 && damage[0].x == 0 && damage[0].y == 0 &&
+        damage[0].width == width && damage[0].height == height) {
+      damage.clear();
+      return {DamageKind::full, {}};
+    }
+    DamageReport report{DamageKind::rects, std::move(damage)};
+    damage.clear();
+    return report;
+  }
+
   FrameView capture() override {
     captureBlocking(2);
     return buffers[2]->view();

@@ -113,6 +113,18 @@ class ScaledCaptureSource final : public CaptureSource {
     return true;
   }
 
+  void setDamageObserve(bool enabled) override { inner_->setDamageObserve(enabled); }
+
+  DamageReport consumeDamage() override {
+    DamageReport report = inner_->consumeDamage();
+    if (report.kind == DamageKind::none) return report;
+    if (state_ == SourceState::shadowed) state_ = SourceState::awaiting_full;
+    if (report.kind == DamageKind::full) return report;
+    std::vector<DamageRect> mapped = mapToStream(report.rects);
+    if (mapped.empty()) return {DamageKind::none, {}};
+    return {DamageKind::rects, std::move(mapped)};
+  }
+
  private:
   /** Source pixels the scaler reads: none yet (next capture must be full), full views direct from the source, or a full-resolution shadow kept current from partial views. */
   enum class SourceState : uint8_t { awaiting_full, direct, shadowed };

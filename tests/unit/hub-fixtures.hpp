@@ -4,7 +4,9 @@
 #include "server/stream-hub.hpp"
 #include <atomic>
 #include <chrono>
+#include <deque>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <thread>
 #include <utility>
@@ -15,8 +17,21 @@ namespace hub_test {
 struct FakeSourceState {
   relay::Wake wake;
   std::atomic<unsigned> captures{0};
+  std::atomic<unsigned> consume_damage_calls{0};
+  std::atomic<bool> damage_observe_enabled{false};
   std::atomic<uint8_t> shade{64};
+  std::mutex damage_mutex;
+  std::deque<relay::DamageReport> damage_reports;
+  std::vector<relay::DamageRect> changed_rects;
   void damage() { wake.signal(); }
+  void pushDamage(relay::DamageKind kind, std::vector<relay::DamageRect> rects = {}) {
+    std::lock_guard<std::mutex> lock(damage_mutex);
+    damage_reports.push_back({kind, std::move(rects)});
+  }
+  void setChangedRects(std::vector<relay::DamageRect> rects) {
+    std::lock_guard<std::mutex> lock(damage_mutex);
+    changed_rects = std::move(rects);
+  }
 };
 
 class FakeSource final : public relay::CaptureSource {
@@ -30,6 +45,21 @@ class FakeSource final : public relay::CaptureSource {
   std::optional<relay::CursorImage> cursor(bool force) override {
     if (!force) return std::nullopt;
     return relay::CursorImage{1, 1, 0, 0, {0x12, 0x34, 0x56, 0xff}};
+  }
+  bool changedRects(std::vector<relay::DamageRect>& rects) override {
+    std::lock_guard<std::mutex> lock(state_->damage_mutex);
+    if (state_->changed_rects.empty()) return false;
+    rects = state_->changed_rects;
+    return true;
+  }
+  void setDamageObserve(bool enabled) override { state_->damage_observe_enabled = enabled; }
+  relay::DamageReport consumeDamage() override {
+    ++state_->consume_damage_calls;
+    std::lock_guard<std::mutex> lock(state_->damage_mutex);
+    if (state_->damage_reports.empty()) return {relay::DamageKind::none, {}};
+    relay::DamageReport report = std::move(state_->damage_reports.front());
+    state_->damage_reports.pop_front();
+    return report;
   }
   relay::FrameView capture() override {
     ++state_->captures;
