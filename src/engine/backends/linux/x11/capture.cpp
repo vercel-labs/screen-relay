@@ -200,7 +200,10 @@ class X11CaptureSource final : public CaptureSource {
     return true;
   }
   DamageReport consumeDamage() override {
-    if (resized) return {DamageKind::none, {}};
+    if (resized) {
+      pending_damage = true;
+      return {DamageKind::none, {}};
+    }
     collectDamage();
     if (!rects_valid || rects.empty()) return {DamageKind::none, {}};
     rects_valid = false;
