@@ -533,7 +533,7 @@ struct CaptureEncoder::Impl {
         if (!on_damage_ready) return;
         {
           std::lock_guard<std::mutex> lock(mutex);
-          if (!damage_observing || damage_observe_gen != ready_gen) return;
+          if (!damage_observing || !has_damage_sink || damage_observe_gen != ready_gen) return;
         }
         try {
           on_damage_ready(ready_token, w, h);
@@ -642,8 +642,10 @@ struct CaptureEncoder::Impl {
                      sequence < std::numeric_limits<uint32_t>::max();
         }
         if (observing != source_observing || (observing && observe_gen != seen_observe_gen)) {
+          const bool rearming = source_observing && observing;
           source_observing = observing;
           seen_observe_gen = observe_gen;
+          if (rearming) source->setDamageObserve(false);
           source->setDamageObserve(source_observing);
           if (source_observing) {
             const bool had_pending = source_dirty || source->drainDamage();
@@ -657,8 +659,8 @@ struct CaptureEncoder::Impl {
             if (source->drainDamage()) {
               source_dirty = true;
               video_dirty = true;
-              continue;
             }
+            continue;
           }
         }
 
@@ -689,8 +691,8 @@ struct CaptureEncoder::Impl {
           if (source->drainDamage()) {
             source_dirty = true;
             video_dirty = true;
-            continue;
           }
+          continue;
         }
 
         if (admitted && (video_dirty || (refinement_pending && queue_empty)) && now >= retry_after &&
@@ -756,6 +758,9 @@ struct CaptureEncoder::Impl {
                   require(p->convertFull(view, planes, rgb_planes), "RGB conversion failed");
                 } else {
                   had_rects = source->changedRects(rects);
+                  if (observing && had_source_damage) {
+                    frame_damage = had_rects ? DamageReport{DamageKind::rects, rects} : DamageReport{DamageKind::full, {}};
+                  }
                   if (!had_rects) rects = {{view.x, view.y, view.width, view.height}};
                   changed = p->convertDamage(view, rects, planes, rgb_planes);
                 }
@@ -772,14 +777,10 @@ struct CaptureEncoder::Impl {
                     }
                     consecutive_capture_failures = 0;
                     bucket.spend(int64_t(ns(converted.time_since_epoch())));
+                    if (observing && frame_damage.kind != DamageKind::none) {
+                      emit_damage(observe_gen, std::move(frame_damage));
+                    }
                     continue;
-                  }
-                }
-                if (observing && !submit_idr && had_source_damage) {
-                  if (had_rects) {
-                    frame_damage = {DamageKind::rects, rects};
-                  } else {
-                    frame_damage = {DamageKind::full, {}};
                   }
                 }
               }
@@ -810,7 +811,7 @@ struct CaptureEncoder::Impl {
               if (decision.action == EncoderAction::fatal) {
                 throw std::runtime_error("encoder submit failed: " + decision.message);
               }
-              if (observing && !refinement && frame_damage.kind != DamageKind::none) {
+              if (observing && frame_damage.kind != DamageKind::none) {
                 emit_damage(observe_gen, std::move(frame_damage));
               }
               std::vector<EncodeResult> discarded;
@@ -832,7 +833,7 @@ struct CaptureEncoder::Impl {
             force_idr = false;
             bucket.spend(int64_t(ns(Clock::now().time_since_epoch())));
             drain_results(false);
-            if (observing && !refinement && frame_damage.kind != DamageKind::none) {
+            if (observing && frame_damage.kind != DamageKind::none) {
               emit_damage(observe_gen, std::move(frame_damage));
             }
           } catch (const std::exception& error) {

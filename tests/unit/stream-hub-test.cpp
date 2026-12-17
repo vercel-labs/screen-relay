@@ -22,8 +22,17 @@ using namespace std::chrono_literals;
 /** Mutable state shared by every ResizingSource the capture worker builds, so a rebind reports new dimensions. */
 struct ResizeState {
   relay::Wake wake;
+  mutable std::mutex mutex;
   std::pair<int, int> dimensions{640, 360};
   std::atomic<relay::SourceChange> pending{relay::SourceChange::none};
+  std::pair<int, int> size() const {
+    std::lock_guard<std::mutex> lock(mutex);
+    return dimensions;
+  }
+  void setSize(int width, int height) {
+    std::lock_guard<std::mutex> lock(mutex);
+    dimensions = {width, height};
+  }
   void damage() { wake.signal(); }
 };
 
@@ -32,21 +41,24 @@ class ResizingSource final : public relay::CaptureSource {
  public:
   explicit ResizingSource(std::shared_ptr<ResizeState> state) : state_(std::move(state)) { resetPixels(); }
   relay::WaitHandle fd() const override { return state_->wake.handle(); }
-  std::pair<int, int> dimensions() const override { return state_->dimensions; }
+  std::pair<int, int> dimensions() const override { return state_->size(); }
   bool drainDamage() override { return state_->wake.consume(); }
   relay::PixelFormat pixelFormat() const override { return relay::PixelFormat::BGRA; }
   relay::SourceChange pollChange() override {
     return state_->pending.exchange(relay::SourceChange::none);
   }
   relay::FrameView capture() override {
-    const int width = state_->dimensions.first, height = state_->dimensions.second;
-    if (pixels_.size() != size_t(width) * size_t(height) * 4) resetPixels();
+    const auto [width, height] = state_->size();
+    if (pixels_.size() != size_t(width) * size_t(height) * 4) resetPixels(width, height);
     return {pixels_.data(), width * 4, width, height, relay::PixelFormat::BGRA};
   }
 
  private:
   void resetPixels() {
-    const int width = state_->dimensions.first, height = state_->dimensions.second;
+    const auto [width, height] = state_->size();
+    resetPixels(width, height);
+  }
+  void resetPixels(int width, int height) {
     pixels_.assign(size_t(width) * size_t(height) * 4, 0x40);
     for (size_t i = 3; i < pixels_.size(); i += 4) pixels_[i] = 255;
   }
@@ -761,7 +773,7 @@ int main() {
     require(resize_hub.markSent(viewer, first.sequence, nowUs()), "markSent resize first frame failed");
     require(resize_hub.acknowledge(viewer, old_generation, first.sequence, nowUs(), 0), "ack resize first frame failed");
 
-    resize_state->dimensions = {960, 540};
+    resize_state->setSize(960, 540);
     resize_state->pending.store(SourceChange::rebind);
     resize_state->damage();
 
@@ -1283,7 +1295,7 @@ int main() {
             "paused observation did not enable source damage observation");
 
     const unsigned paused_captures_before = pause_src->captures.load();
-    const uint64_t paused_encoded_before = pause_hub.stats().captures;
+    const uint64_t paused_encoded_before = pause_hub.stats().encoded;
     pause_src->pushDamage(DamageKind::rects, {{12, 16, 24, 32}});
     pause_src->damage();
     require(watch.waitEvents(1), "paused observer did not receive damage event");
@@ -1297,7 +1309,7 @@ int main() {
     std::this_thread::sleep_for(50ms);
     require(pause_src->captures.load() == paused_captures_before,
             "paused viewer captured a frame for damage metadata");
-    require(pause_hub.stats().captures == paused_encoded_before,
+    require(pause_hub.stats().encoded == paused_encoded_before,
             "paused viewer encoded a frame for damage metadata");
 
     pause_hub.updateFlow(pause_viewer, nowUs(), std::nullopt, paused_window, paused_deadline, paused_lowat);
@@ -1335,7 +1347,7 @@ int main() {
             "backpressure observation did not enable source damage observation");
 
     const unsigned back_captures_before = back_src->captures.load();
-    const uint64_t back_encoded_before = back_hub.stats().captures;
+    const uint64_t back_encoded_before = back_hub.stats().encoded;
     back_src->pushDamage(DamageKind::rects, {{18, 22, 40, 44}});
     back_src->damage();
     require(watch.waitEvents(1, 1000ms), "backpressured observer stalled on video acknowledgement");
@@ -1348,7 +1360,7 @@ int main() {
     }
     require(back_src->captures.load() == back_captures_before,
             "backpressured viewer captured a frame while awaiting ACK");
-    require(back_hub.stats().captures == back_encoded_before,
+    require(back_hub.stats().encoded == back_encoded_before,
             "backpressured viewer encoded a frame while awaiting ACK");
 
     require(back_hub.markSent(back_viewer, back_first.sequence, nowUs()),
@@ -1579,7 +1591,7 @@ int main() {
               "resize ordering observation did not arm");
     }
 
-    resize_state->dimensions = {960, 540};
+    resize_state->setSize(960, 540);
     resize_state->pending.store(SourceChange::rebind);
     resize_state->damage();
     {

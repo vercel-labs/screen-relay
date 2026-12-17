@@ -180,9 +180,8 @@ class WaylandCaptureSource final : public CaptureSource {
       const int target = frame->target;
       const bool damageCopy = frame->damageCopy;
       frame.reset();
-      if (!damageCopy) throw std::runtime_error("Wayland screencopy failed");
       if (++failures >= 3) throw std::runtime_error("Wayland screencopy failed three consecutive times");
-      if (observing || streaming) request(target, true);
+      request(target, damageCopy);
       return false;
     }
     if (frame->ready) {
@@ -197,7 +196,7 @@ class WaylandCaptureSource final : public CaptureSource {
         current = target;
       }
       frame.reset();
-      if (damageCopy && (observing || streaming)) request(1 - target, true);
+      if (damageCopy) request(1 - target, true);
       return damageCopy;
     }
     if (frame->bufferDone && !frame->copied) copy();
