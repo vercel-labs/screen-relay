@@ -16,6 +16,8 @@ namespace relay {
 inline constexpr int default_jpeg_quality = 75;
 inline constexpr int min_jpeg_quality = 1;
 inline constexpr int max_jpeg_quality = 100;
+/// Largest image dimension this encoder accepts, matching libjpeg-turbo's limit.
+inline constexpr int max_jpeg_dimension = 65500;
 
 /// Outcome of encoding a frame into a bounded baseline JPEG.
 enum class JpegEncodeState : uint8_t {
@@ -23,16 +25,6 @@ enum class JpegEncodeState : uint8_t {
   encoded_scaled,
   failed,
 };
-
-/// Return a stable label for a JPEG encode state.
-inline const char* jpegEncodeStateName(JpegEncodeState state) {
-  switch (state) {
-    case JpegEncodeState::encoded: return "encoded";
-    case JpegEncodeState::encoded_scaled: return "encoded_scaled";
-    case JpegEncodeState::failed: return "failed";
-  }
-  return "failed";
-}
 
 /// Encoded JPEG bytes, final pixel dimensions, and failure details if any.
 struct JpegEncodeResult {
@@ -267,88 +259,49 @@ inline std::array<float, 64> buildInvQuant(const std::array<uint8_t, 64>& quant)
   return inv;
 }
 
+inline void fdct1d(float* d, size_t stride) {
+  float tmp0 = d[0] + d[7 * stride];
+  float tmp7 = d[0] - d[7 * stride];
+  float tmp1 = d[stride] + d[6 * stride];
+  float tmp6 = d[stride] - d[6 * stride];
+  float tmp2 = d[2 * stride] + d[5 * stride];
+  float tmp5 = d[2 * stride] - d[5 * stride];
+  float tmp3 = d[3 * stride] + d[4 * stride];
+  float tmp4 = d[3 * stride] - d[4 * stride];
+
+  float tmp10 = tmp0 + tmp3;
+  float tmp13 = tmp0 - tmp3;
+  float tmp11 = tmp1 + tmp2;
+  float tmp12 = tmp1 - tmp2;
+
+  d[0] = tmp10 + tmp11;
+  d[4 * stride] = tmp10 - tmp11;
+
+  float z1 = (tmp12 + tmp13) * 0.707106781f;
+  d[2 * stride] = tmp13 + z1;
+  d[6 * stride] = tmp13 - z1;
+
+  tmp10 = tmp4 + tmp5;
+  tmp11 = tmp5 + tmp6;
+  tmp12 = tmp6 + tmp7;
+
+  float z5 = (tmp10 - tmp12) * 0.382683433f;
+  float z2 = 0.541196100f * tmp10 + z5;
+  float z4 = 1.306562965f * tmp12 + z5;
+  float z3 = tmp11 * 0.707106781f;
+
+  float z11 = tmp7 + z3;
+  float z13 = tmp7 - z3;
+
+  d[5 * stride] = z13 + z2;
+  d[3 * stride] = z13 - z2;
+  d[stride] = z11 + z4;
+  d[7 * stride] = z11 - z4;
+}
+
 inline void fdct8x8(std::array<float, 64>& block) {
-  for (size_t row = 0; row < 8; row++) {
-    float* d = block.data() + row * 8;
-    float tmp0 = d[0] + d[7];
-    float tmp7 = d[0] - d[7];
-    float tmp1 = d[1] + d[6];
-    float tmp6 = d[1] - d[6];
-    float tmp2 = d[2] + d[5];
-    float tmp5 = d[2] - d[5];
-    float tmp3 = d[3] + d[4];
-    float tmp4 = d[3] - d[4];
-
-    float tmp10 = tmp0 + tmp3;
-    float tmp13 = tmp0 - tmp3;
-    float tmp11 = tmp1 + tmp2;
-    float tmp12 = tmp1 - tmp2;
-
-    d[0] = tmp10 + tmp11;
-    d[4] = tmp10 - tmp11;
-
-    float z1 = (tmp12 + tmp13) * 0.707106781f;
-    d[2] = tmp13 + z1;
-    d[6] = tmp13 - z1;
-
-    tmp10 = tmp4 + tmp5;
-    tmp11 = tmp5 + tmp6;
-    tmp12 = tmp6 + tmp7;
-
-    float z5 = (tmp10 - tmp12) * 0.382683433f;
-    float z2 = 0.541196100f * tmp10 + z5;
-    float z4 = 1.306562965f * tmp12 + z5;
-    float z3 = tmp11 * 0.707106781f;
-
-    float z11 = tmp7 + z3;
-    float z13 = tmp7 - z3;
-
-    d[5] = z13 + z2;
-    d[3] = z13 - z2;
-    d[1] = z11 + z4;
-    d[7] = z11 - z4;
-  }
-
-  for (size_t col = 0; col < 8; col++) {
-    float* d = block.data() + col;
-    float tmp0 = d[0] + d[56];
-    float tmp7 = d[0] - d[56];
-    float tmp1 = d[8] + d[48];
-    float tmp6 = d[8] - d[48];
-    float tmp2 = d[16] + d[40];
-    float tmp5 = d[16] - d[40];
-    float tmp3 = d[24] + d[32];
-    float tmp4 = d[24] - d[32];
-
-    float tmp10 = tmp0 + tmp3;
-    float tmp13 = tmp0 - tmp3;
-    float tmp11 = tmp1 + tmp2;
-    float tmp12 = tmp1 - tmp2;
-
-    d[0] = tmp10 + tmp11;
-    d[32] = tmp10 - tmp11;
-
-    float z1 = (tmp12 + tmp13) * 0.707106781f;
-    d[16] = tmp13 + z1;
-    d[48] = tmp13 - z1;
-
-    tmp10 = tmp4 + tmp5;
-    tmp11 = tmp5 + tmp6;
-    tmp12 = tmp6 + tmp7;
-
-    float z5 = (tmp10 - tmp12) * 0.382683433f;
-    float z2 = 0.541196100f * tmp10 + z5;
-    float z4 = 1.306562965f * tmp12 + z5;
-    float z3 = tmp11 * 0.707106781f;
-
-    float z11 = tmp7 + z3;
-    float z13 = tmp7 - z3;
-
-    d[40] = z13 + z2;
-    d[24] = z13 - z2;
-    d[8] = z11 + z4;
-    d[56] = z11 - z4;
-  }
+  for (size_t row = 0; row < 8; row++) fdct1d(block.data() + row * 8, 1);
+  for (size_t col = 0; col < 8; col++) fdct1d(block.data() + col, 8);
 }
 
 inline int bitCategory(int value) {
@@ -436,7 +389,7 @@ inline std::vector<uint8_t> encodeFrameJpeg(const FrameView& view, int quality) 
 
   static constexpr uint8_t app0[] = {
       0xffu, 0xe0u, 0x00u, 0x10u, 'J', 'F', 'I', 'F', 0x00u,
-      0x01u, 0x01u, 0x00u, 0x00u, 0x01u, 0x00u, 0x01u, 0x00u, 0x00u,
+      0x01u, 0x02u, 0x00u, 0x00u, 0x01u, 0x00u, 0x01u, 0x00u, 0x00u,
   };
   out.insert(out.end(), std::begin(app0), std::end(app0));
 
@@ -555,7 +508,8 @@ inline JpegEncodeResult encodeBoundedJpeg(const FrameView& view,
                                           size_t max_bytes = 8u * 1024u * 1024u) {
   JpegEncodeResult result;
   if (!view.data || view.x != 0 || view.y != 0 || view.width <= 0 || view.height <= 0 ||
-      view.width > 65535 || view.height > 65535 || view.stride < view.width * 4 ||
+      view.width > max_jpeg_dimension || view.height > max_jpeg_dimension ||
+      view.stride < view.width * 4 ||
       (view.format != PixelFormat::BGRA && view.format != PixelFormat::ARGB) || max_bytes < 1024u) {
     result.error = "unsupported screenshot frame";
     return result;
@@ -574,32 +528,23 @@ inline JpegEncodeResult encodeBoundedJpeg(const FrameView& view,
     return result;
   }
 
-  const int min_w = std::min(view.width, min_frame_width);
-  const int min_h = std::min(view.height, min_frame_height);
-  int dst_w = view.width;
-  int dst_h = view.height;
-  size_t last_size = jpeg.size();
+  int cur_w = view.width;
+  int cur_h = view.height;
 
-  for (int attempt = 0; attempt < 4 && (dst_w > min_w || dst_h > min_h); attempt++) {
-    double ratio =
-        std::sqrt((static_cast<double>(max_bytes) * 0.85) / static_cast<double>(last_size));
-    ratio = std::clamp(ratio, 0.35, 0.85);
-    int next_w = std::max(min_w, (static_cast<int>(std::floor(dst_w * ratio)) / 2) * 2);
-    int next_h = std::max(min_h, (static_cast<int>(std::floor(dst_h * ratio)) / 2) * 2);
-    if (next_w == dst_w && next_h == dst_h) {
-      next_w = std::max(min_w, dst_w - 2);
-      next_h = std::max(min_h, dst_h - 2);
-    }
-    if (next_w == dst_w && next_h == dst_h) break;
-    dst_w = next_w;
-    dst_h = next_h;
+  for (int attempt = 0; attempt < 4 && (cur_w > 1 || cur_h > 1); attempt++) {
+    double ratio = std::clamp(
+        std::sqrt(static_cast<double>(max_bytes) * 0.85 / static_cast<double>(jpeg.size())), 0.35,
+        0.85);
+    int dst_w = std::max(1, static_cast<int>(std::floor(static_cast<double>(cur_w) * ratio)));
+    int dst_h = std::max(1, static_cast<int>(std::floor(static_cast<double>(cur_h) * ratio)));
 
     std::vector<uint8_t> scaled(static_cast<size_t>(dst_w) * static_cast<size_t>(dst_h) * 4u);
     scaleRgbaFrame(view.data, view.stride, view.width, view.height, scaled.data(), dst_w * 4, dst_w,
                    dst_h);
     FrameView scaled_view{scaled.data(), dst_w * 4, dst_w, dst_h, view.format};
     jpeg = jpeg_detail::encodeFrameJpeg(scaled_view, quality);
-    last_size = jpeg.size();
+    cur_w = dst_w;
+    cur_h = dst_h;
     if (jpeg.size() <= max_bytes) {
       result.state = JpegEncodeState::encoded_scaled;
       result.width = dst_w;

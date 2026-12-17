@@ -52,6 +52,7 @@ JpegInfo parseJpeg(const std::vector<uint8_t>& jpeg) {
     const size_t payload_len = seg_len - 2;
     if (marker == 0xe0) {
       require(payload_len >= 14 && std::memcmp(payload, "JFIF\0", 5) == 0, "invalid APP0 JFIF marker");
+      require(payload[5] == 0x01 && payload[6] == 0x02, "expected APP0 JFIF version 1.02");
       info.app0_jfif = true;
     } else if (marker == 0xdb) {
       require(payload_len >= 65 && (payload_len - 1) % 64 == 0, "invalid DQT segment");
@@ -204,6 +205,38 @@ int main() {
   }
 
   {
+    const std::vector<uint8_t> wide_pixels(size_t(65501) * 4u, 128);
+    const FrameView too_wide{wide_pixels.data(), 65501 * 4, 65501, 1, PixelFormat::BGRA, 0, 0};
+    require(encodeBoundedJpeg(too_wide).state == JpegEncodeState::failed,
+            "width 65501 must fail");
+    const FrameView too_tall{wide_pixels.data(), 4, 1, 65501, PixelFormat::BGRA, 0, 0};
+    require(encodeBoundedJpeg(too_tall).state == JpegEncodeState::failed,
+            "height 65501 must fail");
+    const FrameView max_wide{wide_pixels.data(), 65500 * 4, 65500, 1, PixelFormat::BGRA, 0, 0};
+    const auto res = encodeBoundedJpeg(max_wide);
+    require(res.ok() && res.state == JpegEncodeState::encoded && res.width == 65500 &&
+                res.height == 1,
+            "65500x1 frame should encode");
+    requireJfif(parseJpeg(res.jpeg), 65500, 1);
+  }
+
+  {
+    const int w = 640, h = 360;
+    const std::vector<uint8_t> pixels(size_t(w) * size_t(h) * 4u, 128);
+    const FrameView view{pixels.data(), w * 4, w, h, PixelFormat::BGRA, 0, 0};
+    const size_t max_bytes = 1600;
+    const auto res = encodeBoundedJpeg(view, default_jpeg_quality, max_bytes);
+    require(res.state == JpegEncodeState::encoded_scaled,
+            "flat 16:9 frame should scale to fit budget");
+    require(res.jpeg.size() <= max_bytes, "scaled JPEG exceeded max_bytes");
+    require(res.height < 240, "downscale must not clamp to the old 320x240 floor");
+    const double aspect = double(res.width) / double(res.height);
+    require(aspect > 16.0 / 9.0 - 0.05 && aspect < 16.0 / 9.0 + 0.05,
+            "downscale must preserve 16:9 aspect ratio");
+    requireJfif(parseJpeg(res.jpeg), res.width, res.height);
+  }
+
+  {
     const int w = 1280, h = 720;
     const auto noise = makeNoiseBgra(w, h, 0x9e3779b97f4a7c15ULL);
     const FrameView view{noise.data(), w * 4, w, h, PixelFormat::BGRA, 0, 0};
@@ -213,6 +246,59 @@ int main() {
     require(res.jpeg.size() <= max_bytes, "scaled JPEG exceeded max_bytes");
     require(res.width < w && res.height < h, "scaled JPEG dimensions must shrink");
     requireJfif(parseJpeg(res.jpeg), res.width, res.height);
+  }
+
+  {
+    const int w = 16, h = 16;
+    const int stride = w * 4 + 16;
+    std::vector<uint8_t> pixels(size_t(stride) * size_t(h), 0x7f);
+    for (int y = 0; y < h; ++y) {
+      for (int x = 0; x < w; ++x) {
+        const bool white = (((x / 8) + (y / 8)) & 1) != 0;
+        const uint8_t v = white ? 255 : 0;
+        uint8_t* p = pixels.data() + size_t(y) * size_t(stride) + size_t(x) * 4u;
+        p[0] = v;
+        p[1] = v;
+        p[2] = v;
+        p[3] = 255;
+      }
+    }
+    const FrameView view{pixels.data(), stride, w, h, PixelFormat::BGRA, 0, 0};
+    const auto res = encodeBoundedJpeg(view, 100);
+    require(res.ok() && res.state == JpegEncodeState::encoded && res.width == w && res.height == h,
+            "golden quadrant frame should encode at quality 100");
+    requireJfif(parseJpeg(res.jpeg), w, h);
+
+    size_t sos = res.jpeg.size();
+    for (size_t i = 0; i + 1 < res.jpeg.size(); ++i) {
+      if (res.jpeg[i] == 0xff && res.jpeg[i + 1] == 0xda) {
+        sos = i;
+        break;
+      }
+    }
+    require(sos + 14 < res.jpeg.size() - 2, "golden JPEG missing entropy scan");
+    const size_t scan_begin = sos + 14;
+    const size_t scan_end = res.jpeg.size() - 2;
+    require(scan_end > scan_begin, "golden entropy scan is empty");
+    const std::vector<uint8_t> expected_scan = {
+        0xff, 0x00, 0x3f, 0xfa, 0xff, 0x00, 0x7f,
+        0x8a, 0x2b, 0xfc, 0x01, 0xe8, 0x03,
+    };
+    require(scan_end - scan_begin == expected_scan.size(),
+            "golden entropy scan length mismatch");
+    for (size_t i = 0; i < expected_scan.size(); ++i) {
+      require(res.jpeg[scan_begin + i] == expected_scan[i],
+              "golden entropy scan bytes mismatch");
+    }
+    int stuffed = 0;
+    for (size_t i = scan_begin; i < scan_end; ++i) {
+      if (res.jpeg[i] != 0xff) continue;
+      require(i + 1 < scan_end && res.jpeg[i + 1] == 0x00,
+              "unstuffed 0xFF marker in entropy scan");
+      stuffed++;
+      ++i;
+    }
+    require(stuffed >= 1, "expected byte stuffing in golden entropy scan");
   }
 
   std::puts("jpeg encode checks passed");
