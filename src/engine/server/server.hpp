@@ -33,6 +33,7 @@ struct HttpResponse {
   Target target;
   uint64_t upload_expected, grant_id, rtc_session_id;
   uint64_t damage_subscriber;
+  bool damage_write_waiting;
   bool image_headers, input_reply, input_headers, clip_request, closing, rtc_offer;
   unsigned reply_status, image_status;
   const char* image_type;

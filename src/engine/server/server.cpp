@@ -83,6 +83,9 @@ Server::Server(Config settings)
   hub.setDamageSink([this](DamageEvent event) {
     if (damage.publish(event)) wake->cancel();
   });
+  hub.setDamageReadySink([this](int width, int height) {
+    if (damage.markArmed(width, height)) wake->cancel();
+  });
 }
 
 Server::ViewerSlot* Server::slotFor(lws* wsi) {
@@ -322,6 +325,8 @@ void Server::end() {
   endControl();
   for (auto& slot : viewers) if (slot.viewer) endStream(slot.viewer);
   hub.setDamageObserved(false);
+  hub.setDamageReadySink({});
+  hub.setDamageSink({});
   damage.closeAll();
   damage_clients.clear();
 }
@@ -732,6 +737,7 @@ void closeDamageClient(Server* s, lws* wsi, HttpResponse* response) {
   if (!response || !response->damage_subscriber) return;
   const uint64_t id = response->damage_subscriber;
   response->damage_subscriber = 0;
+  response->damage_write_waiting = false;
   lws_set_timer_usecs(wsi, -1);
   s->damage_clients.erase(std::remove(s->damage_clients.begin(), s->damage_clients.end(), wsi),
                           s->damage_clients.end());
@@ -936,7 +942,7 @@ int serve(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t le
     case LWS_CALLBACK_HTTP: {
       const std::string path(static_cast<const char*>(in), len);
       auto* response = static_cast<HttpResponse*>(user);
-      if (response) { response->input_reply = false; response->input_headers = false; response->clip_request = false; response->reply_status = 0; response->rtc_offer = false; response->rtc_session_id = 0; }
+      if (response) { response->input_reply = false; response->input_headers = false; response->clip_request = false; response->reply_status = 0; response->rtc_offer = false; response->rtc_session_id = 0; response->damage_write_waiting = false; }
       if (path == "/input") {
         if (!response) return -1;
         if (lws_hdr_total_length(wsi, WSI_TOKEN_POST_URI) <= 0) {
@@ -1264,8 +1270,9 @@ int serve(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t le
           response->damage_subscriber = id;
           s->damage_clients.push_back(wsi);
           if (first) s->hub.setDamageObserved(true);
+          response->damage_write_waiting = true;
           lws_set_timer_usecs(wsi, DamageStream::keepalive_interval_us);
-          lws_callback_on_writable(wsi);
+          if (s->damage.hasPending(id)) lws_callback_on_writable(wsi);
           return 0;
         }
         const std::string backend_name = s->input->name();
@@ -1335,7 +1342,10 @@ int serve(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t le
         }
         std::string payload;
         bool more = false;
-        if (!s->damage.nextPayload(response->damage_subscriber, payload, more)) return 0;
+        if (!s->damage.nextPayload(response->damage_subscriber, payload, more)) {
+          response->damage_write_waiting = false;
+          return 0;
+        }
         std::vector<unsigned char> frame(LWS_PRE + payload.size());
         std::memcpy(frame.data() + LWS_PRE, payload.data(), payload.size());
         if (lws_write(wsi, frame.data() + LWS_PRE, payload.size(), LWS_WRITE_HTTP) != int(payload.size())) {
@@ -1343,6 +1353,7 @@ int serve(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t le
           return -1;
         }
         lws_set_timer_usecs(wsi, DamageStream::keepalive_interval_us);
+        response->damage_write_waiting = more;
         if (more) lws_callback_on_writable(wsi);
         return 0;
       }
@@ -1508,9 +1519,13 @@ int serve(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t le
       }
       if (s->control) lws_callback_on_writable(s->control);
       for (lws* client : s->damage_clients) {
-        const auto* response = static_cast<HttpResponse*>(lws_wsi_user(client));
-        if (response && response->damage_subscriber && s->damage.hasPending(response->damage_subscriber))
-          lws_callback_on_writable(client);
+        auto* response = static_cast<HttpResponse*>(lws_wsi_user(client));
+        if (!response || !response->damage_subscriber || !s->damage.hasPending(response->damage_subscriber)) continue;
+        if (!response->damage_write_waiting) {
+          response->damage_write_waiting = true;
+          lws_set_timer_usecs(client, DamageStream::keepalive_interval_us);
+        }
+        lws_callback_on_writable(client);
       }
 #ifdef RELAY_RTC
       if (s->rtc.offer.stage == Server::RtcOfferStage::gathering && s->rtc.offer.session) {
@@ -1743,9 +1758,15 @@ int serve(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t le
         return 0;
       }
       if (auto* response = static_cast<HttpResponse*>(user); response && response->damage_subscriber) {
-        s->damage.markKeepalive(response->damage_subscriber);
+        if (response->damage_write_waiting) {
+          closeDamageClient(s, wsi, response);
+          return -1;
+        }
+        if (s->damage.markKeepalive(response->damage_subscriber)) {
+          response->damage_write_waiting = true;
+          lws_callback_on_writable(wsi);
+        }
         lws_set_timer_usecs(wsi, DamageStream::keepalive_interval_us);
-        lws_callback_on_writable(wsi);
         return 0;
       }
       return -1;
