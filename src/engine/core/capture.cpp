@@ -568,10 +568,6 @@ struct CaptureEncoder::Impl {
           source->drainDamage();
           (void)source->consumeDamage();
           emit_damage(seen_observe_gen, {DamageKind::full, {}});
-          if (source->drainDamage()) {
-            source_dirty = true;
-            video_dirty = true;
-          }
         }
       };
 

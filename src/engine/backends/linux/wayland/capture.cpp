@@ -290,6 +290,7 @@ class WaylandCaptureSource final : public CaptureSource {
       current = 0;
       request(1, true);
       flush();
+      if (streaming) damage = {{0, 0, width, height}};
     } else if (!streaming) {
       if (frame) {
         frame.reset();
@@ -317,7 +318,7 @@ class WaylandCaptureSource final : public CaptureSource {
     return buffers[2]->view();
   }
 
-  FrameView captureChanged(bool) override {
+  FrameView captureChanged(bool full) override {
     streaming = true;
     if (current < 0) {
       if (frame) {
@@ -333,6 +334,7 @@ class WaylandCaptureSource final : public CaptureSource {
       flush();
     }
     last_capture_damage = reportFrom(damage, width, height);
+    if (full) damage.clear();
     return buffers[current]->view();
   }
 
