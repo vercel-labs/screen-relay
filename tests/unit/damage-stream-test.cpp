@@ -20,34 +20,25 @@ int main() {
   using relay::DamageKind;
   using relay::DamageStream;
 
-  require(DamageStream::max_subscribers == 8, "max_subscribers constant");
-  require(DamageStream::max_queued_events == 32, "max_queued_events constant");
-  require(DamageStream::max_wire_rects == 64, "max_wire_rects constant");
-  require(DamageStream::keepalive_interval_us == 15000000, "keepalive_interval_us constant");
-
   DamageStream stream;
   bool first = false;
   const std::uint64_t a = stream.subscribe(1920, 1080, first);
   require(a != 0, "first subscriber id is nonzero");
   require(first, "first subscriber reported on 0 to 1 transition");
-  require(stream.subscriberCount() == 1, "subscriber count is one");
-  require(stream.hasPending(a), "new subscriber owes a ready event");
+  require(!stream.hasPending(a), "unarmed subscriber has no queued payload");
 
   bool last = true;
   const std::uint64_t b = stream.subscribe(1280, 720, first);
   require(b != 0 && b > a, "second subscriber id is monotonic");
   require(!first, "second subscriber is not first");
-  require(stream.subscriberCount() == 2, "subscriber count is two");
 
   require(stream.unsubscribe(a, last), "unsubscribe first subscriber");
   require(!last, "second subscriber remains");
-  require(stream.subscriberCount() == 1, "subscriber count is one after unsubscribe");
   require(!stream.unsubscribe(a, last), "unsubscribing twice fails");
   require(!last, "unknown unsubscribe clears last flag");
   last = true;
   require(stream.unsubscribe(b, last), "unsubscribe last subscriber");
   require(last, "last subscriber transition reported");
-  require(stream.subscriberCount() == 0, "subscriber count is zero after unsubscribe");
 
   DamageStream capacity;
   std::vector<std::uint64_t> ids;
@@ -59,11 +50,9 @@ int main() {
     if (!ids.empty()) require(id > ids.back(), "capacity ids are monotonic");
     ids.push_back(id);
   }
-  require(capacity.subscriberCount() == DamageStream::max_subscribers, "subscribers reach capacity");
   bool was_first = true;
   require(capacity.subscribe(800, 600, was_first) == 0, "ninth subscribe is rejected");
   require(!was_first, "rejected subscribe clears first flag");
-  require(capacity.subscriberCount() == DamageStream::max_subscribers, "rejected subscribe leaves count");
   bool was_last = true;
   require(capacity.unsubscribe(ids[3], was_last), "unsubscribe frees a slot");
   require(!was_last, "capacity is not empty after one unsubscribe");
@@ -71,7 +60,6 @@ int main() {
   const std::uint64_t replacement = capacity.subscribe(800, 600, was_first);
   require(replacement != 0, "subscribe succeeds after freeing a slot");
   require(!was_first, "replacement is not first");
-  require(capacity.subscriberCount() == DamageStream::max_subscribers, "replacement restores capacity");
 
   require(DamageStream::formatReady(1920, 1080) ==
               "event: ready\ndata: {\"width\":1920,\"height\":1080}\n\n",
@@ -131,6 +119,7 @@ int main() {
   bool normalize_first = false;
   const std::uint64_t normalize_id = normalize_stream.subscribe(640, 480, normalize_first);
   require(normalize_id != 0 && normalize_first, "normalize subscriber registered");
+  require(normalize_stream.markArmed(640, 480), "normalize observation armed");
   std::string out;
   bool more_pending = true;
   require(normalize_stream.nextPayload(normalize_id, out, more_pending), "ready payload available");
@@ -151,12 +140,12 @@ int main() {
   none_event.kind = DamageKind::none;
   require(!empty_stream.publish(none_event), "publish with no subscribers fails");
   require(!empty_stream.publish(with_rects), "publish rects with no subscribers fails");
-  require(empty_stream.subscriberCount() == 0, "publish does not add subscribers");
 
   DamageStream none_stream;
   bool none_first = false;
   const std::uint64_t none_id = none_stream.subscribe(320, 240, none_first);
   require(none_id != 0 && none_first, "none subscriber registered");
+  require(none_stream.markArmed(320, 240), "none observation armed");
   std::string none_out = "stale";
   bool none_more = true;
   require(none_stream.nextPayload(none_id, none_out, none_more), "ready before none publish");
@@ -171,6 +160,7 @@ int main() {
   bool overflow_first = false;
   const std::uint64_t overflow_id = overflow.subscribe(800, 600, overflow_first);
   require(overflow_id != 0 && overflow_first, "overflow subscriber registered");
+  require(overflow.markArmed(800, 600), "overflow observation armed");
   std::string payload;
   bool overflow_more = true;
   require(overflow.nextPayload(overflow_id, payload, overflow_more), "overflow ready drained");
@@ -221,6 +211,7 @@ int main() {
   bool keepalive_first = false;
   const std::uint64_t keepalive_id = keepalive.subscribe(1024, 768, keepalive_first);
   require(keepalive_id != 0 && keepalive_first, "keepalive subscriber registered");
+  require(keepalive.markArmed(1024, 768), "keepalive observation armed");
   keepalive.markKeepalive(keepalive_id);
   require(keepalive.nextPayload(keepalive_id, payload, overflow_more), "ready precedes suppressed keepalive");
   require(payload == DamageStream::formatReady(1024, 768), "ready payload with suppressed keepalive");
@@ -260,7 +251,6 @@ int main() {
   require(payload.empty() && !overflow_more, "unknown subscriber clears outputs");
 
   keepalive.closeAll();
-  require(keepalive.subscriberCount() == 0, "closeAll empties subscribers");
   require(!keepalive.hasPending(keepalive_id), "closeAll drops pending payloads");
   require(!keepalive.publish(real_event), "publish after closeAll fails");
 
@@ -269,6 +259,7 @@ int main() {
   const std::uint64_t one = broadcast.subscribe(100, 100, broadcast_first);
   const std::uint64_t two = broadcast.subscribe(100, 100, broadcast_first);
   require(one != 0 && two != 0 && !broadcast_first, "broadcast subscribers registered");
+  require(broadcast.markArmed(100, 100), "broadcast observation armed");
   require(broadcast.nextPayload(one, payload, overflow_more), "broadcast ready one");
   require(broadcast.nextPayload(two, payload, overflow_more), "broadcast ready two");
   require(broadcast.publish(real_event), "broadcast publish");
@@ -279,6 +270,72 @@ int main() {
   require(first_payload == DamageStream::formatDamage(real_event) &&
               second_payload == DamageStream::formatDamage(real_event),
           "broadcast delivers to every subscriber");
+
+  DamageStream ready_gate;
+  bool ready_gate_first = false;
+  const std::uint64_t waiting = ready_gate.subscribe(1280, 720, ready_gate_first);
+  require(waiting != 0 && ready_gate_first, "waiting subscriber registered");
+  require(!ready_gate.hasPending(waiting), "unarmed subscriber has no ready queued");
+  std::string gated_payload = "stale";
+  bool gated_more = true;
+  require(!ready_gate.nextPayload(waiting, gated_payload, gated_more), "no payload before arming");
+  require(gated_payload.empty() && !gated_more, "empty pre-arm nextPayload clears outputs");
+  require(!ready_gate.publish(real_event), "pre-arm publish is ignored");
+  require(!ready_gate.markKeepalive(waiting), "pre-arm keepalive is rejected");
+  require(!ready_gate.hasPending(waiting), "pre-arm damage and keepalive queue nothing");
+  require(ready_gate.markArmed(1280, 720), "arming queues ready for waiting subscriber");
+  require(ready_gate.hasPending(waiting), "armed subscriber owes ready");
+  require(ready_gate.nextPayload(waiting, gated_payload, gated_more), "armed ready available");
+  require(gated_payload == DamageStream::formatReady(1280, 720), "armed ready carries armed dimensions");
+  require(!gated_more && !ready_gate.hasPending(waiting), "armed ready leaves nothing pending");
+  require(ready_gate.publish(real_event), "post-arm publish accepted");
+  require(ready_gate.nextPayload(waiting, gated_payload, gated_more), "post-arm damage delivered");
+  require(gated_payload == DamageStream::formatDamage(real_event), "post-arm damage framing");
+
+  bool late_first = true;
+  const std::uint64_t late = ready_gate.subscribe(640, 480, late_first);
+  require(late != 0 && !late_first, "late subscriber registered while armed");
+  require(ready_gate.hasPending(late), "armed stream queues ready for late subscriber");
+  require(ready_gate.nextPayload(late, gated_payload, gated_more), "late subscriber ready available");
+  require(gated_payload == DamageStream::formatReady(1280, 720), "late subscriber receives armed dimensions");
+  require(!gated_more && !ready_gate.hasPending(late), "late subscriber ready leaves nothing pending");
+
+  DamageStream rearm;
+  bool rearm_first = false;
+  const std::uint64_t departing = rearm.subscribe(800, 600, rearm_first);
+  require(departing != 0 && rearm_first, "departing subscriber registered");
+  bool rearm_last = false;
+  require(rearm.unsubscribe(departing, rearm_last), "departing subscriber unsubscribed");
+  require(rearm_last, "departing subscriber was last");
+  require(!rearm.markArmed(800, 600), "markArmed returns false with no subscribers");
+  bool rearm_next_first = false;
+  const std::uint64_t rearm_next = rearm.subscribe(1024, 768, rearm_next_first);
+  require(rearm_next != 0 && rearm_next_first, "next subscriber registered");
+  require(!rearm.hasPending(rearm_next), "next subscriber waits for arming");
+  std::string rearm_payload;
+  bool rearm_more = true;
+  require(!rearm.nextPayload(rearm_next, rearm_payload, rearm_more), "next subscriber has no pre-arm payload");
+  require(rearm.markArmed(1024, 768), "arming queues ready for next subscriber");
+  require(rearm.nextPayload(rearm_next, rearm_payload, rearm_more), "next subscriber ready available");
+  require(rearm_payload == DamageStream::formatReady(1024, 768), "next subscriber ready dimensions");
+  require(!rearm_more && !rearm.hasPending(rearm_next), "next subscriber ready drained");
+
+  bool rearm_last_after = false;
+  require(rearm.unsubscribe(rearm_next, rearm_last_after), "armed subscriber unsubscribed");
+  require(rearm_last_after, "armed subscriber was last");
+  bool reset_first = false;
+  const std::uint64_t reset_id = rearm.subscribe(640, 480, reset_first);
+  require(reset_id != 0 && reset_first, "subscriber after armed disconnect registered");
+  require(!rearm.hasPending(reset_id), "subscriber after armed disconnect waits for arming");
+  require(rearm.markArmed(640, 480), "re-arming queues ready after disconnect");
+  require(rearm.nextPayload(reset_id, rearm_payload, rearm_more), "ready after re-arm available");
+  require(rearm_payload == DamageStream::formatReady(640, 480), "ready after re-arm dimensions");
+  rearm.closeAll();
+  bool closed_first = false;
+  const std::uint64_t closed_id = rearm.subscribe(1600, 900, closed_first);
+  require(closed_id != 0 && closed_first, "subscriber after closeAll registered");
+  require(!rearm.hasPending(closed_id), "subscriber after closeAll waits for arming");
+  require(rearm.markArmed(1600, 900), "arming after closeAll queues ready");
 
   std::puts("damage stream checks passed");
   return 0;

@@ -25,13 +25,42 @@ class DamageStream {
     if (subscribers_.size() >= max_subscribers) return 0;
     Subscriber sub;
     sub.id = ++next_id_;
-    sub.ready_pending = true;
-    sub.ready_width = width;
-    sub.ready_height = height;
+    if (armed_) {
+      sub.awaiting_ready = false;
+      sub.ready_pending = true;
+      sub.ready_width = armed_width_ > 0 ? armed_width_ : width;
+      sub.ready_height = armed_height_ > 0 ? armed_height_ : height;
+    } else {
+      sub.awaiting_ready = true;
+    }
     const std::uint64_t id = sub.id;
     subscribers_.push_back(std::move(sub));
     first_subscriber = subscribers_.size() == 1;
     return id;
+  }
+
+  /// Marks observation armed at the given surface size and queues ready frames for waiting subscribers.
+  bool markArmed(int width, int height) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (subscribers_.empty()) {
+      armed_ = false;
+      armed_width_ = 0;
+      armed_height_ = 0;
+      return false;
+    }
+    armed_ = true;
+    armed_width_ = width;
+    armed_height_ = height;
+    bool queued = false;
+    for (auto& sub : subscribers_) {
+      if (!sub.awaiting_ready) continue;
+      sub.awaiting_ready = false;
+      sub.ready_pending = true;
+      sub.ready_width = width;
+      sub.ready_height = height;
+      queued = true;
+    }
+    return queued;
   }
 
   /// Removes a subscriber; sets last_subscriber when the last one leaves and returns false for an unknown id.
@@ -42,6 +71,11 @@ class DamageStream {
       if (it->id != id) continue;
       subscribers_.erase(it);
       last_subscriber = subscribers_.empty();
+      if (last_subscriber) {
+        armed_ = false;
+        armed_width_ = 0;
+        armed_height_ = 0;
+      }
       return true;
     }
     return false;
@@ -56,7 +90,10 @@ class DamageStream {
       normalized.kind = DamageKind::full;
       normalized.rects.clear();
     }
+    bool queued = false;
     for (auto& sub : subscribers_) {
+      if (sub.awaiting_ready) continue;
+      queued = true;
       if (sub.events.size() < max_queued_events) {
         sub.events.push_back(normalized);
       } else {
@@ -64,7 +101,7 @@ class DamageStream {
                                         normalized.height, DamageKind::full, {}};
       }
     }
-    return true;
+    return queued;
   }
 
   /// Writes the next SSE payload for a subscriber, preferring ready, then queued damage, then keepalive.
@@ -93,10 +130,12 @@ class DamageStream {
   }
 
   /// Marks a keepalive when the subscriber is idle with nothing ready or queued.
-  void markKeepalive(std::uint64_t id) {
+  bool markKeepalive(std::uint64_t id) {
     std::lock_guard<std::mutex> lock(mutex_);
     Subscriber* sub = find(id);
-    if (sub && !sub->ready_pending && sub->events.empty()) sub->keepalive_pending = true;
+    if (!sub || sub->awaiting_ready || sub->ready_pending || !sub->events.empty()) return false;
+    sub->keepalive_pending = true;
+    return true;
   }
 
   /// Reports whether the subscriber still owes any payload.
@@ -106,16 +145,13 @@ class DamageStream {
     return sub && (sub->ready_pending || !sub->events.empty() || sub->keepalive_pending);
   }
 
-  /// Returns how many subscribers are attached.
-  std::size_t subscriberCount() const {
-    std::lock_guard<std::mutex> lock(mutex_);
-    return subscribers_.size();
-  }
-
   /// Drops every subscriber without emitting anything.
   void closeAll() {
     std::lock_guard<std::mutex> lock(mutex_);
     subscribers_.clear();
+    armed_ = false;
+    armed_width_ = 0;
+    armed_height_ = 0;
   }
 
   /// Formats the SSE ready event carrying the stream dimensions.
@@ -154,6 +190,7 @@ class DamageStream {
     std::uint64_t id = 0;
     int ready_width = 0;
     int ready_height = 0;
+    bool awaiting_ready = false;
     bool ready_pending = false;
     bool keepalive_pending = false;
     std::deque<DamageEvent> events;
@@ -176,6 +213,9 @@ class DamageStream {
   mutable std::mutex mutex_;
   std::deque<Subscriber> subscribers_;
   std::uint64_t next_id_ = 0;
+  bool armed_ = false;
+  int armed_width_ = 0;
+  int armed_height_ = 0;
 };
 
 }
