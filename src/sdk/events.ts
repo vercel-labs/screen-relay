@@ -1,20 +1,12 @@
 import { request as httpRequest, type IncomingMessage } from 'node:http';
 import { request as httpsRequest, type RequestOptions } from 'node:https';
 import { RelayError, networkError, responseError } from '../protocol/index.js';
-import { BoundedBytes, MAX_HTTP_RESPONSE_BYTES, plan, readBoundedBody, type Plan } from './transport.js';
+import { plan, type Plan } from './transport.js';
 
-const MAX_QUEUED_EVENTS = 64;
-const MAX_DAMAGE_RECTS = 64;
-const MAX_SSE_LINE_BYTES = 64 * 1024;
-const MAX_SSE_DATA_BYTES = 64 * 1024;
-const REDIRECT_REFUSAL = 'Server answered with a redirect; refusing to follow it';
-const EVENT_FIELD = Buffer.from('event');
-const DATA_FIELD = Buffer.from('data');
-
-/** One changed rectangle in desktop pixels. */
+/** A changed rectangle in stream-surface pixel coordinates. */
 export interface DamageRect { x: number; y: number; width: number; height: number }
 
-/** Metadata for one desktop damage event. */
+/** A single frame-change notification emitted by `GET /events`. */
 export interface DamageEvent {
   sequence: number;
   timestampUs: number;
@@ -24,140 +16,313 @@ export interface DamageEvent {
   rects: DamageRect[];
 }
 
-/** A live desktop damage event stream; call `close()` or break out of iteration to unsubscribe. */
+/** An open desktop damage event stream; close it or break out of iteration to unsubscribe. */
 export interface DamageEventStream extends AsyncIterable<DamageEvent> {
   surface: { width: number; height: number };
   close(): void;
 }
 
-/** The engine origin, credentials, and connection limits for a damage event stream. */
+/** Connection target for the SSE damage event stream. */
 export interface DamageEventEndpoint {
   base: URL;
-  timeout: number;
-  signal?: AbortSignal;
   token?: string;
+  timeout: number;
   ca?: string;
   certificate?: string;
   connect?: string;
+  signal?: AbortSignal;
 }
 
-type Phase = { name: 'connecting' } | { name: 'open' } | { name: 'closed'; error: RelayError; clean: boolean };
-interface Pending<Value> { resolve: (value: Value) => void; reject: (error: RelayError) => void }
+const MAX_QUEUED_EVENTS = 64;
+const MAX_WIRE_RECTS = 64;
+const MAX_SSE_BYTES = 64 * 1024;
+const MAX_ERROR_BYTES = 64 * 1024;
 
-function nonNegativeInteger(value: unknown): value is number {
-  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
-}
-
-function positiveInteger(value: unknown): value is number {
-  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
-}
-
-function isRect(value: unknown): value is DamageRect {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
-  const rect = value as Record<string, unknown>;
-  return nonNegativeInteger(rect.x) && nonNegativeInteger(rect.y) && positiveInteger(rect.width) && positiveInteger(rect.height);
-}
-
-function parseSurface(value: unknown): { width: number; height: number } | undefined {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
-  const record = value as Record<string, unknown>;
-  if (!positiveInteger(record.width) || !positiveInteger(record.height)) return undefined;
-  return { width: record.width, height: record.height };
-}
-
-function parseDamageEvent(value: unknown): DamageEvent | undefined {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
-  const record = value as Record<string, unknown>;
-  if (!nonNegativeInteger(record.sequence) || !nonNegativeInteger(record.timestamp_us)) return undefined;
-  if (!positiveInteger(record.width) || !positiveInteger(record.height)) return undefined;
-  if (typeof record.full !== 'boolean') return undefined;
-  if (!Array.isArray(record.rects) || record.rects.length > MAX_DAMAGE_RECTS) return undefined;
-  if (record.full ? record.rects.length !== 0 : record.rects.length === 0) return undefined;
-  const rects: DamageRect[] = [];
-  for (const rect of record.rects) {
-    if (!isRect(rect)) return undefined;
-    if (rect.x + rect.width > record.width || rect.y + rect.height > record.height) return undefined;
-    rects.push({ x: rect.x, y: rect.y, width: rect.width, height: rect.height });
-  }
-  return {
-    sequence: record.sequence,
-    timestampUs: record.timestamp_us,
-    width: record.width,
-    height: record.height,
-    full: record.full,
-    rects,
-  };
-}
-
-function eventHeaders(endpoint: DamageEventEndpoint): Record<string, string> {
-  const result: Record<string, string> = { Accept: 'text/event-stream' };
-  if (endpoint.token) result.Authorization = `Bearer ${endpoint.token}`;
-  if (endpoint.connect) result.Host = endpoint.base.host;
-  return result;
-}
+function isPositiveInt(v: unknown): v is number { return typeof v === 'number' && Number.isSafeInteger(v) && v > 0; }
+function isNonNegativeInt(v: unknown): v is number { return typeof v === 'number' && Number.isSafeInteger(v) && v >= 0; }
 
 function isEventStream(contentType: string | undefined): boolean {
   if (!contentType || contentType.includes(',')) return false;
-  return contentType.split(';', 1)[0]?.trim().toLowerCase() === 'text/event-stream';
+  return contentType.split(';', 1)[0].trim().toLowerCase() === 'text/event-stream';
 }
 
 function singleContentType(rawHeaders: string[]): string | undefined {
   let found: string | undefined;
   for (let i = 0; i + 1 < rawHeaders.length; i += 2) {
-    if (rawHeaders[i]?.toLowerCase() !== 'content-type') continue;
+    if (rawHeaders[i].toLowerCase() !== 'content-type') continue;
     if (found !== undefined) return undefined;
     found = rawHeaders[i + 1];
   }
   return found;
 }
 
-function disconnectedResponse(): RelayError {
-  return new RelayError('disconnected', 'The connection closed before the response completed.');
+function eventHeaders(endpoint: DamageEventEndpoint, includeHost = false): Record<string, string> {
+  const out: Record<string, string> = { Accept: 'text/event-stream', 'Cache-Control': 'no-cache' };
+  if (endpoint.token) out.Authorization = `Bearer ${endpoint.token}`;
+  if (includeHost && endpoint.connect) out.Host = endpoint.base.host;
+  return out;
 }
 
-function eventResponseError(status: number, detail: { error?: string } | null): RelayError {
+function eventResponseError(status: number, body: Buffer): RelayError {
+  let detail: { error?: string; index?: number } | null = null;
+  try { detail = JSON.parse(body.toString('utf8')); } catch {}
   if (status === 503 && detail?.error === 'busy') {
     return new RelayError('busy', 'Too many damage event subscribers.', { data: { httpStatus: status } });
   }
   return responseError(status, detail);
 }
 
-function readNodeErrorBody(status: number, response: IncomingMessage, link: DamageLink): void {
-  const bytes = new BoundedBytes(MAX_HTTP_RESPONSE_BYTES);
-  let settled = false;
-  const settle = (run: () => void) => {
-    if (settled) return;
-    settled = true;
-    run();
-  };
-  response.on('data', (chunk: Buffer) => {
-    if (settled) return;
-    if (!bytes.append(chunk)) {
-      settle(() => {
-        bytes.release();
-        link.fail(new RelayError('protocol_error', 'Response exceeds 8 MiB'));
-      });
+function parseReady(raw: string): { width: number; height: number } {
+  let parsed: unknown;
+  try { parsed = JSON.parse(raw); } catch { throw new RelayError('protocol_error', 'Invalid damage ready event.'); }
+  const obj = parsed as { width?: unknown; height?: unknown };
+  if (!obj || typeof obj !== 'object' || !isPositiveInt(obj.width) || !isPositiveInt(obj.height)) {
+    throw new RelayError('protocol_error', 'Invalid damage ready event.');
+  }
+  return { width: obj.width, height: obj.height };
+}
+
+function parseDamage(raw: string): DamageEvent {
+  let parsed: unknown;
+  try { parsed = JSON.parse(raw); } catch { throw new RelayError('protocol_error', 'Invalid damage event.'); }
+  const obj = parsed as Record<string, unknown>;
+  if (!obj || typeof obj !== 'object' || !isPositiveInt(obj.sequence) || !isNonNegativeInt(obj.timestamp_us) ||
+      !isPositiveInt(obj.width) || !isPositiveInt(obj.height) || typeof obj.full !== 'boolean' || !Array.isArray(obj.rects)) {
+    throw new RelayError('protocol_error', 'Invalid damage event.');
+  }
+  if (obj.full ? obj.rects.length !== 0 : obj.rects.length === 0 || obj.rects.length > MAX_WIRE_RECTS) {
+    throw new RelayError('protocol_error', 'Invalid damage event.');
+  }
+  const rects: DamageRect[] = [];
+  for (const item of obj.rects) {
+    const r = item as Record<string, unknown>;
+    if (!r || typeof r !== 'object' || !isNonNegativeInt(r.x) || !isNonNegativeInt(r.y) ||
+        !isPositiveInt(r.width) || !isPositiveInt(r.height) || r.x + r.width > obj.width || r.y + r.height > obj.height) {
+      throw new RelayError('protocol_error', 'Invalid damage event.');
     }
-  });
-  response.once('end', () => settle(() => {
-    let detail: { error?: string; index?: number } | null = null;
-    try { detail = JSON.parse(bytes.take().toString('utf8')); } catch {}
-    link.fail(eventResponseError(status, detail));
-  }));
-  response.once('error', () => settle(() => {
-    bytes.release();
-    link.fail(disconnectedResponse());
-  }));
-  response.once('aborted', () => settle(() => {
-    bytes.release();
-    link.ended();
-  }));
-  response.once('close', () => {
-    if (!response.complete) settle(() => {
-      bytes.release();
-      link.ended();
-    });
-  });
+    rects.push({ x: r.x, y: r.y, width: r.width, height: r.height });
+  }
+  return { sequence: obj.sequence, timestampUs: obj.timestamp_us, width: obj.width, height: obj.height, full: obj.full, rects };
+}
+
+async function readBoundedError(response: Response): Promise<Buffer> {
+  const reader = response.body?.getReader();
+  if (!reader) return Buffer.alloc(0);
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  try {
+    for (;;) {
+      const chunk = await reader.read();
+      if (chunk.done) break;
+      size += chunk.value.length;
+      if (size > MAX_ERROR_BYTES) {
+        void reader.cancel().catch(() => {});
+        throw new RelayError('protocol_error', 'Error response exceeds 64 KiB.');
+      }
+      chunks.push(chunk.value);
+    }
+  } finally { reader.releaseLock(); }
+  return Buffer.concat(chunks, size);
+}
+
+class DamageLink {
+  private phase: 'connecting' | 'open' | 'closed' = 'connecting';
+  private cleanClose = false;
+  private endError: RelayError = new RelayError('disconnected', 'The damage event stream closed.');
+  private headersReceived = false;
+  private abortFn: () => void = () => {};
+  private readonly timer: ReturnType<typeof setTimeout>;
+  private readonly onSignal = () => this.fail(new RelayError('canceled', 'Damage event stream canceled.'));
+  private readyResolve!: (surface: { width: number; height: number }) => void;
+  private readyReject!: (error: RelayError) => void;
+  readonly ready: Promise<{ width: number; height: number }>;
+
+  private surface: { width: number; height: number } = { width: 0, height: 0 };
+  private readonly events: DamageEvent[] = [];
+  private readonly readers: Array<{ resolve: (r: IteratorResult<DamageEvent>) => void; reject: (e: RelayError) => void }> = [];
+
+  private lineChunks: Buffer[] = [];
+  private lineBytes = 0;
+  private eventType = '';
+  private dataLines: string[] = [];
+  private dataBytes = 0;
+  private hasData = false;
+  private firstChunk = true;
+  private skipNextLf = false;
+
+  constructor(private readonly endpoint: DamageEventEndpoint) {
+    this.ready = new Promise((resolve, reject) => { this.readyResolve = resolve; this.readyReject = reject; });
+    this.timer = setTimeout(() => this.fail(new RelayError('timeout', 'Timed out waiting for damage stream ready event.')), endpoint.timeout);
+    endpoint.signal?.addEventListener('abort', this.onSignal, { once: true });
+  }
+
+  get closed(): boolean { return this.phase === 'closed'; }
+  setAbort(fn: () => void): void { if (this.closed) fn(); else this.abortFn = fn; }
+  markConnected(): void { this.headersReceived = true; }
+  close(): void { this.finish(new RelayError('disconnected', 'The damage event stream closed.'), true); }
+  fail(error: RelayError): void { this.finish(error, false); }
+
+  ended(): void {
+    if (this.closed) return;
+    if (this.endpoint.signal?.aborted) { this.fail(new RelayError('canceled', 'Damage event stream canceled.')); return; }
+    this.fail(new RelayError('disconnected', this.phase === 'connecting' ? 'The connection closed before the ready event.' : 'The connection closed.'));
+  }
+
+  transportFailure(error: unknown): void {
+    if (this.closed) return;
+    if (this.endpoint.signal?.aborted) { this.fail(new RelayError('canceled', 'Damage event stream canceled.')); return; }
+    if (this.headersReceived || this.phase === 'open') { this.ended(); return; }
+    this.fail(error instanceof RelayError ? error : networkError(error));
+  }
+
+  receive(chunk: Uint8Array): void {
+    if (this.closed || chunk.length === 0) return;
+    let buf = Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+    if (this.firstChunk) {
+      this.firstChunk = false;
+      if (buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf) buf = buf.subarray(3);
+    }
+    let start = 0;
+    if (this.skipNextLf) {
+      this.skipNextLf = false;
+      if (buf.length > 0 && buf[0] === 10) start = 1;
+    }
+    for (let i = start; i < buf.length; i++) {
+      const b = buf[i];
+      if (b === 10 || b === 13) {
+        if (!this.appendLine(buf.subarray(start, i))) return;
+        this.processLine(Buffer.concat(this.lineChunks, this.lineBytes).toString('utf8'));
+        this.lineChunks = [];
+        this.lineBytes = 0;
+        if (this.closed) return;
+        if (b === 13 && i + 1 < buf.length && buf[i + 1] === 10) i++;
+        else if (b === 13 && i + 1 === buf.length) this.skipNextLf = true;
+        start = i + 1;
+      }
+    }
+    if (!this.closed && start < buf.length) this.appendLine(buf.subarray(start));
+  }
+
+  private appendLine(slice: Buffer): boolean {
+    if (slice.length === 0) return true;
+    this.lineBytes += slice.length;
+    if (this.lineBytes > MAX_SSE_BYTES) {
+      this.fail(new RelayError('protocol_error', 'SSE event line exceeds 64 KiB.'));
+      return false;
+    }
+    this.lineChunks.push(Buffer.from(slice));
+    return true;
+  }
+
+  private processLine(line: string): void {
+    if (line.length === 0) { this.dispatchEvent(); return; }
+    if (line.startsWith(':')) return;
+    const colon = line.indexOf(':');
+    const field = colon === -1 ? line : line.slice(0, colon);
+    let value = colon === -1 ? '' : line.slice(colon + 1);
+    if (value.startsWith(' ')) value = value.slice(1);
+    if (field === 'event') {
+      this.eventType = value;
+    } else if (field === 'data') {
+      this.dataBytes += Buffer.byteLength(value) + (this.hasData ? 1 : 0);
+      if (this.dataBytes > MAX_SSE_BYTES) {
+        this.fail(new RelayError('protocol_error', 'SSE event payload exceeds 64 KiB.'));
+        return;
+      }
+      this.dataLines.push(value);
+      this.hasData = true;
+    }
+  }
+
+  private dispatchEvent(): void {
+    const type = this.eventType || 'message';
+    const hasData = this.hasData;
+    const payload = this.dataLines.join('\n');
+    this.eventType = '';
+    this.dataLines = [];
+    this.dataBytes = 0;
+    this.hasData = false;
+    if (!hasData) return;
+    try {
+      if (type === 'ready') {
+        const next = parseReady(payload);
+        this.surface = next;
+        if (this.phase === 'connecting') {
+          clearTimeout(this.timer);
+          this.phase = 'open';
+          this.readyResolve(next);
+        }
+        return;
+      }
+      if (type === 'damage') {
+        if (this.phase === 'connecting') throw new RelayError('protocol_error', 'Received damage event before ready.');
+        const event = parseDamage(payload);
+        this.surface = { width: event.width, height: event.height };
+        this.push(event);
+      }
+    } catch (error) {
+      this.fail(error instanceof RelayError ? error : new RelayError('protocol_error', 'Invalid SSE event.'));
+    }
+  }
+
+  private push(event: DamageEvent): void {
+    const reader = this.readers.shift();
+    if (reader) { reader.resolve({ done: false, value: event }); return; }
+    if (this.events.length >= MAX_QUEUED_EVENTS) {
+      this.events[this.events.length - 1] = {
+        sequence: event.sequence, timestampUs: event.timestampUs,
+        width: event.width, height: event.height, full: true, rects: [],
+      };
+      return;
+    }
+    this.events.push(event);
+  }
+
+  private read(): Promise<IteratorResult<DamageEvent>> {
+    const next = this.events.shift();
+    if (next) return Promise.resolve({ done: false, value: next });
+    if (this.closed) {
+      return this.cleanClose ? Promise.resolve({ done: true, value: undefined }) : Promise.reject(this.endError);
+    }
+    return new Promise((resolve, reject) => { this.readers.push({ resolve, reject }); });
+  }
+
+  private finish(error: RelayError, clean: boolean): void {
+    if (this.closed) return;
+    const wasConnecting = this.phase === 'connecting';
+    this.phase = 'closed';
+    this.cleanClose = clean;
+    this.endError = error;
+    clearTimeout(this.timer);
+    this.endpoint.signal?.removeEventListener('abort', this.onSignal);
+    const abort = this.abortFn;
+    this.abortFn = () => {};
+    this.lineChunks = [];
+    this.lineBytes = 0;
+    this.dataLines = [];
+    this.dataBytes = 0;
+    if (clean || wasConnecting) this.events.length = 0;
+    if (wasConnecting) this.readyReject(error);
+    while (this.readers.length) {
+      const r = this.readers.shift()!;
+      if (clean) r.resolve({ done: true, value: undefined }); else r.reject(error);
+    }
+    abort();
+  }
+
+  stream(): DamageEventStream {
+    const link = this;
+    return {
+      get surface() { return link.surface; },
+      close() { link.close(); },
+      [Symbol.asyncIterator](): AsyncIterator<DamageEvent> {
+        return {
+          next() { return link.read(); },
+          return() { link.close(); return Promise.resolve({ done: true, value: undefined }); },
+        };
+      },
+    };
+  }
 }
 
 function connectNode(endpoint: DamageEventEndpoint, where: Extract<Plan, { kind: 'node' }>, link: DamageLink): void {
@@ -168,33 +333,40 @@ function connectNode(endpoint: DamageEventEndpoint, where: Extract<Plan, { kind:
     port: Number(base.port || (base.protocol === 'https:' ? 443 : 80)),
     path: `${base.pathname === '/' ? '' : base.pathname}/events`,
     method: 'GET',
-    headers: eventHeaders(endpoint),
-    signal: endpoint.signal,
+    headers: eventHeaders(endpoint, true),
     agent: where.agent,
   };
-  const transport = base.protocol === 'https:' ? httpsRequest : httpRequest;
   let activeResponse: IncomingMessage | undefined;
+  const transport = base.protocol === 'https:' ? httpsRequest : httpRequest;
   const sent = transport(options, (response) => {
     activeResponse = response;
-    if (link.closed) {
-      response.destroy();
-      sent.destroy();
-      return;
-    }
+    if (link.closed) { response.destroy(); sent.destroy(); return; }
+    link.markConnected();
     const status = response.statusCode ?? 0;
     if (status >= 300 && status < 400) {
-      link.fail(new RelayError('component_failed', REDIRECT_REFUSAL));
+      link.fail(new RelayError('component_failed', 'Server answered with a redirect; refusing to follow it'));
       return;
     }
     if (status < 200 || status >= 300) {
-      readNodeErrorBody(status, response, link);
+      const chunks: Buffer[] = [];
+      let size = 0;
+      const incomplete = () => link.fail(new RelayError('disconnected', 'The connection closed before the response completed.'));
+      response.on('data', (c: Buffer) => {
+        if (link.closed) return;
+        size += c.length;
+        if (size > MAX_ERROR_BYTES) { link.fail(new RelayError('protocol_error', 'Error response exceeds 64 KiB.')); return; }
+        chunks.push(c);
+      });
+      response.once('error', incomplete);
+      response.once('aborted', incomplete);
+      response.once('close', () => { if (!response.complete) incomplete(); });
+      response.once('end', () => { if (!link.closed) link.fail(eventResponseError(status, Buffer.concat(chunks, size))); });
       return;
     }
     if (!isEventStream(singleContentType(response.rawHeaders))) {
       link.fail(new RelayError('protocol_error', 'Expected a text/event-stream response'));
       return;
     }
-    link.markConnected();
     response.on('data', (chunk: Buffer) => link.receive(chunk));
     response.once('error', (error) => link.transportFailure(error));
     response.once('aborted', () => link.ended());
@@ -202,12 +374,8 @@ function connectNode(endpoint: DamageEventEndpoint, where: Extract<Plan, { kind:
     response.once('close', () => { if (!response.complete) link.ended(); });
   });
   link.setAbort(() => {
-    if (activeResponse && !activeResponse.complete) {
-      activeResponse.destroy();
-    } else {
-      sent.destroy();
-      if (activeResponse) sent.socket?.destroy();
-    }
+    if (activeResponse && !activeResponse.complete) activeResponse.destroy();
+    else { sent.destroy(); if (activeResponse) sent.socket?.destroy(); }
   });
   sent.once('error', (error) => link.transportFailure(error));
   sent.end();
@@ -220,332 +388,57 @@ async function connectFetch(endpoint: DamageEventEndpoint, link: DamageLink): Pr
   try {
     let response: Response;
     try {
-      response = await fetch(new URL('/events', endpoint.base), {
-        signal,
-        redirect: 'manual',
-        headers: eventHeaders(endpoint),
-      });
-    } catch (error) {
-      link.transportFailure(error);
-      return;
-    }
-    if (link.closed) {
-      void response.body?.cancel().catch(() => {});
-      return;
-    }
+      response = await fetch(new URL('/events', endpoint.base), { signal, redirect: 'manual', headers: eventHeaders(endpoint) });
+    } catch (error) { link.transportFailure(error); return; }
+    if (link.closed) { void response.body?.cancel().catch(() => {}); return; }
     const status = response.status;
     if (status >= 300 && status < 400) {
-      link.fail(new RelayError('component_failed', REDIRECT_REFUSAL));
+      void response.body?.cancel().catch(() => {});
+      link.fail(new RelayError('component_failed', 'Server answered with a redirect; refusing to follow it'));
       return;
     }
     if (status < 200 || status >= 300) {
       let data: Buffer;
-      try { data = await readBoundedBody(response); }
+      try { data = await readBoundedError(response); }
       catch (error) {
         if (error instanceof RelayError) link.fail(error);
         else if (endpoint.signal?.aborted) link.fail(new RelayError('canceled', 'Damage event stream canceled.'));
-        else link.fail(disconnectedResponse());
+        else link.fail(new RelayError('disconnected', 'The connection closed before the response completed.'));
         return;
       }
-      let detail: { error?: string; index?: number } | null = null;
-      try { detail = JSON.parse(data.toString('utf8')); } catch {}
-      link.fail(eventResponseError(status, detail));
+      link.fail(eventResponseError(status, data));
       return;
     }
     if (!isEventStream(response.headers.get('content-type') ?? undefined)) {
+      void response.body?.cancel().catch(() => {});
       link.fail(new RelayError('protocol_error', 'Expected a text/event-stream response'));
       return;
     }
     link.markConnected();
-    const body = response.body;
-    if (!body) {
-      link.ended();
-      return;
-    }
-    const reader = body.getReader();
+    const reader = response.body?.getReader();
+    if (!reader) { link.ended(); return; }
     try {
       for (;;) {
         const chunk = await reader.read();
         if (link.closed) break;
         if (chunk.done) { link.ended(); break; }
         link.receive(chunk.value);
-        if (link.closed) break;
       }
-    } catch (error) {
-      link.transportFailure(error);
-    } finally {
-      try { reader.releaseLock(); } catch {}
-    }
-  } catch (error) {
-    link.transportFailure(error);
-  }
+    } catch (error) { link.transportFailure(error); }
+    finally { try { reader.releaseLock(); } catch {} }
+  } catch (error) { link.transportFailure(error); }
 }
 
-class DamageLink {
-  private phase: Phase = { name: 'connecting' };
-  private headersReceived = false;
-  private readonly timer: ReturnType<typeof setTimeout>;
-  private surface: { width: number; height: number } | undefined;
-  private readonly events: DamageEvent[] = [];
-  private readonly readers: Pending<IteratorResult<DamageEvent>>[] = [];
-  private readonly lineBytes = new BoundedBytes(MAX_SSE_LINE_BYTES);
-  private readonly dataBytes = new BoundedBytes(MAX_SSE_DATA_BYTES);
-  private eventType = '';
-  private skipNextLf = false;
-  private sawFirstLine = false;
-  private abort: () => void = () => {};
-  private readonly cancel = () => this.fail(new RelayError('canceled', 'Damage event stream canceled.'));
-
-  private constructor(private readonly endpoint: DamageEventEndpoint, private readonly ready: Pending<void>) {
-    this.timer = setTimeout(() => this.fail(new RelayError('timeout', 'The request timed out.')), endpoint.timeout);
-    endpoint.signal?.addEventListener('abort', this.cancel, { once: true });
-    if (endpoint.signal?.aborted) this.cancel();
-  }
-
-  static async open(endpoint: DamageEventEndpoint): Promise<DamageEventStream> {
-    if (endpoint.signal?.aborted) throw new RelayError('canceled', 'Damage event stream canceled.');
-    const transport = plan({ url: endpoint.base, ca: endpoint.ca, certificate: endpoint.certificate, connect: endpoint.connect, timeout: endpoint.timeout, signal: endpoint.signal });
-    let link!: DamageLink;
-    await new Promise<void>((resolve, reject) => {
-      link = new DamageLink(endpoint, { resolve, reject });
-      if (link.closed) return;
-      try {
-        if (transport.kind === 'node') connectNode(endpoint, transport, link);
-        else void connectFetch(endpoint, link);
-      } catch (error) {
-        link.transportFailure(error);
-      }
-    });
-    return link.stream();
-  }
-
-  get closed(): boolean { return this.phase.name === 'closed'; }
-
-  setAbort(abort: () => void): void {
-    if (this.closed) { abort(); return; }
-    this.abort = abort;
-  }
-
-  stream(): DamageEventStream {
-    const link = this;
-    return {
-      surface: { ...this.surface! },
-      close: () => link.close(),
-      [Symbol.asyncIterator]: () => ({
-        next: () => link.read(),
-        return: (): Promise<IteratorResult<DamageEvent>> => {
-          link.close();
-          return Promise.resolve({ done: true, value: undefined });
-        },
-      }),
-    };
-  }
-
-  close(): void {
-    this.events.length = 0;
-    if (this.phase.name === 'closed') {
-      this.phase = { name: 'closed', error: this.phase.error, clean: true };
-      return;
-    }
-    this.finish(new RelayError('disconnected', 'Damage event stream closed.'), true);
-  }
-
-  receive(chunk: Uint8Array): void {
-    if (!chunk.length || this.closed) return;
-    let start = 0;
-    for (let index = 0; index < chunk.length; index++) {
-      const byte = chunk[index];
-      if (this.skipNextLf) {
-        this.skipNextLf = false;
-        if (byte === 10) {
-          start = index + 1;
-          continue;
-        }
-      }
-      if (byte === 13 || byte === 10) {
-        this.completeLine(chunk.subarray(start, index));
-        if (this.closed) return;
-        this.skipNextLf = byte === 13;
-        start = index + 1;
-      }
-    }
-    if (!this.closed && start < chunk.length) this.appendLine(chunk.subarray(start));
-  }
-
-  markConnected(): void {
-    this.headersReceived = true;
-  }
-
-  fail(error: RelayError): void {
-    this.finish(error, false);
-  }
-
-  ended(): void {
-    if (this.closed) return;
-    if (this.endpoint.signal?.aborted) {
-      this.fail(new RelayError('canceled', 'Damage event stream canceled.'));
-      return;
-    }
-    const message = this.phase.name === 'connecting' ? 'The connection closed before the ready event.' : 'The connection closed.';
-    this.fail(new RelayError('disconnected', message));
-  }
-
-  transportFailure(error: unknown): void {
-    if (this.closed) return;
-    if (this.endpoint.signal?.aborted) {
-      this.fail(new RelayError('canceled', 'Damage event stream canceled.'));
-      return;
-    }
-    if (this.headersReceived || this.phase.name === 'open') {
-      const message = this.phase.name === 'connecting' ? 'The connection closed before the ready event.' : 'The connection closed.';
-      this.fail(new RelayError('disconnected', message));
-      return;
-    }
-    this.fail(error instanceof RelayError ? error : networkError(error));
-  }
-
-  private read(): Promise<IteratorResult<DamageEvent>> {
-    const event = this.events.shift();
-    if (event) return Promise.resolve({ done: false, value: event });
-    if (this.phase.name === 'closed') {
-      return this.phase.clean ? Promise.resolve({ done: true, value: undefined }) : Promise.reject(this.phase.error);
-    }
-    return new Promise((resolve, reject) => { this.readers.push({ resolve, reject }); });
-  }
-
-  private push(event: DamageEvent): void {
-    const reader = this.readers.shift();
-    if (reader) {
-      reader.resolve({ done: false, value: event });
-      return;
-    }
-    if (this.events.length >= MAX_QUEUED_EVENTS) {
-      this.events[this.events.length - 1] = {
-        sequence: event.sequence,
-        timestampUs: event.timestampUs,
-        width: event.width,
-        height: event.height,
-        full: true,
-        rects: [],
-      };
-      return;
-    }
-    this.events.push(event);
-  }
-
-  private appendLine(fragment: Uint8Array): boolean {
-    if (!this.lineBytes.append(fragment)) {
-      this.fail(new RelayError('protocol_error', 'SSE line exceeds 64 KiB.'));
-      return false;
-    }
-    return true;
-  }
-
-  private completeLine(fragment: Uint8Array): void {
-    if (!this.appendLine(fragment)) return;
-    let line = this.lineBytes.view();
-    if (!this.sawFirstLine) {
-      this.sawFirstLine = true;
-      if (line.length >= 3 && line[0] === 0xef && line[1] === 0xbb && line[2] === 0xbf) line = line.subarray(3);
-    }
-    if (line.length === 0) {
-      this.lineBytes.clear();
-      this.dispatch();
-      return;
-    }
-    if (line[0] === 0x3a) {
-      this.lineBytes.clear();
-      return;
-    }
-    const colon = line.indexOf(0x3a);
-    const field = colon === -1 ? line : line.subarray(0, colon);
-    let value = colon === -1 ? line.subarray(0, 0) : line.subarray(colon + 1);
-    if (value.length > 0 && value[0] === 0x20) value = value.subarray(1);
-    if (field.equals(EVENT_FIELD)) this.eventType = value.toString('utf8');
-    else if (field.equals(DATA_FIELD)) {
-      if (!this.dataBytes.append(value) || !this.dataBytes.appendByte(0x0a)) {
-        this.lineBytes.clear();
-        this.fail(new RelayError('protocol_error', 'SSE event data exceeds 64 KiB.'));
-        return;
-      }
-    }
-    this.lineBytes.clear();
-  }
-
-  private clearParser(): void {
-    this.lineBytes.release();
-    this.dataBytes.release();
-    this.eventType = '';
-    this.skipNextLf = false;
-    this.sawFirstLine = false;
-  }
-
-  private dispatch(): void {
-    if (this.closed) return;
-    const type = this.eventType;
-    this.eventType = '';
-    if (this.dataBytes.length === 0) return;
-    const raw = this.dataBytes.view();
-    const payload = (raw[raw.length - 1] === 0x0a ? raw.subarray(0, raw.length - 1) : raw).toString('utf8');
-    this.dataBytes.clear();
-    if (this.phase.name === 'connecting') {
-      if (type !== 'ready') {
-        this.fail(new RelayError('protocol_error', 'Expected a ready event.'));
-        return;
-      }
-      this.readyFrame(payload);
-      return;
-    }
-    if (type === 'damage') this.damageFrame(payload);
-  }
-
-  private readyFrame(payload: string): void {
-    let parsed: unknown;
-    try { parsed = JSON.parse(payload); }
-    catch { this.fail(new RelayError('protocol_error', 'Invalid ready event.')); return; }
-    const surface = parseSurface(parsed);
-    if (!surface) {
-      this.fail(new RelayError('protocol_error', 'Invalid ready event.'));
-      return;
-    }
-    this.surface = surface;
-    this.phase = { name: 'open' };
-    clearTimeout(this.timer);
-    this.ready.resolve();
-  }
-
-  private damageFrame(payload: string): void {
-    let parsed: unknown;
-    try { parsed = JSON.parse(payload); }
-    catch { this.fail(new RelayError('protocol_error', 'Invalid damage event.')); return; }
-    const event = parseDamageEvent(parsed);
-    if (!event) {
-      this.fail(new RelayError('protocol_error', 'Invalid damage event.'));
-      return;
-    }
-    this.push(event);
-  }
-
-  private finish(error: RelayError, clean: boolean): void {
-    if (this.closed) return;
-    const connecting = this.phase.name === 'connecting';
-    this.phase = { name: 'closed', error, clean };
-    clearTimeout(this.timer);
-    this.endpoint.signal?.removeEventListener('abort', this.cancel);
-    this.clearParser();
-    if (clean || connecting) this.events.length = 0;
-    if (connecting) this.ready.reject(error);
-    for (const reader of this.readers.splice(0)) {
-      if (clean) reader.resolve({ done: true, value: undefined });
-      else reader.reject(error);
-    }
-    const abort = this.abort;
-    this.abort = () => {};
-    abort();
-  }
-}
-
-/** Opens the `/events` SSE stream and resolves with the stream after its ready frame. */
+/** Opens `GET /events` and resolves once the server emits the initial `ready` frame. */
 export async function openDamageEvents(endpoint: DamageEventEndpoint): Promise<DamageEventStream> {
-  return DamageLink.open(endpoint);
+  if (endpoint.signal?.aborted) throw new RelayError('canceled', 'Damage event stream canceled.');
+  const where = plan({
+    url: endpoint.base, timeout: endpoint.timeout,
+    ca: endpoint.ca, certificate: endpoint.certificate, connect: endpoint.connect, signal: endpoint.signal,
+  });
+  const link = new DamageLink(endpoint);
+  if (where.kind === 'node') connectNode(endpoint, where, link);
+  else void connectFetch(endpoint, link);
+  await link.ready;
+  return link.stream();
 }

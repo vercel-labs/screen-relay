@@ -147,114 +147,29 @@ function finish(args: Args, events: number, what: string, target: Target): numbe
 
 /** Reads the frame size from a complete JPEG with a valid SOF header, scan header, and EOI marker. */
 function jpegDimensions(data: Uint8Array): { width: number; height: number } | undefined {
-  if (data.length < 4 || data[0] !== 0xff || data[1] !== 0xd8) return undefined;
+  if (data.length < 4 || data[0] !== 0xff || data[1] !== 0xd8 || data[data.length - 2] !== 0xff || data[data.length - 1] !== 0xd9) return undefined;
   const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
   let offset = 2;
   let dimensions: { width: number; height: number } | undefined;
-  let sofMarker = 0;
-  let frameComponents: Set<number> | undefined;
-  const dqt = new Set<number>();
-  const dht = new Set<number>();
-  while (offset < data.length) {
+  while (offset + 2 <= data.length) {
     if (data[offset] !== 0xff) return undefined;
     while (offset < data.length && data[offset] === 0xff) offset++;
     if (offset >= data.length) return undefined;
     const marker = data[offset++];
-    if (marker === 0xd9) break;
-    if (marker === 0x00 || marker === 0xd8) return undefined;
+    if (marker === 0x00 || marker === 0xd8 || marker === 0xd9) return undefined;
     if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) continue;
     if (offset + 2 > data.length) return undefined;
-    const segmentLength = view.getUint16(offset, false);
-    if (segmentLength < 2 || offset + segmentLength > data.length) return undefined;
-    const segmentEnd = offset + segmentLength;
-    if (marker === 0xdb) {
-      let pos = offset + 2;
-      if (pos >= segmentEnd) return undefined;
-      while (pos < segmentEnd) {
-        const pq = data[pos] >> 4, tq = data[pos] & 0x0f;
-        const step = 1 + (pq === 0 ? 64 : 128);
-        if (pq > 1 || tq > 3 || pos + step > segmentEnd) return undefined;
-        for (let i = 0; i < 64; i++) {
-          const quant = pq === 0 ? data[pos + 1 + i] : view.getUint16(pos + 1 + i * 2, false);
-          if (quant === 0) return undefined;
-        }
-        dqt.add(tq);
-        pos += step;
-      }
-    } else if (marker === 0xc4) {
-      let pos = offset + 2;
-      if (pos >= segmentEnd) return undefined;
-      while (pos < segmentEnd) {
-        if (pos + 17 > segmentEnd) return undefined;
-        const tc = data[pos] >> 4, th = data[pos] & 0x0f;
-        if (tc > 1 || th > 3) return undefined;
-        let symbols = 0;
-        let codes = 0;
-        for (let k = 0; k < 16; k++) {
-          const count = data[pos + 1 + k];
-          symbols += count;
-          codes = (codes << 1) + count;
-          if (codes > (1 << (k + 1))) return undefined;
-        }
-        if (symbols === 0 || symbols > 256 || pos + 17 + symbols > segmentEnd) return undefined;
-        dht.add((tc << 4) | th);
-        pos += 17 + symbols;
-      }
-    } else if (marker === 0xc0 || marker === 0xc1 || marker === 0xc2) {
-      if (segmentLength < 11) return undefined;
-      const precision = data[offset + 2];
-      if (marker === 0xc0 ? precision !== 8 : precision !== 8 && precision !== 12) return undefined;
-      const components = data[offset + 7];
-      if (components < 1 || segmentLength !== 8 + 3 * components) return undefined;
-      const ids = new Set<number>();
-      for (let i = 0; i < components; i++) {
-        const id = data[offset + 8 + i * 3];
-        const sampling = data[offset + 9 + i * 3];
-        const h = sampling >> 4, v = sampling & 0x0f;
-        const tq = data[offset + 10 + i * 3];
-        if (h < 1 || h > 4 || v < 1 || v > 4 || tq > 3 || !dqt.has(tq)) return undefined;
-        ids.add(id);
-      }
-      if (ids.size !== components) return undefined;
+    const length = view.getUint16(offset, false);
+    if (length < 2 || offset + length > data.length) return undefined;
+    if (marker === 0xc0 || marker === 0xc1 || marker === 0xc2) {
+      if (length < 11) return undefined;
       const height = view.getUint16(offset + 3, false), width = view.getUint16(offset + 5, false);
       if (!width || !height) return undefined;
       dimensions = { width, height };
-      sofMarker = marker;
-      frameComponents = ids;
     } else if (marker === 0xda) {
-      if (!dimensions || !frameComponents || segmentLength < 6) return undefined;
-      const scanComponents = data[offset + 2];
-      if (scanComponents < 1 || scanComponents > frameComponents.size || segmentLength !== 6 + 2 * scanComponents) return undefined;
-      const ss = data[offset + 3 + scanComponents * 2];
-      const se = data[offset + 4 + scanComponents * 2];
-      const ahAl = data[offset + 5 + scanComponents * 2];
-      if (sofMarker !== 0xc2 && (ss !== 0 || se !== 63 || ahAl !== 0)) return undefined;
-      const selectors = new Set<number>();
-      for (let i = 0; i < scanComponents; i++) {
-        const selector = data[offset + 3 + i * 2];
-        const tables = data[offset + 4 + i * 2];
-        const td = tables >> 4, ta = tables & 0x0f;
-        if (!frameComponents.has(selector) || selectors.has(selector) || td > 3 || ta > 3) return undefined;
-        if ((ss === 0 && !dht.has(td)) || (se > 0 && !dht.has(0x10 | ta))) return undefined;
-        selectors.add(selector);
-      }
-      let scan = segmentEnd;
-      let hasEntropy = false;
-      while (scan < data.length) {
-        if (data[scan] !== 0xff) { hasEntropy = true; scan++; continue; }
-        if (scan + 1 >= data.length) return undefined;
-        const next = data[scan + 1];
-        if (next === 0x00) { hasEntropy = true; scan += 2; continue; }
-        while (scan < data.length && data[scan] === 0xff) scan++;
-        if (scan >= data.length) return undefined;
-        const endMarker = data[scan++];
-        if (endMarker >= 0xd0 && endMarker <= 0xd7) continue;
-        if (endMarker === 0xd9) return hasEntropy && scan === data.length ? dimensions : undefined;
-        return undefined;
-      }
-      return undefined;
+      return dimensions && offset + length < data.length - 2 ? dimensions : undefined;
     }
-    offset = segmentEnd;
+    offset += length;
   }
   return undefined;
 }
