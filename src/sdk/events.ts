@@ -194,6 +194,7 @@ function connectNode(endpoint: DamageEventEndpoint, where: Extract<Plan, { kind:
       link.fail(new RelayError('protocol_error', 'Expected a text/event-stream response'));
       return;
     }
+    link.markConnected();
     response.on('data', (chunk: Buffer) => link.receive(chunk));
     response.once('error', (error) => link.transportFailure(error));
     response.once('aborted', () => link.ended());
@@ -205,7 +206,7 @@ function connectNode(endpoint: DamageEventEndpoint, where: Extract<Plan, { kind:
       activeResponse.destroy();
     } else {
       sent.destroy();
-      sent.socket?.destroy();
+      if (activeResponse) sent.socket?.destroy();
     }
   });
   sent.once('error', (error) => link.transportFailure(error));
@@ -255,6 +256,7 @@ async function connectFetch(endpoint: DamageEventEndpoint, link: DamageLink): Pr
       link.fail(new RelayError('protocol_error', 'Expected a text/event-stream response'));
       return;
     }
+    link.markConnected();
     const body = response.body;
     if (!body) {
       link.ended();
@@ -269,7 +271,6 @@ async function connectFetch(endpoint: DamageEventEndpoint, link: DamageLink): Pr
         link.receive(chunk.value);
         if (link.closed) break;
       }
-      if (link.closed) void reader.cancel().catch(() => {});
     } catch (error) {
       link.transportFailure(error);
     } finally {
@@ -282,6 +283,7 @@ async function connectFetch(endpoint: DamageEventEndpoint, link: DamageLink): Pr
 
 class DamageLink {
   private phase: Phase = { name: 'connecting' };
+  private headersReceived = false;
   private readonly timer: ReturnType<typeof setTimeout>;
   private surface: { width: number; height: number } | undefined;
   private readonly events: DamageEvent[] = [];
@@ -370,6 +372,10 @@ class DamageLink {
     if (!this.closed && start < chunk.length) this.appendLine(chunk.subarray(start));
   }
 
+  markConnected(): void {
+    this.headersReceived = true;
+  }
+
   fail(error: RelayError): void {
     this.finish(error, false);
   }
@@ -390,8 +396,9 @@ class DamageLink {
       this.fail(new RelayError('canceled', 'Damage event stream canceled.'));
       return;
     }
-    if (this.phase.name === 'open') {
-      this.fail(new RelayError('disconnected', 'The connection closed.'));
+    if (this.headersReceived || this.phase.name === 'open') {
+      const message = this.phase.name === 'connecting' ? 'The connection closed before the ready event.' : 'The connection closed.';
+      this.fail(new RelayError('disconnected', message));
       return;
     }
     this.fail(error instanceof RelayError ? error : networkError(error));

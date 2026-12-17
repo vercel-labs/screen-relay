@@ -903,7 +903,7 @@ for (const [transport, extra] of sseTransports) {
   test(`${transport} damage events map HTTP and content-type failures`, async () => {
     const failures = [
       { status: 401, body: '{"error":"unauthorized"}', expected: { code: 'UNAUTHORIZED', reason: 'unauthorized' } },
-      { status: 503, body: '{"error":"busy"}', expected: { code: 'BUSY', reason: 'busy' } },
+      { status: 503, body: '{"error":"busy"}', expected: { code: 'BUSY', reason: 'busy', data: { httpStatus: 503 } } },
       { status: 302, body: '', headers: { location: 'http://127.0.0.1:1/events' }, expected: { code: 'HTTP_ERROR', reason: 'component_failed' } },
     ];
     for (const failure of failures) {
@@ -948,7 +948,15 @@ for (const [transport, extra] of sseTransports) {
       response.end();
     });
     await withServer(fragmented, async (url) => {
-      await assert.rejects(damageEvents({ ...extra, url, timeout: 5000 }), { code: 'BUSY', reason: 'busy' });
+      await assert.rejects(damageEvents({ ...extra, url, timeout: 5000 }), { code: 'BUSY', reason: 'busy', data: { httpStatus: 503 } });
+    });
+    const resetBeforeReady = createServer((request, response) => {
+      response.writeHead(200, { 'content-type': 'text/event-stream' });
+      response.flushHeaders();
+      setTimeout(() => { response.socket?.resetAndDestroy(); }, 10);
+    });
+    await withServer(resetBeforeReady, async (url) => {
+      await assert.rejects(damageEvents({ ...extra, url, timeout: 5000 }), { code: 'DISCONNECTED', reason: 'disconnected' });
     });
     let closed;
     const oversized = createServer((request, response) => {
