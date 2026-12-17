@@ -25,7 +25,6 @@ struct FakeSourceState {
   std::deque<relay::DamageReport> damage_reports;
   std::vector<relay::DamageRect> changed_rects;
   std::optional<relay::DamageReport> queue_after_consume;
-  std::optional<relay::DamageReport> pending_capture_damage;
   relay::DamageReport last_capture_damage;
   bool pending_local_damage = false;
   std::mutex observe_mutex;
@@ -33,10 +32,26 @@ struct FakeSourceState {
   bool block_next_observe_enable = false;
   bool observe_enable_gated = false;
   bool release_observe_enable = false;
+  std::mutex capture_mutex;
+  std::condition_variable capture_cv;
+  bool block_next_full_capture = false;
+  bool full_capture_blocked = false;
+  bool release_full_capture = false;
   void damage() { wake.signal(); }
-  void setCaptureDamage(relay::DamageKind kind, std::vector<relay::DamageRect> rects = {}) {
-    std::lock_guard<std::mutex> lock(damage_mutex);
-    pending_capture_damage = relay::DamageReport{kind, std::move(rects)};
+  void blockNextFullCapture() {
+    std::lock_guard<std::mutex> lock(capture_mutex);
+    block_next_full_capture = true;
+    full_capture_blocked = false;
+    release_full_capture = false;
+  }
+  bool waitFullCaptureBlocked(std::chrono::milliseconds timeout = std::chrono::milliseconds(3000)) {
+    std::unique_lock<std::mutex> lock(capture_mutex);
+    return capture_cv.wait_for(lock, timeout, [&] { return full_capture_blocked; });
+  }
+  void releaseFullCapture() {
+    std::lock_guard<std::mutex> lock(capture_mutex);
+    release_full_capture = true;
+    capture_cv.notify_all();
   }
   void blockNextObserveEnable() {
     std::lock_guard<std::mutex> lock(observe_mutex);
@@ -122,13 +137,41 @@ class FakeSource final : public relay::CaptureSource {
     }
     return report;
   }
-  relay::FrameView captureChanged(bool /*full*/) override {
+  relay::FrameView captureChanged(bool full) override {
+    if (full) {
+      std::unique_lock<std::mutex> lock(state_->capture_mutex);
+      if (state_->block_next_full_capture) {
+        state_->block_next_full_capture = false;
+        state_->full_capture_blocked = true;
+        state_->capture_cv.notify_all();
+        state_->capture_cv.wait(lock, [&] { return state_->release_full_capture; });
+        state_->full_capture_blocked = false;
+        state_->release_full_capture = false;
+      }
+    }
     {
       std::lock_guard<std::mutex> lock(state_->damage_mutex);
       state_->last_capture_damage = {};
-      if (state_->pending_capture_damage) {
-        state_->last_capture_damage = std::move(*state_->pending_capture_damage);
-        state_->pending_capture_damage.reset();
+      if (full) {
+        bool pending_full = false;
+        for (const auto& report : state_->damage_reports) {
+          if (report.kind == relay::DamageKind::full) {
+            pending_full = true;
+            break;
+          }
+        }
+        if (pending_full) {
+          state_->last_capture_damage = {relay::DamageKind::full, {}};
+        } else if (!state_->changed_rects.empty()) {
+          state_->last_capture_damage = {relay::DamageKind::rects, state_->changed_rects};
+        } else {
+          for (const auto& report : state_->damage_reports) {
+            if (report.kind == relay::DamageKind::rects && !report.rects.empty()) {
+              state_->last_capture_damage = report;
+              break;
+            }
+          }
+        }
       }
     }
     return capture();

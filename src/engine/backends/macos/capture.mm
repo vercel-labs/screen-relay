@@ -577,6 +577,7 @@ class MacCapture final : public CaptureSource {
     {
       std::lock_guard<std::mutex> stateLock(state->mutex);
       if (!state->failure.empty()) throw std::runtime_error(state->failure);
+      if (state->resize_epoch != seen_epoch) return {DamageKind::none, {}};
     }
     return report;
   }
@@ -648,7 +649,8 @@ class MacCapture final : public CaptureSource {
     rects.swap(pending);
     pendingFull = false;
     last = lastFull ? std::vector<DamageRect>{} : rects;
-    if (had_full) last_capture_damage = {DamageKind::full, {}};
+    if (!full) last_capture_damage = {};
+    else if (had_full) last_capture_damage = {DamageKind::full, {}};
     else if (!rects.empty()) last_capture_damage = {DamageKind::rects, rects};
     else last_capture_damage = {DamageKind::none, {}};
   }
