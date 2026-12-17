@@ -1223,7 +1223,7 @@ function sos(selector) {
   return Buffer.from([0xff, 0xda, 0x00, 0x08, 0x01, selector, 0x00, 0x00, 0x3f, 0x00]);
 }
 
-const macosJpeg = readFileSync(join(root, 'docs/public/demos/macos.jpg'));
+const sampleJpeg = Buffer.concat([Buffer.from([0xff, 0xd8]), sof0(1920, 1080), sos(1), Buffer.from([0x12, 0x34, 0xff, 0xd9])]);
 
 async function runCli(argv) {
   const child = spawn(process.execPath, [cli, ...argv], {
@@ -1238,7 +1238,7 @@ async function runCli(argv) {
 
 test('screenshot with width, format, and quality saves a JPEG from /screenshot and reports its dimensions', async () => {
   const { createServer: createHttpServer } = await import('node:http');
-  const jpeg = macosJpeg;
+  const jpeg = sampleJpeg;
   let requested = '';
   const server = createHttpServer((request, response) => {
     requested = request.url;
