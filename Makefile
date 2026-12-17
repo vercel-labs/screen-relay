@@ -70,7 +70,7 @@ ENGINE_SRCS = $(CORE_SRCS) $(wildcard src/engine/server/*.cpp) $(BACKEND_SRCS)
 HEADERS = $(wildcard src/engine/*/*.hpp src/engine/backends/linux/*.hpp) $(foreach dir,$(BACKEND_DIRS),$(wildcard src/engine/backends/$(dir)/*.hpp))
 
 WAYLAND_PROTOCOLS = wlr-data-control-unstable-v1 wlr-screencopy-unstable-v1 wlr-virtual-pointer-unstable-v1 virtual-keyboard-unstable-v1
-.PHONY: all deps install test test-color test-flow test-capture-bucket test-cpu-budget test-capture-errors test-capture-telemetry test-recovery-policy test-surface-budget test-image-crop test-screenshot-query test-clip-id test-clip-request test-virtual-display-spec test-png-fit test-jpeg-encode test-input test-encoder-state test-stream-hub test-audio-hub test-backend test-server test-keymap test-android test-macos-keys clean FORCE
+.PHONY: all deps install test test-color test-flow test-capture-bucket test-cpu-budget test-capture-errors test-capture-telemetry test-recovery-policy test-surface-budget test-image-crop test-screenshot-query test-clip-id test-clip-request test-virtual-display-spec test-png-fit test-jpeg-encode test-input test-encoder-state test-stream-hub test-damage-stream test-audio-hub test-backend test-server test-keymap test-android test-macos-keys clean FORCE
 all: relay-engine
 
 ifeq ($(HAS_WAYLAND),wayland)
@@ -244,6 +244,13 @@ build/stream-hub-test: tests/unit/stream-hub-test.cpp src/engine/server/stream-h
 test-stream-hub: build/stream-hub-test
 	./build/stream-hub-test
 
+build/damage-stream-test: tests/unit/damage-stream-test.cpp src/engine/server/damage-stream.hpp src/engine/core/capture-source.hpp src/engine/core/wait.hpp
+	mkdir -p build
+	$(CXX) -Isrc/engine $(CXXFLAGS) tests/unit/damage-stream-test.cpp -o $@
+
+test-damage-stream: build/damage-stream-test
+	./build/damage-stream-test
+
 build/audio-hub-test: tests/unit/audio-hub-test.cpp src/engine/server/stream-hub.cpp src/engine/server/stream-hub.hpp $(CORE_SRCS) $(ENCODER_PLATFORM_SRCS) $(wildcard src/engine/core/*.hpp) tests/unit/hub-fixtures.hpp build/options
 	mkdir -p build
 	$(CXX) -Isrc/engine -Itests/unit $(CODEC_CPPFLAGS) $(ENCODER_PLATFORM_FLAGS) $(CXXFLAGS) tests/unit/audio-hub-test.cpp src/engine/server/stream-hub.cpp $(CORE_SRCS) $(ENCODER_PLATFORM_SRCS) -o $@ $(shell pkg-config --cflags --libs $(CODEC_PKGS)) $(ENCODER_PLATFORM_LIBS)
@@ -297,7 +304,7 @@ build/macos-keys-test: tests/unit/macos-keys-test.cpp src/engine/backends/macos/
 test-macos-keys: build/macos-keys-test
 	./build/macos-keys-test
 
-test: test-color test-flow test-capture-bucket test-cpu-budget test-capture-errors test-capture-telemetry test-recovery-policy test-surface-budget test-image-crop test-screenshot-query test-clip-id test-clip-request test-virtual-display-spec test-png-fit test-jpeg-encode test-input test-encoder-state test-stream-hub test-audio-hub test-backend test-server $(if $(HAS_WAYLAND),test-keymap) $(if $(HAS_ANDROID),test-android) $(if $(filter macos,$(BACKENDS)),test-macos-keys)
+test: test-color test-flow test-capture-bucket test-cpu-budget test-capture-errors test-capture-telemetry test-recovery-policy test-surface-budget test-image-crop test-screenshot-query test-clip-id test-clip-request test-virtual-display-spec test-png-fit test-jpeg-encode test-input test-encoder-state test-stream-hub test-damage-stream test-audio-hub test-backend test-server $(if $(HAS_WAYLAND),test-keymap) $(if $(HAS_ANDROID),test-android) $(if $(filter macos,$(BACKENDS)),test-macos-keys)
 
 clean:
 	rm -rf build relay-engine
