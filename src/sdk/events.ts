@@ -1,4 +1,4 @@
-import { request as httpRequest, type ClientRequest, type IncomingMessage } from 'node:http';
+import { request as httpRequest, type IncomingMessage } from 'node:http';
 import { request as httpsRequest, type RequestOptions } from 'node:https';
 import { RelayError, networkError, responseError } from '../protocol/index.js';
 import { BoundedBytes, MAX_HTTP_RESPONSE_BYTES, plan, readBoundedBody, type Plan } from './transport.js';
@@ -105,7 +105,12 @@ function disconnectedResponse(): RelayError {
   return new RelayError('disconnected', 'The connection closed before the response completed.');
 }
 
-function readNodeErrorBody(status: number, response: IncomingMessage, sent: ClientRequest, link: DamageLink): void {
+function eventResponseError(status: number, detail: { error?: string } | null): RelayError {
+  if (status === 503 && detail?.error === 'busy') return new RelayError('busy', 'Too many damage event subscribers.');
+  return responseError(status, detail);
+}
+
+function readNodeErrorBody(status: number, response: IncomingMessage, link: DamageLink): void {
   const bytes = new BoundedBytes(MAX_HTTP_RESPONSE_BYTES);
   let settled = false;
   const settle = (run: () => void) => {
@@ -118,8 +123,6 @@ function readNodeErrorBody(status: number, response: IncomingMessage, sent: Clie
     if (!bytes.append(chunk)) {
       settle(() => {
         bytes.release();
-        response.destroy();
-        sent.destroy();
         link.fail(new RelayError('protocol_error', 'Response exceeds 8 MiB'));
       });
     }
@@ -127,7 +130,7 @@ function readNodeErrorBody(status: number, response: IncomingMessage, sent: Clie
   response.once('end', () => settle(() => {
     let detail: { error?: string; index?: number } | null = null;
     try { detail = JSON.parse(bytes.take().toString('utf8')); } catch {}
-    link.fail(responseError(status, detail));
+    link.fail(eventResponseError(status, detail));
   }));
   response.once('error', () => settle(() => {
     bytes.release();
@@ -158,7 +161,9 @@ function connectNode(endpoint: DamageEventEndpoint, where: Extract<Plan, { kind:
     agent: where.agent,
   };
   const transport = base.protocol === 'https:' ? httpsRequest : httpRequest;
+  let activeResponse: IncomingMessage | undefined;
   const sent = transport(options, (response) => {
+    activeResponse = response;
     if (link.closed) {
       response.destroy();
       sent.destroy();
@@ -166,18 +171,15 @@ function connectNode(endpoint: DamageEventEndpoint, where: Extract<Plan, { kind:
     }
     const status = response.statusCode ?? 0;
     if (status >= 300 && status < 400) {
-      response.destroy();
-      sent.destroy();
       link.fail(new RelayError('component_failed', REDIRECT_REFUSAL));
       return;
     }
     if (status < 200 || status >= 300) {
-      readNodeErrorBody(status, response, sent, link);
+      readNodeErrorBody(status, response, link);
       return;
     }
-    if (!isEventStream(response.headers['content-type'])) {
-      response.destroy();
-      sent.destroy();
+    const distinctTypes = response.headersDistinct?.['content-type'];
+    if ((distinctTypes && distinctTypes.length > 1) || !isEventStream(distinctTypes?.[0] ?? response.headers['content-type'])) {
       link.fail(new RelayError('protocol_error', 'Expected a text/event-stream response'));
       return;
     }
@@ -188,6 +190,7 @@ function connectNode(endpoint: DamageEventEndpoint, where: Extract<Plan, { kind:
     response.once('close', () => { if (!response.complete) link.ended(); });
   });
   link.setAbort(() => {
+    activeResponse?.destroy();
     sent.destroy();
     if (sent.socket) sent.socket.destroy();
   });
@@ -218,7 +221,6 @@ async function connectFetch(endpoint: DamageEventEndpoint, link: DamageLink): Pr
     const status = response.status;
     if (status >= 300 && status < 400) {
       void response.body?.cancel().catch(() => {});
-      controller.abort();
       link.fail(new RelayError('component_failed', REDIRECT_REFUSAL));
       return;
     }
@@ -233,12 +235,11 @@ async function connectFetch(endpoint: DamageEventEndpoint, link: DamageLink): Pr
       }
       let detail: { error?: string; index?: number } | null = null;
       try { detail = JSON.parse(data.toString('utf8')); } catch {}
-      link.fail(responseError(status, detail));
+      link.fail(eventResponseError(status, detail));
       return;
     }
     if (!isEventStream(response.headers.get('content-type') ?? undefined)) {
       void response.body?.cancel().catch(() => {});
-      controller.abort();
       link.fail(new RelayError('protocol_error', 'Expected a text/event-stream response'));
       return;
     }
@@ -514,7 +515,9 @@ class DamageLink {
       if (clean) reader.resolve({ done: true, value: undefined });
       else reader.reject(error);
     }
-    this.abort();
+    const abort = this.abort;
+    this.abort = () => {};
+    abort();
   }
 }
 

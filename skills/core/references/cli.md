@@ -98,7 +98,7 @@ screen-relay audio inject <file|-> [--format wav|pcm-s16le]
 - `audio record <file|-> --duration DURATION` records desktop audio over a read-only audio tap: it does not take control or start video, and writes a 48 kHz stereo 16-bit WAV. Silence becomes zero samples, so the file lasts `--duration`, which is required: `500ms`, `3s`, `2m`, or a bare number of seconds, from 1 ms to 10 minutes. `-` writes the WAV to stdout and cannot be combined with `--json`.
 - `audio inject <file|-> [--format wav|pcm-s16le]` plays audio into the session microphone and exits after playback. It owns input while it runs: `busy` when a viewer or another client holds control, and `control_taken` if a viewer takes control. `-` reads stdin. The format comes from `--format`, then a `.wav` name, then a RIFF/WAVE header. WAV must be 16-bit PCM at 48000 Hz, mono or stereo (stereo is mixed to mono); raw needs `--format pcm-s16le` and must be mono 48 kHz s16le. MP3, M4A, Ogg, FLAC and other compressed files are `invalid_input`; convert first, for example `ffmpeg -i in.mp3 -ar 48000 -ac 1 -c:a pcm_s16le out.wav`.
 - Microphone input is Linux only: `audio inject` returns `audio_unavailable` (exit 1) elsewhere, and `audio record` returns it when the session has no desktop audio output, such as `audio.output: off`. Both commands return `invalid_option` against a local session started with `--tls-cert` or one whose `--bind` is a specific non-loopback address; use a loopback HTTP origin or a public HTTPS origin whose certificate the system trusts.
-- `--duration` applies only to `record`, and `--format` only to `inject`.
+- For `audio`, `--duration` applies only to `record`, and `--format` only to `inject`.
 
 ## Skills
 
