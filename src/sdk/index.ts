@@ -158,6 +158,7 @@ function nodeRequest<Result>(server: Server, where: Extract<Plan, { kind: 'node'
       response.once('close', () => { if (!response.complete) incomplete(); });
       response.once('end', () => settle(() => {
         const status = response.statusCode ?? 0;
+        responseBytes = undefined;
         const data = bytes.take();
         if (status >= 400) {
           let detail: { error?: string; index?: number } | null = null;

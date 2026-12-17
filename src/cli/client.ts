@@ -149,6 +149,7 @@ function jpegDimensions(data: Uint8Array): { width: number; height: number } | u
   const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
   let offset = 2;
   let dimensions: { width: number; height: number } | undefined;
+  let sofMarker = 0;
   let frameComponents: Set<number> | undefined;
   const dqt = new Set<number>();
   const dht = new Set<number>();
@@ -171,6 +172,10 @@ function jpegDimensions(data: Uint8Array): { width: number; height: number } | u
         const pq = data[pos] >> 4, tq = data[pos] & 0x0f;
         const step = 1 + (pq === 0 ? 64 : 128);
         if (pq > 1 || tq > 3 || pos + step > segmentEnd) return undefined;
+        for (let i = 0; i < 64; i++) {
+          const quant = pq === 0 ? data[pos + 1 + i] : view.getUint16(pos + 1 + i * 2, false);
+          if (quant === 0) return undefined;
+        }
         dqt.add(tq);
         pos += step;
       }
@@ -182,8 +187,14 @@ function jpegDimensions(data: Uint8Array): { width: number; height: number } | u
         const tc = data[pos] >> 4, th = data[pos] & 0x0f;
         if (tc > 1 || th > 3) return undefined;
         let symbols = 0;
-        for (let k = 0; k < 16; k++) symbols += data[pos + 1 + k];
-        if (pos + 17 + symbols > segmentEnd) return undefined;
+        let codes = 0;
+        for (let k = 0; k < 16; k++) {
+          const count = data[pos + 1 + k];
+          symbols += count;
+          codes = (codes << 1) + count;
+          if (codes > (1 << (k + 1))) return undefined;
+        }
+        if (symbols === 0 || symbols > 256 || pos + 17 + symbols > segmentEnd) return undefined;
         dht.add((tc << 4) | th);
         pos += 17 + symbols;
       }
@@ -197,20 +208,25 @@ function jpegDimensions(data: Uint8Array): { width: number; height: number } | u
       for (let i = 0; i < components; i++) {
         const id = data[offset + 8 + i * 3];
         const sampling = data[offset + 9 + i * 3];
+        const h = sampling >> 4, v = sampling & 0x0f;
         const tq = data[offset + 10 + i * 3];
-        if (!(sampling >> 4) || !(sampling & 0x0f) || tq > 3 || !dqt.has(tq)) return undefined;
+        if (h < 1 || h > 4 || v < 1 || v > 4 || tq > 3 || !dqt.has(tq)) return undefined;
         ids.add(id);
       }
       if (ids.size !== components) return undefined;
       const height = view.getUint16(offset + 3, false), width = view.getUint16(offset + 5, false);
       if (!width || !height) return undefined;
       dimensions = { width, height };
+      sofMarker = marker;
       frameComponents = ids;
     } else if (marker === 0xda) {
       if (!dimensions || !frameComponents || segmentLength < 6) return undefined;
       const scanComponents = data[offset + 2];
       if (scanComponents < 1 || scanComponents > frameComponents.size || segmentLength !== 6 + 2 * scanComponents) return undefined;
-      const ss = data[offset + 3 + scanComponents * 2], se = data[offset + 4 + scanComponents * 2];
+      const ss = data[offset + 3 + scanComponents * 2];
+      const se = data[offset + 4 + scanComponents * 2];
+      const ahAl = data[offset + 5 + scanComponents * 2];
+      if (sofMarker !== 0xc2 && (ss !== 0 || se !== 63 || ahAl !== 0)) return undefined;
       const selectors = new Set<number>();
       for (let i = 0; i < scanComponents; i++) {
         const selector = data[offset + 3 + i * 2];
