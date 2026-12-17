@@ -18,13 +18,17 @@ class DamageStream {
   static constexpr std::size_t max_wire_rects = 64;
   static constexpr std::int64_t keepalive_interval_us = 15000000;
 
-  /// Registers a subscriber that owes a ready event; sets first_subscriber on the 0 to 1 transition.
-  std::uint64_t subscribe(int width, int height, bool& first_subscriber) {
+  /// Registers a subscriber that owes a ready event; sets first_epoch on the 0 to 1 transition.
+  std::uint64_t subscribe(int width, int height, std::uint64_t& first_epoch) {
     std::lock_guard<std::mutex> lock(mutex_);
-    first_subscriber = false;
+    first_epoch = 0;
     if (subscribers_.size() >= max_subscribers) return 0;
     Subscriber sub;
     sub.id = ++next_id_;
+    if (subscribers_.empty()) {
+      ++epoch_;
+      first_epoch = epoch_;
+    }
     if (armed_) {
       sub.awaiting_ready = false;
       sub.ready_pending = true;
@@ -35,12 +39,11 @@ class DamageStream {
     }
     const std::uint64_t id = sub.id;
     subscribers_.push_back(std::move(sub));
-    first_subscriber = subscribers_.size() == 1;
     return id;
   }
 
-  /// Marks observation armed at the given surface size and queues ready frames for waiting subscribers.
-  bool markArmed(int width, int height) {
+  /// Marks observation armed for the epoch at the given surface size and queues ready frames for waiting subscribers.
+  bool markArmed(std::uint64_t epoch, int width, int height) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (subscribers_.empty()) {
       armed_ = false;
@@ -48,6 +51,7 @@ class DamageStream {
       armed_height_ = 0;
       return false;
     }
+    if (epoch != epoch_) return false;
     armed_ = true;
     armed_width_ = width;
     armed_height_ = height;
@@ -72,6 +76,7 @@ class DamageStream {
       subscribers_.erase(it);
       last_subscriber = subscribers_.empty();
       if (last_subscriber) {
+        ++epoch_;
         armed_ = false;
         armed_width_ = 0;
         armed_height_ = 0;
@@ -85,6 +90,10 @@ class DamageStream {
   bool publish(const DamageEvent& event) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (event.kind == DamageKind::none || subscribers_.empty()) return false;
+    if (armed_ && event.width > 0 && event.height > 0) {
+      armed_width_ = event.width;
+      armed_height_ = event.height;
+    }
     DamageEvent normalized = event;
     if (normalized.kind == DamageKind::rects && normalized.rects.size() > max_wire_rects) {
       normalized.kind = DamageKind::full;
@@ -138,6 +147,13 @@ class DamageStream {
     return true;
   }
 
+  /// Reports whether the subscriber still owes its first ready event.
+  bool awaitingReady(std::uint64_t id) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const Subscriber* sub = find(id);
+    return sub && sub->awaiting_ready;
+  }
+
   /// Reports whether the subscriber still owes any payload.
   bool hasPending(std::uint64_t id) const {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -148,6 +164,7 @@ class DamageStream {
   /// Drops every subscriber without emitting anything.
   void closeAll() {
     std::lock_guard<std::mutex> lock(mutex_);
+    ++epoch_;
     subscribers_.clear();
     armed_ = false;
     armed_width_ = 0;
@@ -160,9 +177,9 @@ class DamageStream {
            std::to_string(height) + "}\n\n";
   }
 
-  /// Formats the SSE damage event, replacing oversized rectangle lists with a full-surface flag.
+  /// Formats the SSE damage event for an already-normalized event.
   static std::string formatDamage(const DamageEvent& event) {
-    const bool full = event.kind == DamageKind::full || event.rects.size() > max_wire_rects;
+    const bool full = event.kind == DamageKind::full;
     std::string payload = "id: " + std::to_string(event.sequence) + "\nevent: damage\ndata: {\"sequence\":" +
                           std::to_string(event.sequence) + ",\"timestamp_us\":" +
                           std::to_string(event.timestamp_us) + ",\"width\":" +
@@ -213,6 +230,7 @@ class DamageStream {
   mutable std::mutex mutex_;
   std::deque<Subscriber> subscribers_;
   std::uint64_t next_id_ = 0;
+  std::uint64_t epoch_ = 0;
   bool armed_ = false;
   int armed_width_ = 0;
   int armed_height_ = 0;
