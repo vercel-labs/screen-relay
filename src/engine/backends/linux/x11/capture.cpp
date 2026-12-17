@@ -199,6 +199,22 @@ class X11CaptureSource final : public CaptureSource {
     out = rects;
     return true;
   }
+  DamageReport consumeDamage() override {
+    if (resized) {
+      pending_damage = true;
+      return {DamageKind::none, {}};
+    }
+    collectDamage();
+    if (!rects_valid || rects.empty()) return {DamageKind::none, {}};
+    rects_valid = false;
+    DamageReport report{DamageKind::rects, std::move(rects)};
+    rects.clear();
+    return report;
+  }
+  DamageReport captureDamage() override {
+    if (!rects_valid || rects.empty()) return {DamageKind::none, {}};
+    return {DamageKind::rects, rects};
+  }
   void collectDamage() {
     XDamageSubtract(display, damage, None, parts);
     rects.clear(); rects_valid = false;

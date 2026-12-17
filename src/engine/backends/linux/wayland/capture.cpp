@@ -8,6 +8,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
+#include <cstring>
 #include <exception>
 #include <limits>
 #include <memory>
@@ -126,9 +127,21 @@ class WaylandCaptureSource final : public CaptureSource {
   std::array<std::unique_ptr<Buffer>, 3> buffers;
   std::unique_ptr<Frame> frame;
   std::vector<DamageRect> damage;
+  DamageReport last_capture_damage;
   const int width, height;
   int current = -1;
   unsigned failures = 0;
+  bool streaming = false;
+  bool check_baseline_change = false;
+
+  static bool framesEqual(const Buffer& a, const Buffer& b) {
+    if (a.width != b.width || a.height != b.height || a.format != b.format) return false;
+    const size_t rowBytes = size_t(a.width) * 4u;
+    for (int row = 0; row < a.height; ++row) {
+      if (std::memcmp(a.data + size_t(row) * a.stride, b.data + size_t(row) * b.stride, rowBytes) != 0) return false;
+    }
+    return true;
+  }
 
   void request(int target, bool damageCopy) {
     auto next = std::make_unique<Frame>();
@@ -179,9 +192,8 @@ class WaylandCaptureSource final : public CaptureSource {
       const int target = frame->target;
       const bool damageCopy = frame->damageCopy;
       frame.reset();
-      if (!damageCopy) throw std::runtime_error("Wayland screencopy failed");
       if (++failures >= 3) throw std::runtime_error("Wayland screencopy failed three consecutive times");
-      request(target, true);
+      request(target, damageCopy);
       return false;
     }
     if (frame->ready) {
@@ -190,14 +202,22 @@ class WaylandCaptureSource final : public CaptureSource {
       auto& buffer = *buffers[target];
       buffer.orient(frame->flags & ZWLR_SCREENCOPY_FRAME_V1_FLAGS_Y_INVERT);
       failures = 0;
+      bool emit = damageCopy;
       if (damageCopy) {
-        damage.insert(damage.end(), frame->damage.begin(), frame->damage.end());
-        if (damage.size() > max_damage_rects) damage = {{0, 0, width, height}};
+        const bool suppress = check_baseline_change && current >= 0 && buffers[current] &&
+                              framesEqual(*buffers[current], buffer);
+        check_baseline_change = false;
+        if (suppress) {
+          emit = false;
+        } else {
+          damage.insert(damage.end(), frame->damage.begin(), frame->damage.end());
+          if (damage.size() > max_damage_rects) damage = {{0, 0, width, height}};
+        }
         current = target;
       }
       frame.reset();
       if (damageCopy) request(1 - target, true);
-      return damageCopy;
+      return emit;
     }
     if (frame->bufferDone && !frame->copied) copy();
     return false;
@@ -268,18 +288,74 @@ class WaylandCaptureSource final : public CaptureSource {
   bool cursorSupported() const override { return false; }
   bool drainDamage() override { return dispatch(0); }
 
+  static DamageReport reportFrom(std::vector<DamageRect> rects, int width, int height) {
+    if (rects.empty()) return {DamageKind::none, {}};
+    if (rects.size() == 1 && rects[0].x == 0 && rects[0].y == 0 &&
+        rects[0].width == width && rects[0].height == height) {
+      return {DamageKind::full, {}};
+    }
+    return {DamageKind::rects, std::move(rects)};
+  }
+
+  void setDamageObserve(bool enabled) override {
+    if (enabled) {
+      if (frame) {
+        frame.reset();
+        flush();
+      }
+      damage.clear();
+      last_capture_damage = {};
+      captureBlocking(0);
+      current = 0;
+      check_baseline_change = true;
+      request(1, true);
+      flush();
+      if (streaming) damage = {{0, 0, width, height}};
+    } else if (!streaming) {
+      if (frame) {
+        frame.reset();
+        flush();
+      }
+      current = -1;
+      check_baseline_change = false;
+      damage.clear();
+      last_capture_damage = {};
+    }
+  }
+
+  DamageReport consumeDamage() override {
+    DamageReport report = reportFrom(std::move(damage), width, height);
+    damage.clear();
+    return report;
+  }
+  DamageReport captureDamage() override {
+    DamageReport report = std::move(last_capture_damage);
+    last_capture_damage = {};
+    return report;
+  }
+
   FrameView capture() override {
     captureBlocking(2);
     return buffers[2]->view();
   }
 
-  FrameView captureChanged(bool) override {
+  FrameView captureChanged(bool full) override {
+    streaming = true;
     if (current < 0) {
+      if (frame) {
+        frame.reset();
+        flush();
+      }
       captureBlocking(0);
       current = 0;
       request(1, true);
       flush();
+    } else if (!frame) {
+      request(1 - current, true);
+      flush();
     }
+    last_capture_damage = reportFrom(damage, width, height);
+    if (full) damage.clear();
     return buffers[current]->view();
   }
 
