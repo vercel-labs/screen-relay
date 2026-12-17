@@ -133,7 +133,7 @@ A WebRTC session carries the same desktop audio on its own Opus track. The track
 
 ## Damage events
 
-`GET /events` streams desktop damage as Server-Sent Events with `text/event-stream`. When the session has a token, `/events` requires the session bearer token, matching `/screenshot.png` and `/windows`; a grant cannot open it. Up to 8 clients can subscribe at once; another gets `503 busy`. The engine observes damage only while at least one client is subscribed. With no video viewer connected, it reports damage without encoding video. On Wayland, `wlr-screencopy` delivers damage through `copy_with_damage` while subscribed, still with zero H.264 encoding, and cancels the request when the last subscriber disconnects.
+`GET /events` streams desktop damage as Server-Sent Events with `text/event-stream`. When the session has a token, `/events` requires the session bearer token, matching `/screenshot.png` and `/windows`; a grant cannot open it. Up to 8 clients can subscribe at once; another gets `503 busy`. The engine observes damage only while at least one client is subscribed. With no video viewer connected, it reports damage without encoding video. On Wayland, `wlr-screencopy` delivers damage through `copy_with_damage` while subscribed, still with zero H.264 encoding; when no video stream has started, disconnecting the last subscriber cancels the pending `copy_with_damage` request.
 
 Each connection starts with a `ready` event carrying the desktop size:
 

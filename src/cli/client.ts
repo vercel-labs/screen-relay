@@ -149,6 +149,7 @@ function jpegDimensions(data: Uint8Array): { width: number; height: number } | u
   const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
   let offset = 2;
   let dimensions: { width: number; height: number } | undefined;
+  let frameComponents: Set<number> | undefined;
   while (offset < data.length) {
     if (data[offset] !== 0xff) return undefined;
     while (offset < data.length && data[offset] === 0xff) offset++;
@@ -164,14 +165,24 @@ function jpegDimensions(data: Uint8Array): { width: number; height: number } | u
       if (segmentLength < 11) return undefined;
       const components = data[offset + 7];
       if (components < 1 || segmentLength !== 8 + 3 * components) return undefined;
+      const ids = new Set<number>();
+      for (let i = 0; i < components; i++) ids.add(data[offset + 8 + i * 3]);
+      if (ids.size !== components) return undefined;
       const height = view.getUint16(offset + 3, false), width = view.getUint16(offset + 5, false);
       if (!width || !height) return undefined;
       dimensions = { width, height };
+      frameComponents = ids;
     } else if (marker === 0xda) {
-      if (!dimensions || segmentLength < 6) return undefined;
+      if (!dimensions || !frameComponents || segmentLength < 6) return undefined;
       const scanComponents = data[offset + 2];
-      if (scanComponents < 1 || segmentLength !== 6 + 2 * scanComponents) return undefined;
-      if (offset + segmentLength + 2 > data.length || data[data.length - 2] !== 0xff || data[data.length - 1] !== 0xd9) return undefined;
+      if (scanComponents < 1 || scanComponents > frameComponents.size || segmentLength !== 6 + 2 * scanComponents) return undefined;
+      const selectors = new Set<number>();
+      for (let i = 0; i < scanComponents; i++) {
+        const selector = data[offset + 3 + i * 2];
+        if (!frameComponents.has(selector) || selectors.has(selector)) return undefined;
+        selectors.add(selector);
+      }
+      if (offset + segmentLength + 3 > data.length || data[data.length - 2] !== 0xff || data[data.length - 1] !== 0xd9) return undefined;
       return dimensions;
     }
     offset += segmentLength;

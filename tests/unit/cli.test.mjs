@@ -940,10 +940,13 @@ function sof0(width, height, components = 3) {
   return sof;
 }
 
+function sos(selector) {
+  return Buffer.from([0xff, 0xda, 0x00, 0x08, 0x01, selector, 0x00, 0x00, 0x3f, 0x00]);
+}
+
 function jpegImage(width, height) {
   const app0 = Buffer.from([0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01, 0x01, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00]);
-  const sos = Buffer.from([0xff, 0xda, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3f, 0x00, 0x12, 0x34]);
-  return Buffer.concat([Buffer.from([0xff, 0xd8]), app0, Buffer.from([0xff]), sof0(width, height), sos, Buffer.from([0xff, 0xd9])]);
+  return Buffer.concat([Buffer.from([0xff, 0xd8]), app0, Buffer.from([0xff]), sof0(width, height), sos(1), Buffer.from([0x12, 0x34, 0xff, 0xd9])]);
 }
 
 async function runCli(argv) {
@@ -1038,6 +1041,8 @@ test('screenshot rejects malformed or incomplete JPEG responses', async () => {
       ['SOF with zero components', Buffer.concat([Buffer.from([0xff, 0xd8]), zeroComponents, Buffer.from([0xff, 0xd9])])],
       ['SOF length below the minimum', Buffer.concat([Buffer.from([0xff, 0xd8]), shortSof, Buffer.from([0xff, 0xd9])])],
       ['SOF length mismatched with components', Buffer.concat([Buffer.from([0xff, 0xd8]), mismatchedSof, Buffer.from([0xff, 0xd9])])],
+      ['SOS without entropy data', Buffer.concat([Buffer.from([0xff, 0xd8]), sof0(320, 240), sos(1), Buffer.from([0xff, 0xd9])])],
+      ['SOS referencing an undeclared component', Buffer.concat([Buffer.from([0xff, 0xd8]), sof0(320, 240, 1), sos(2), Buffer.from([0x12, 0x34, 0xff, 0xd9])])],
       ['early EOI before SOF', Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xd9]), valid.subarray(2)])],
     ];
     for (const [name, jpeg] of cases) {

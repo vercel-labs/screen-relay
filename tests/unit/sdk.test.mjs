@@ -633,6 +633,30 @@ for (const [transport, extra] of sseTransports) {
     });
   });
 
+  test(`${transport} damage events accept a UTF-8 BOM at the start of the stream`, async () => {
+    for (const split of [false, true]) {
+      const server = createServer(async (request, response) => {
+        response.writeHead(200, { 'content-type': 'text/event-stream' });
+        const bom = Buffer.from([0xef, 0xbb, 0xbf]);
+        if (!split) {
+          response.write(bom);
+          response.write(sseReady(800, 600));
+          return;
+        }
+        response.write(bom.subarray(0, 2));
+        await new Promise(resolve => setTimeout(resolve, 20));
+        response.write(bom.subarray(2));
+        await new Promise(resolve => setTimeout(resolve, 20));
+        response.write(sseReady(800, 600));
+      });
+      await withServer(server, async (url) => {
+        const stream = await damageEvents({ ...extra, url, timeout: 5000 });
+        assert.deepEqual(stream.surface, { width: 800, height: 600 });
+        stream.close();
+      });
+    }
+  });
+
   test(`${transport} damage events reject overlong SSE lines`, async () => {
     let closed;
     const server = createServer((request, response) => {
@@ -784,6 +808,50 @@ for (const [transport, extra] of sseTransports) {
     await withServer(fakeStream, async (url) => {
       await assert.rejects(damageEvents({ ...extra, url, timeout: 5000 }), { code: 'PROTOCOL_ERROR', reason: 'protocol_error' });
     });
+    const combined = createServer((request, response) => {
+      response.setHeader('Content-Type', 'text/event-stream; charset=utf-8, text/html');
+      response.end(sseReady(800, 600));
+    });
+    await withServer(combined, async (url) => {
+      await assert.rejects(damageEvents({ ...extra, url, timeout: 5000 }), { code: 'PROTOCOL_ERROR', reason: 'protocol_error' });
+    });
+  });
+
+  test(`${transport} damage events parse fragmented error bodies and reject oversized ones`, async () => {
+    const fragmented = createServer(async (request, response) => {
+      response.writeHead(503, { 'content-type': 'application/json' });
+      for (const byte of Buffer.from('{"error":"busy"}')) {
+        response.write(Buffer.from([byte]));
+        await new Promise(resolve => setTimeout(resolve, 1));
+      }
+      response.end();
+    });
+    await withServer(fragmented, async (url) => {
+      await assert.rejects(damageEvents({ ...extra, url, timeout: 5000 }), { code: 'BUSY', reason: 'busy' });
+    });
+    let closed;
+    const oversized = createServer((request, response) => {
+      response.on('error', () => {});
+      closed = new Promise(resolve => response.on('close', resolve));
+      response.writeHead(503, { 'content-type': 'application/json' });
+      const chunk = Buffer.alloc(1024, 0x78);
+      const limit = 8 * 1024 * 1024 + chunk.length * 2;
+      let sent = 0;
+      const pump = () => {
+        try {
+          while (sent < limit && !response.destroyed) {
+            sent += chunk.length;
+            if (!response.write(chunk)) { response.once('drain', pump); return; }
+          }
+          if (!response.destroyed) response.end();
+        } catch {}
+      };
+      pump();
+    });
+    await withServer(oversized, async (url) => {
+      await assert.rejects(damageEvents({ ...extra, url, timeout: 10000 }), { code: 'PROTOCOL_ERROR', reason: 'protocol_error' });
+      await closed;
+    });
   });
 
   test(`${transport} damage events honor abort signals before and after ready`, async () => {
@@ -816,6 +884,16 @@ for (const [transport, extra] of sseTransports) {
     });
   });
 }
+
+test('fetch damage events reject duplicate content-type headers', async () => {
+  const server = createServer((request, response) => {
+    response.setHeader('Content-Type', ['text/event-stream; charset=utf-8', 'text/html']);
+    response.end(sseReady(800, 600));
+  });
+  await withServer(server, async (url) => {
+    await assert.rejects(damageEvents({ url, timeout: 5000 }), { code: 'PROTOCOL_ERROR', reason: 'protocol_error' });
+  });
+});
 
 test('damage events coalesce the queue tail when the local queue overflows', async () => {
   const server = createServer((request, response) => {
