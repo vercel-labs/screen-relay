@@ -67,6 +67,7 @@ struct DamageEvent {
 };
 
 using DamageCallback = std::function<void(DamageEvent)>;
+using DamageReadyCallback = std::function<void(int width, int height)>;
 
 /** Platform capture source providing damage wakeups, pixels or native GPU surfaces, and optional cursor images. */
 class CaptureSource {

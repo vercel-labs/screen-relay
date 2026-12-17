@@ -118,7 +118,7 @@ class ScaledCaptureSource final : public CaptureSource {
   DamageReport consumeDamage() override {
     DamageReport report = inner_->consumeDamage();
     if (report.kind == DamageKind::none) return report;
-    if (state_ == SourceState::shadowed) state_ = SourceState::awaiting_full;
+    state_ = SourceState::awaiting_full;
     if (report.kind == DamageKind::full) return report;
     std::vector<DamageRect> mapped = mapToStream(report.rects);
     if (mapped.empty()) return {DamageKind::none, {}};

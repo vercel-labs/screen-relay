@@ -710,6 +710,10 @@ void StreamHub::setDamageSink(DamageCallback sink) {
   capture_.setDamageCallback(std::move(sink));
 }
 
+void StreamHub::setDamageReadySink(DamageReadyCallback on_ready) {
+  capture_.setDamageReadyCallback(std::move(on_ready));
+}
+
 void StreamHub::setDamageObserved(bool enabled) {
   capture_.setDamageObserver(enabled);
 }

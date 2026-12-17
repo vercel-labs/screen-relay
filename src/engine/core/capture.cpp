@@ -251,6 +251,7 @@ struct CaptureEncoder::Impl {
   CaptureSourceFactory source_factory;
   EncoderFactories encoder_factories;
   mutable std::mutex mutex;
+  std::mutex sink_mutex;
   std::condition_variable ready;
   std::thread worker;
   Wake wake_event;
@@ -264,6 +265,10 @@ struct CaptureEncoder::Impl {
   uint64_t admit_until_us = 0;
   bool active = false, paused = false;
   DamageCallback on_damage;
+  DamageReadyCallback on_damage_ready;
+  bool has_damage_sink = false;
+  uint64_t damage_observe_gen = 0;
+  uint64_t damage_sequence = 0;
   bool damage_observing = false;
   int stream_width = 0, stream_height = 0;
   CaptureStats counters;
@@ -341,8 +346,9 @@ struct CaptureEncoder::Impl {
       }
       ready.notify_all();
 
-      bool dirty = true, force_idr = true;
+      bool source_dirty = false, video_dirty = true, force_idr = true;
       uint64_t seen_revision = 0;
+      uint64_t seen_observe_gen = 0;
       uint64_t next_tag = 0;
       int64_t last_pts = -1;
       unsigned consecutive_capture_failures = 0;
@@ -350,7 +356,6 @@ struct CaptureEncoder::Impl {
       std::vector<DamageRect> rects;
       std::deque<SubmittedJob> pending_jobs;
       std::vector<EncodeResult> completed;
-      uint64_t damage_sequence = 0;
       bool source_observing = false;
 
       const auto frame_interval = std::chrono::nanoseconds(1000000000LL / std::max(1u, settings.fps));
@@ -397,7 +402,7 @@ struct CaptureEncoder::Impl {
             std::vector<EncodeResult> discarded;
             p->controller.active().flush(discarded);
             pending_jobs.clear();
-            dirty = true;
+            video_dirty = true;
             force_idr = true;
             reset_refinement();
             if (!decision.switched_to_software) {
@@ -452,7 +457,7 @@ struct CaptureEncoder::Impl {
             std::vector<EncodeResult> discarded;
             p->controller.active().flush(discarded);
             pending_jobs.clear();
-            dirty = true;
+            video_dirty = true;
             force_idr = true;
             reset_refinement();
             return;
@@ -472,7 +477,7 @@ struct CaptureEncoder::Impl {
             std::vector<EncodeResult> discarded;
             p->controller.active().flush(discarded);
             pending_jobs.clear();
-            dirty = true;
+            video_dirty = true;
             force_idr = true;
             reset_refinement();
             return;
@@ -480,33 +485,54 @@ struct CaptureEncoder::Impl {
         }
       };
 
-      auto emit_damage = [&](DamageKind kind, std::vector<DamageRect> raw_rects) {
-        DamageCallback callback;
-        bool observing = false;
-        {
-          std::lock_guard<std::mutex> lock(mutex);
-          callback = on_damage;
-          observing = damage_observing;
+      auto emit_damage = [&](DamageReport report) {
+        if (report.kind == DamageKind::none) return;
+        if (report.kind == DamageKind::rects) {
+          auto& rects = report.rects;
+          size_t kept = 0;
+          for (size_t i = 0; i < rects.size(); ++i) {
+            const DamageRect rect = rects[i];
+            const int64_t x0 = std::clamp<int64_t>(int64_t(rect.x), 0, width);
+            const int64_t y0 = std::clamp<int64_t>(int64_t(rect.y), 0, height);
+            const int64_t x1 = std::clamp<int64_t>(int64_t(rect.x) + int64_t(rect.width), x0, width);
+            const int64_t y1 = std::clamp<int64_t>(int64_t(rect.y) + int64_t(rect.height), y0, height);
+            if (x1 <= x0 || y1 <= y0) continue;
+            rects[kept++] = {int(x0), int(y0), int(x1 - x0), int(y1 - y0)};
+          }
+          rects.resize(kept);
+          if (rects.empty()) return;
+        } else {
+          report.rects.clear();
         }
-        if (!observing || !callback || kind == DamageKind::none) return;
+        std::lock_guard<std::mutex> lock(sink_mutex);
+        if (!on_damage) return;
         DamageEvent event;
         event.width = width;
         event.height = height;
-        event.kind = kind;
-        if (kind == DamageKind::rects) {
-          for (const auto& rect : raw_rects) {
-            const int64_t x0 = std::clamp<int64_t>(int64_t(rect.x), 0, width);
-            const int64_t y0 = std::clamp<int64_t>(int64_t(rect.y), 0, height);
-            const int64_t x1 = std::clamp<int64_t>(int64_t(rect.x) + rect.width, x0, width);
-            const int64_t y1 = std::clamp<int64_t>(int64_t(rect.y) + rect.height, y0, height);
-            if (x1 > x0 && y1 > y0) event.rects.push_back({int(x0), int(y0), int(x1 - x0), int(y1 - y0)});
-          }
-          if (event.rects.empty()) return;
-        }
+        event.kind = report.kind;
+        event.rects = std::move(report.rects);
         event.sequence = ++damage_sequence;
         event.timestamp_us =
             std::chrono::duration_cast<std::chrono::microseconds>(Clock::now().time_since_epoch()).count();
-        callback(std::move(event));
+        try {
+          on_damage(std::move(event));
+        } catch (const std::exception& e) {
+          std::fprintf(stderr, "damage callback failed: %s\n", e.what());
+        } catch (...) {
+          std::fprintf(stderr, "damage callback failed\n");
+        }
+      };
+
+      auto emit_ready = [&](int w, int h) {
+        std::lock_guard<std::mutex> lock(sink_mutex);
+        if (!on_damage_ready) return;
+        try {
+          on_damage_ready(w, h);
+        } catch (const std::exception& e) {
+          std::fprintf(stderr, "damage ready callback failed: %s\n", e.what());
+        } catch (...) {
+          std::fprintf(stderr, "damage ready callback failed\n");
+        }
       };
 
       auto apply_source_change = [&](SourceChange change) {
@@ -514,10 +540,6 @@ struct CaptureEncoder::Impl {
         p->controller.active().flush(discarded);
         pending_jobs.clear();
         open_pipeline(change == SourceChange::replace);
-        if (source_observing) {
-          source->setDamageObserve(true);
-          emit_damage(DamageKind::full, {});
-        }
         syncEncoderStats(p->controller);
         {
           std::lock_guard<std::mutex> lock(mutex);
@@ -525,12 +547,23 @@ struct CaptureEncoder::Impl {
           stream_height = height;
           counters.cursor_supported = source->cursorSupported();
         }
-        dirty = true;
+        source_dirty = false;
+        video_dirty = true;
         force_idr = true;
         reset_refinement();
         consecutive_capture_failures = 0;
         retry_after = Clock::time_point{};
         if (on_resize) on_resize(width, height);
+        if (source_observing) {
+          source->setDamageObserve(true);
+          source->drainDamage();
+          (void)source->consumeDamage();
+          emit_damage({DamageKind::full, {}});
+          if (source->drainDamage()) {
+            source_dirty = true;
+            video_dirty = true;
+          }
+        }
       };
 
       while (true) {
@@ -539,7 +572,10 @@ struct CaptureEncoder::Impl {
           apply_source_change(change);
           continue;
         }
-        if (source->drainDamage()) dirty = true;
+        if (source->drainDamage()) {
+          source_dirty = true;
+          video_dirty = true;
+        }
         drain_results(false);
 
         uint32_t gen = 0;
@@ -555,14 +591,14 @@ struct CaptureEncoder::Impl {
           if (revision != seen_revision) {
             seen_revision = revision;
             keyframe_requested = false;
-            dirty = true;
+            video_dirty = true;
             force_idr = true;
             reset_refinement();
             refresh_cursor = true;
             flush_for_revision = true;
           } else if (keyframe_requested) {
             keyframe_requested = false;
-            dirty = true;
+            video_dirty = true;
             force_idr = true;
             reset_refinement();
             refresh_cursor = true;
@@ -574,15 +610,17 @@ struct CaptureEncoder::Impl {
           pending_jobs.clear();
           inflight_pipeline = 0;
         }
-        bool observing = false, video_streaming = false;
+        bool observing = false, video_active = false;
+        uint64_t observe_gen = 0;
         {
           std::lock_guard<std::mutex> lock(mutex);
           if (stopping) break;
           gen = generation;
           rev = revision;
           rate = bitrate;
-          observing = damage_observing && bool(on_damage);
-          video_streaming = (gen != 0 && active && !paused);
+          observing = damage_observing && has_damage_sink;
+          observe_gen = damage_observe_gen;
+          video_active = (gen != 0 && active);
           cursor_active = gen != 0 && active && bool(publish_cursor);
           queue_empty = (sequence == acknowledged) && (inflight_pipeline == 0);
           const bool idr_blocked = force_idr && inflight_pipeline > 0;
@@ -593,19 +631,27 @@ struct CaptureEncoder::Impl {
                      inflight_pipeline < max_pipeline &&
                      sequence < std::numeric_limits<uint32_t>::max();
         }
-        if (observing != source_observing) {
+        if (observing != source_observing || (observing && observe_gen != seen_observe_gen)) {
           source_observing = observing;
+          seen_observe_gen = observe_gen;
           source->setDamageObserve(source_observing);
-          if (source_observing && !video_streaming) {
-            source->drainDamage();
-            (void)source->consumeDamage();
-            dirty = false;
+          if (source_observing) {
+            if (!admitted) {
+              source->drainDamage();
+              DamageReport discarded = source->consumeDamage();
+              source_dirty = false;
+              if (video_active && discarded.kind != DamageKind::none) {
+                video_dirty = true;
+                force_idr = true;
+              }
+            }
+            emit_ready(width, height);
+            if (source->drainDamage()) {
+              source_dirty = true;
+              video_dirty = true;
+              continue;
+            }
           }
-        }
-        if (!video_streaming && observing && dirty) {
-          dirty = false;
-          DamageReport report = source->consumeDamage();
-          emit_damage(report.kind, std::move(report.rects));
         }
 
         bool cursor_published = false;
@@ -618,14 +664,34 @@ struct CaptureEncoder::Impl {
 
         const auto now = Clock::now();
         const int64_t now_ns = int64_t(ns(now.time_since_epoch()));
-        const bool refinement_pending = !dirty && refining;
+        const bool refinement_pending = !video_dirty && refining;
         const auto refinement_pace = last_was_refinement ? frame_interval : refinement_delay;
         const bool refinement_ready = !refinement_pending || now >= last_publish + refinement_pace;
+        const bool video_capturing = admitted && now >= retry_after;
+        if (observing && source_dirty && !video_capturing) {
+          source_dirty = false;
+          DamageReport report = source->consumeDamage();
+          if (report.kind != DamageKind::none) {
+            emit_damage(std::move(report));
+            if (video_active) {
+              video_dirty = true;
+              force_idr = true;
+            }
+          }
+          if (source->drainDamage()) {
+            source_dirty = true;
+            video_dirty = true;
+            continue;
+          }
+        }
 
-        if (admitted && (dirty || (refinement_pending && queue_empty)) && now >= retry_after &&
+        if (admitted && (video_dirty || (refinement_pending && queue_empty)) && now >= retry_after &&
             refinement_ready && bucket.ready(now_ns)) {
-          bool refinement = !dirty;
+          bool refinement = !video_dirty;
+          const bool had_source_damage = !refinement && source_dirty;
           const bool captured_frame = !refinement;
+          video_dirty = false;
+          if (!refinement) source_dirty = false;
           const auto capture_start = Clock::now();
           const bool submit_idr = force_idr;
           void* native_handle = nullptr;
@@ -638,11 +704,9 @@ struct CaptureEncoder::Impl {
 
           try {
             assert(!refinement || (!submit_idr && last_pts >= 0));
-            dirty = false;
             auto captured = capture_start, converted = capture_start;
             const EncoderInput input_fmt = p->controller.inputFormat();
-            DamageKind frame_damage_kind = DamageKind::none;
-            std::vector<DamageRect> frame_damage_rects;
+            DamageReport frame_damage;
 
             if (!refinement) {
               const FrameView view = (input_fmt == EncoderInput::native_handle)
@@ -659,13 +723,13 @@ struct CaptureEncoder::Impl {
                         "invalid native capture frame");
                 native_handle = view.native_handle;
                 rects = {{view.x, view.y, view.width, view.height}};
-                if (observing) {
+                if (observing && had_source_damage) {
                   if (submit_idr) {
-                    frame_damage_kind = DamageKind::full;
-                  } else if (source->changedRects(frame_damage_rects)) {
-                    frame_damage_kind = DamageKind::rects;
+                    frame_damage = {DamageKind::full, {}};
+                  } else if (source->changedRects(frame_damage.rects)) {
+                    frame_damage.kind = DamageKind::rects;
                   } else {
-                    frame_damage_kind = DamageKind::full;
+                    frame_damage = {DamageKind::full, {}};
                   }
                 }
               } else {
@@ -705,9 +769,14 @@ struct CaptureEncoder::Impl {
                     continue;
                   }
                 }
-                if (observing && !refinement) {
-                  frame_damage_kind = had_rects ? DamageKind::rects : DamageKind::full;
-                  if (had_rects) frame_damage_rects = rects;
+                if (observing && had_source_damage) {
+                  if (submit_idr) {
+                    frame_damage = {DamageKind::full, {}};
+                  } else if (had_rects) {
+                    frame_damage = {DamageKind::rects, rects};
+                  } else {
+                    frame_damage = {DamageKind::full, {}};
+                  }
                 }
               }
               converted = Clock::now();
@@ -734,19 +803,19 @@ struct CaptureEncoder::Impl {
               if (decision.action == EncoderAction::fatal) {
                 throw std::runtime_error("encoder submit failed: " + decision.message);
               }
+              if (observing && !refinement && frame_damage.kind != DamageKind::none) {
+                emit_damage(std::move(frame_damage));
+              }
               std::vector<EncodeResult> discarded;
               p->controller.active().flush(discarded);
               pending_jobs.clear();
-              dirty = true;
+              video_dirty = true;
               force_idr = true;
               reset_refinement();
               if (!decision.switched_to_software) {
                 retry_after = Clock::now() + std::chrono::milliseconds(200);
               }
               continue;
-            }
-            if (observing && !refinement && frame_damage_kind != DamageKind::none) {
-              emit_damage(frame_damage_kind, std::move(frame_damage_rects));
             }
 
             pending_jobs.push_back(SubmittedJob{
@@ -756,6 +825,9 @@ struct CaptureEncoder::Impl {
             force_idr = false;
             bucket.spend(int64_t(ns(Clock::now().time_since_epoch())));
             drain_results(false);
+            if (observing && !refinement && frame_damage.kind != DamageKind::none) {
+              emit_damage(std::move(frame_damage));
+            }
           } catch (const std::exception& error) {
             const SourceChange change = source->pollChange();
             if (change != SourceChange::none) {
@@ -763,7 +835,7 @@ struct CaptureEncoder::Impl {
               continue;
             }
             std::fprintf(stderr, "capture: %s; retrying with IDR\n", error.what());
-            dirty = true;
+            video_dirty = true;
             force_idr = true;
             reset_refinement();
             pending_jobs.clear();
@@ -783,7 +855,7 @@ struct CaptureEncoder::Impl {
           if (candidate >= 0 && (timeout_ns < 0 || candidate < timeout_ns)) timeout_ns = candidate;
         };
         if (admitted) {
-          if (dirty) {
+          if (video_dirty) {
             add_wait(std::max<int64_t>(retry_after > now ? int64_t(ns(retry_after - now)) : 0, bucket.wait_ns(now_ns)));
           } else if (refinement_pending && queue_empty) {
             const auto due = std::max(retry_after, last_publish + refinement_pace);
@@ -904,9 +976,21 @@ void CaptureEncoder::requestKeyframe() {
 
 void CaptureEncoder::setDamageCallback(DamageCallback on_damage) {
   auto& i = *impl_;
+  bool present = false;
+  {
+    std::lock_guard<std::mutex> lock(i.sink_mutex);
+    i.on_damage = std::move(on_damage);
+    present = bool(i.on_damage);
+  }
   std::lock_guard<std::mutex> lock(i.mutex);
-  i.on_damage = std::move(on_damage);
+  i.has_damage_sink = present;
   i.wake();
+}
+
+void CaptureEncoder::setDamageReadyCallback(DamageReadyCallback on_ready) {
+  auto& i = *impl_;
+  std::lock_guard<std::mutex> lock(i.sink_mutex);
+  i.on_damage_ready = std::move(on_ready);
 }
 
 void CaptureEncoder::setDamageObserver(bool enabled) {
@@ -914,6 +998,7 @@ void CaptureEncoder::setDamageObserver(bool enabled) {
   std::lock_guard<std::mutex> lock(i.mutex);
   if (i.damage_observing == enabled) return;
   i.damage_observing = enabled;
+  if (enabled) ++i.damage_observe_gen;
   i.wake();
 }
 

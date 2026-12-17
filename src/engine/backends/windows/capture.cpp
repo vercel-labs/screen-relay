@@ -84,6 +84,11 @@ class Duplicator {
     std::lock_guard<std::mutex> lock(mutex);
     return !failure.empty();
   }
+  /// Throws the stored Desktop Duplication failure if the worker has stopped.
+  void checkFailure() {
+    std::lock_guard<std::mutex> lock(mutex);
+    if (!failure.empty()) throw std::runtime_error(failure);
+  }
   Duplicator() : display(windows::findOutput()) {
     level = display.level();
     std::tie(width, height) = display.streamSize();
@@ -197,6 +202,7 @@ class WindowsCapture final : public CaptureSource {
     return pendingFull || !pending.empty();
   }
   DamageReport consumeDamage() override {
+    duplicator->checkFailure();
     std::lock_guard<std::mutex> lock(mutex);
     if (!pendingFull && pending.empty()) return {DamageKind::none, {}};
     if (pendingFull) {

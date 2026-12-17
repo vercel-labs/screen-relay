@@ -23,10 +23,16 @@ struct FakeSourceState {
   std::mutex damage_mutex;
   std::deque<relay::DamageReport> damage_reports;
   std::vector<relay::DamageRect> changed_rects;
+  std::optional<relay::DamageReport> queue_after_consume;
+  bool pending_local_damage = false;
   void damage() { wake.signal(); }
   void pushDamage(relay::DamageKind kind, std::vector<relay::DamageRect> rects = {}) {
     std::lock_guard<std::mutex> lock(damage_mutex);
     damage_reports.push_back({kind, std::move(rects)});
+  }
+  void queueDamageOnConsume(relay::DamageKind kind, std::vector<relay::DamageRect> rects = {}) {
+    std::lock_guard<std::mutex> lock(damage_mutex);
+    queue_after_consume = relay::DamageReport{kind, std::move(rects)};
   }
   void setChangedRects(std::vector<relay::DamageRect> rects) {
     std::lock_guard<std::mutex> lock(damage_mutex);
@@ -39,7 +45,13 @@ class FakeSource final : public relay::CaptureSource {
   explicit FakeSource(std::shared_ptr<FakeSourceState> state) : state_(std::move(state)), pixels_(640 * 360 * 4) {}
   relay::WaitHandle fd() const override { return state_->wake.handle(); }
   std::pair<int, int> dimensions() const override { return {640, 360}; }
-  bool drainDamage() override { return state_->wake.consume(); }
+  bool drainDamage() override {
+    const bool signaled = state_->wake.consume();
+    std::lock_guard<std::mutex> lock(state_->damage_mutex);
+    const bool local = state_->pending_local_damage;
+    state_->pending_local_damage = false;
+    return signaled || local;
+  }
   relay::PixelFormat pixelFormat() const override { return relay::PixelFormat::BGRA; }
   bool cursorSupported() const override { return true; }
   std::optional<relay::CursorImage> cursor(bool force) override {
@@ -56,13 +68,28 @@ class FakeSource final : public relay::CaptureSource {
   relay::DamageReport consumeDamage() override {
     ++state_->consume_damage_calls;
     std::lock_guard<std::mutex> lock(state_->damage_mutex);
-    if (state_->damage_reports.empty()) return {relay::DamageKind::none, {}};
-    relay::DamageReport report = std::move(state_->damage_reports.front());
-    state_->damage_reports.pop_front();
+    relay::DamageReport report;
+    if (!state_->damage_reports.empty()) {
+      report = std::move(state_->damage_reports.front());
+      state_->damage_reports.pop_front();
+    }
+    if (state_->queue_after_consume) {
+      if (report.kind == relay::DamageKind::none) {
+        report = std::move(*state_->queue_after_consume);
+      } else {
+        state_->damage_reports.push_back(std::move(*state_->queue_after_consume));
+        state_->pending_local_damage = true;
+      }
+      state_->queue_after_consume.reset();
+    }
     return report;
   }
   relay::FrameView capture() override {
     ++state_->captures;
+    {
+      std::lock_guard<std::mutex> lock(state_->damage_mutex);
+      state_->damage_reports.clear();
+    }
     const uint8_t value = state_->shade.load();
     for (size_t i = 0; i < pixels_.size(); i += 4) {
       pixels_[i] = value;
