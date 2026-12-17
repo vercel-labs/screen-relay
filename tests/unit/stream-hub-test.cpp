@@ -23,7 +23,7 @@ using namespace std::chrono_literals;
 struct ResizeState {
   relay::Wake wake;
   std::pair<int, int> dimensions{640, 360};
-  relay::SourceChange pending = relay::SourceChange::none;
+  std::atomic<relay::SourceChange> pending{relay::SourceChange::none};
   void damage() { wake.signal(); }
 };
 
@@ -36,9 +36,7 @@ class ResizingSource final : public relay::CaptureSource {
   bool drainDamage() override { return state_->wake.consume(); }
   relay::PixelFormat pixelFormat() const override { return relay::PixelFormat::BGRA; }
   relay::SourceChange pollChange() override {
-    const relay::SourceChange change = state_->pending;
-    state_->pending = relay::SourceChange::none;
-    return change;
+    return state_->pending.exchange(relay::SourceChange::none);
   }
   relay::FrameView capture() override {
     const int width = state_->dimensions.first, height = state_->dimensions.second;
@@ -764,7 +762,7 @@ int main() {
     require(resize_hub.acknowledge(viewer, old_generation, first.sequence, nowUs(), 0), "ack resize first frame failed");
 
     resize_state->dimensions = {960, 540};
-    resize_state->pending = SourceChange::rebind;
+    resize_state->pending.store(SourceChange::rebind);
     resize_state->damage();
 
     ViewerPacket resized;
@@ -1405,42 +1403,6 @@ int main() {
   }
 
   {
-    auto static_src = std::make_shared<FakeSourceState>();
-    StreamHub static_hub(CaptureSettings{60, 1000000, 8000000, 40000000, "auto"},
-                         [static_src] { return std::make_unique<FakeSource>(static_src); }, [] {});
-    std::string static_err;
-    require(static_hub.start(static_err), "static damage hub start failed");
-    auto static_viewer = static_hub.attach(SubscriberRole::watch, 340, false);
-    ViewerPacket static_first;
-    require(waitPacket(static_hub, static_viewer, static_first), "static viewer did not receive initial IDR");
-    require(static_hub.markSent(static_viewer, static_first.sequence, nowUs()),
-            "markSent static initial frame failed");
-    require(static_hub.acknowledge(static_viewer, 340, static_first.sequence, nowUs(), 0),
-            "ack static initial frame failed");
-
-    DamageWatch watch;
-    static_hub.setDamageSink(watch.sink());
-    static_hub.setDamageReadySink(watch.readySink());
-    static_hub.setDamageObserved(true);
-    require(watch.waitReady(1), "static observation did not arm");
-
-    const unsigned static_captures_before = static_src->captures.load();
-    static_hub.requestKeyframe();
-    ViewerPacket static_idr;
-    require(waitPacket(static_hub, static_viewer, static_idr),
-            "static screen did not emit an IDR after requestKeyframe");
-    require(static_idr.frame && static_idr.frame->keyframe, "requestKeyframe frame must be an IDR");
-    require(static_src->captures.load() > static_captures_before, "requestKeyframe did not capture");
-    static_hub.markSent(static_viewer, static_idr.sequence, nowUs());
-    static_hub.acknowledge(static_viewer, 340, static_idr.sequence, nowUs(), 0);
-    std::this_thread::sleep_for(80ms);
-    require(watch.eventCount() == 0, "forced IDR on a static screen emitted spurious damage");
-    require(static_hub.state() == HubState::streaming, "forced IDR stopped the stream");
-    static_hub.detach(static_viewer->id);
-    static_hub.stop();
-  }
-
-  {
     auto idr_src = std::make_shared<FakeSourceState>();
     StreamHub idr_hub(CaptureSettings{60, 1000000, 8000000, 40000000, "auto"},
                       [idr_src] { return std::make_unique<FakeSource>(idr_src); }, [] {});
@@ -1474,8 +1436,9 @@ int main() {
             "ack quiet forced IDR failed");
     std::this_thread::sleep_for(80ms);
     require(watch.eventCount() == 0, "forced IDR without real damage emitted damage events");
+    require(idr_hub.state() == HubState::streaming, "forced IDR stopped the stream");
 
-    idr_src->setCaptureDamage(DamageKind::rects, {{20, 30, 40, 50}});
+    idr_src->setChangedRects({{20, 30, 40, 50}});
     idr_hub.requestKeyframe();
     ViewerPacket idr_damaged;
     require(waitPacket(idr_hub, idr_viewer, idr_damaged),
@@ -1495,6 +1458,80 @@ int main() {
     idr_hub.acknowledge(idr_viewer, 370, idr_damaged.sequence, nowUs(), 0);
     idr_hub.detach(idr_viewer->id);
     idr_hub.stop();
+  }
+
+  {
+    auto epoch_src = std::make_shared<FakeSourceState>();
+    StreamHub epoch_hub(CaptureSettings{60, 1000000, 8000000, 40000000, "auto"},
+                        [epoch_src] { return std::make_unique<FakeSource>(epoch_src); }, [] {});
+    std::string epoch_err;
+    require(epoch_hub.start(epoch_err), "epoch switch hub start failed");
+    auto epoch_viewer = epoch_hub.attach(SubscriberRole::watch, 380, false);
+    require(epoch_viewer != nullptr, "epoch switch viewer attach failed");
+    ViewerPacket epoch_first;
+    require(waitPacket(epoch_hub, epoch_viewer, epoch_first), "epoch switch viewer did not receive initial IDR");
+    require(epoch_hub.markSent(epoch_viewer, epoch_first.sequence, nowUs()),
+            "markSent epoch switch initial frame failed");
+    require(epoch_hub.acknowledge(epoch_viewer, 380, epoch_first.sequence, nowUs(), 0),
+            "ack epoch switch initial frame failed");
+
+    DamageWatch old_watch;
+    epoch_hub.setDamageSink(old_watch.sink());
+    epoch_hub.setDamageReadySink(old_watch.readySink());
+    epoch_hub.setDamageObserved(true, 1);
+    require(old_watch.waitReady(1), "epoch switch observation did not arm");
+
+    epoch_src->setChangedRects({{14, 18, 22, 26}});
+    epoch_src->pushDamage(DamageKind::rects, {{14, 18, 22, 26}});
+    epoch_src->shade = 130;
+    epoch_src->blockNextFullCapture();
+    epoch_hub.requestKeyframe();
+    require(epoch_src->waitFullCaptureBlocked(), "epoch switch capture did not reach the gate");
+
+    epoch_hub.setDamageObserved(false);
+    DamageWatch new_watch;
+    epoch_hub.setDamageSink(new_watch.sink());
+    epoch_hub.setDamageReadySink(new_watch.readySink());
+    epoch_hub.setDamageObserved(true, 2);
+    epoch_src->releaseFullCapture();
+
+    require(new_watch.waitReady(1), "new epoch observation did not arm");
+    {
+      std::lock_guard<std::mutex> lock(new_watch.mutex);
+      require(new_watch.ready_generations.size() == 1 && new_watch.ready_generations[0] == 2,
+              "new epoch ready callback used the wrong generation token");
+    }
+    ViewerPacket epoch_second;
+    require(waitPacket(epoch_hub, epoch_viewer, epoch_second),
+            "epoch switch viewer did not receive the forced IDR");
+    require(epoch_second.frame && epoch_second.frame->keyframe, "epoch switch frame must be the forced IDR");
+    require(epoch_hub.markSent(epoch_viewer, epoch_second.sequence, nowUs()),
+            "markSent epoch switch forced IDR failed");
+    require(epoch_hub.acknowledge(epoch_viewer, 380, epoch_second.sequence, nowUs(), 0),
+            "ack epoch switch forced IDR failed");
+    require(old_watch.eventCount() == 0, "retired sink received old epoch damage");
+    require(new_watch.eventCount() == 0, "old epoch damage reached the new sink");
+
+    epoch_src->setChangedRects({{6, 8, 10, 12}});
+    epoch_src->pushDamage(DamageKind::rects, {{6, 8, 10, 12}});
+    epoch_src->shade = 160;
+    epoch_src->damage();
+    ViewerPacket epoch_third;
+    require(waitPacket(epoch_hub, epoch_viewer, epoch_third),
+            "epoch switch viewer did not receive the new damage frame");
+    require(new_watch.waitEvents(1), "new epoch did not emit its own damage event");
+    {
+      std::lock_guard<std::mutex> lock(new_watch.mutex);
+      require(new_watch.events.size() == 1, "new epoch emitted extra damage events");
+      require(new_watch.events[0].kind == DamageKind::rects && new_watch.events[0].rects.size() == 1 &&
+              new_watch.events[0].rects[0].x == 6 && new_watch.events[0].rects[0].y == 8 &&
+              new_watch.events[0].rects[0].width == 10 && new_watch.events[0].rects[0].height == 12,
+              "new epoch damage event mismatch");
+    }
+    epoch_hub.markSent(epoch_viewer, epoch_third.sequence, nowUs());
+    epoch_hub.acknowledge(epoch_viewer, 380, epoch_third.sequence, nowUs(), 0);
+    epoch_hub.detach(epoch_viewer->id);
+    epoch_hub.stop();
   }
 
   {
@@ -1543,7 +1580,7 @@ int main() {
     }
 
     resize_state->dimensions = {960, 540};
-    resize_state->pending = SourceChange::rebind;
+    resize_state->pending.store(SourceChange::rebind);
     resize_state->damage();
     {
       std::unique_lock<std::mutex> lock(order_mutex);

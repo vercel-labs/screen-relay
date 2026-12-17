@@ -271,8 +271,9 @@ class AndroidCaptureSource final : public CaptureSource {
       frame_dirty_ = false;
       return true;
     }
-    if (pending_settle_ && cur_buf_ && cur_seq_ > observed_seq_ &&
+    if (pending_settle_ && cur_buf_ && (cur_seq_ > observed_seq_ || settle_retry_) &&
         (!has_frame_ || nowMs() - last_present_ms_ >= 35)) {
+      settle_retry_ = false;
       return true;
     }
     return false;
@@ -284,9 +285,13 @@ class AndroidCaptureSource final : public CaptureSource {
     if (pending_settle_ && cur_buf_ && (!has_frame_ || nowMs() - last_present_ms_ >= 35)) {
       seq = std::max(seq, cur_seq_);
     }
-    if (seq <= observed_seq_) return {DamageKind::none, {}};
-    observed_seq_ = seq;
-    return {DamageKind::full, {}};
+    if (seq > observed_seq_) {
+      observed_seq_ = seq;
+      frame_dirty_ = false;
+      return {DamageKind::full, {}};
+    }
+    if (published_seq_ <= observed_seq_) frame_dirty_ = false;
+    return {DamageKind::none, {}};
   }
   DamageReport captureDamage() override {
     std::lock_guard<std::mutex> lock(mtx_);
@@ -323,6 +328,9 @@ class AndroidCaptureSource final : public CaptureSource {
           if (cur_seq_ == settle_seq) {
             pending_settle_ = false;
           }
+          settle_retry_ = false;
+        } else {
+          settle_retry_ = true;
         }
       }
     }
@@ -538,6 +546,7 @@ class AndroidCaptureSource final : public CaptureSource {
               }
               if (buf) {
                 const uint64_t seq = ++present_seq_;
+                settle_retry_ = false;
                 if (cur_buf_ && cur_buf_ != buf) {
                   to_copy = cur_buf_;
                   copy_present_ms = last_present_ms_;
@@ -604,6 +613,7 @@ class AndroidCaptureSource final : public CaptureSource {
   bool initial_wait_done_ = false;
   bool frame_dirty_ = false;
   bool last_capture_damaged_ = false;
+  bool settle_retry_ = false;
   std::vector<uint8_t> ready_buf_;
   std::vector<uint8_t> front_buf_;
   std::vector<uint8_t> settle_scratch_;

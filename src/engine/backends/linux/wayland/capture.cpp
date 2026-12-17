@@ -273,12 +273,20 @@ class WaylandCaptureSource final : public CaptureSource {
     observing = enabled;
     if (enabled) {
       if (!frame) {
-        request(current >= 0 ? (1 - current) : 0, true);
+        if (current < 0) {
+          captureBlocking(0);
+          current = 0;
+        }
+        request(1 - current, true);
         flush();
       }
-    } else if (!streaming && frame && frame->damageCopy) {
-      frame.reset();
-      flush();
+    } else if (!streaming) {
+      if (frame) {
+        frame.reset();
+        flush();
+      }
+      current = -1;
+      damage.clear();
     }
   }
 
