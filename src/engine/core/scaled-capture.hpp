@@ -64,6 +64,8 @@ class ScaledCaptureSource final : public CaptureSource {
     if (state_ == SourceState::shadowed) state_ = SourceState::direct;
     scaleInto(view.data, view.stride, {0, 0, dst_width_, dst_height_});
     report_.reset();
+    has_capture_damage_ = false;
+    last_capture_damage_ = {};
     return streamView();
   }
 
@@ -71,6 +73,7 @@ class ScaledCaptureSource final : public CaptureSource {
     const bool need_full = full || state_ == SourceState::awaiting_full;
     const FrameView view = inner_->captureChanged(need_full);
     validateSourceView(view, need_full);
+    DamageReport inner_damage = inner_->captureDamage();
     report_.reset();
     std::vector<DamageRect> src_rects;
     const bool known = !need_full && inner_->changedRects(src_rects);
@@ -79,6 +82,8 @@ class ScaledCaptureSource final : public CaptureSource {
     if (full_view) {
       if (state_ == SourceState::shadowed) copyToShadow(view);
       if (state_ == SourceState::awaiting_full) state_ = SourceState::direct;
+      last_capture_damage_ = mapDamageReport(std::move(inner_damage));
+      has_capture_damage_ = true;
       if (!known) {
         scaleInto(view.data, view.stride, {0, 0, dst_width_, dst_height_});
         return streamView();
@@ -91,6 +96,8 @@ class ScaledCaptureSource final : public CaptureSource {
     if (!known || src_rects.empty()) src_rects = {{view.x, view.y, view.width, view.height}};
     if (state_ == SourceState::shadowed) {
       copySubRectToShadow(view);
+      last_capture_damage_ = mapDamageReport(std::move(inner_damage));
+      has_capture_damage_ = true;
       report_ = mapToStream(src_rects);
       for (const auto& rect : *report_) scaleInto(src_shadow_.data(), src_width_ * 4, rect);
       return streamView();
@@ -100,6 +107,18 @@ class ScaledCaptureSource final : public CaptureSource {
     validateSourceView(full_frame, true);
     copyToShadow(full_frame);
     state_ = SourceState::shadowed;
+    const DamageReport extra_damage = inner_->captureDamage();
+    if (extra_damage.kind == DamageKind::full) {
+      inner_damage = {DamageKind::full, {}};
+    } else if (extra_damage.kind == DamageKind::rects) {
+      if (inner_damage.kind == DamageKind::none) {
+        inner_damage = extra_damage;
+      } else if (inner_damage.kind == DamageKind::rects) {
+        inner_damage.rects.insert(inner_damage.rects.end(), extra_damage.rects.begin(), extra_damage.rects.end());
+      }
+    }
+    last_capture_damage_ = mapDamageReport(std::move(inner_damage));
+    has_capture_damage_ = true;
     std::vector<DamageRect> extra_rects;
     if (inner_->changedRects(extra_rects)) src_rects.insert(src_rects.end(), extra_rects.begin(), extra_rects.end());
     scaleInto(src_shadow_.data(), src_width_ * 4, {0, 0, dst_width_, dst_height_});
@@ -119,10 +138,20 @@ class ScaledCaptureSource final : public CaptureSource {
     DamageReport report = inner_->consumeDamage();
     if (report.kind == DamageKind::none) return report;
     state_ = SourceState::awaiting_full;
+    has_capture_damage_ = false;
+    last_capture_damage_ = {};
     return mapDamageReport(std::move(report));
   }
 
-  DamageReport captureDamage() override { return mapDamageReport(inner_->captureDamage()); }
+  DamageReport captureDamage() override {
+    if (has_capture_damage_) {
+      has_capture_damage_ = false;
+      DamageReport out = std::move(last_capture_damage_);
+      last_capture_damage_ = {};
+      return out;
+    }
+    return mapDamageReport(inner_->captureDamage());
+  }
 
  private:
   /** Source pixels the scaler reads: none yet (next capture must be full), full views direct from the source, or a full-resolution shadow kept current from partial views. */
@@ -187,6 +216,8 @@ class ScaledCaptureSource final : public CaptureSource {
   std::vector<uint8_t> src_shadow_;
   SourceState state_ = SourceState::awaiting_full;
   std::optional<std::vector<DamageRect>> report_;
+  bool has_capture_damage_ = false;
+  DamageReport last_capture_damage_;
 };
 
 /** Wraps source in ScaledCaptureSource when it must scale, honoring stream_scale unless the source already handles it. */

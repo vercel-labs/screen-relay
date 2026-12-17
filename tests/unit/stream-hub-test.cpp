@@ -994,6 +994,30 @@ int main() {
     }
     require(live_hub.stats().captures >= 4 && live_hub.stats().encoded >= 4,
             "streaming observation did not encode every captured frame");
+    const uint64_t encoded_before_same = live_hub.stats().encoded;
+    live_src->pushDamage(DamageKind::rects, {{32, 32, 64, 64}});
+    live_src->damage();
+    {
+      std::unique_lock<std::mutex> lock(damage_mutex);
+      require(damage_cv.wait_for(lock, 3000ms, [&] { return events.size() > seen_events; }),
+              "unchanged-plane streaming damage did not emit");
+      const DamageEvent& event = events.back();
+      require(event.sequence > last_damage_sequence && event.kind == DamageKind::rects &&
+                  event.rects.size() == 1 && event.rects[0].x == 32 && event.rects[0].y == 32,
+              "unchanged-plane streaming damage payload mismatch");
+      last_damage_sequence = event.sequence;
+      seen_events = events.size();
+    }
+    require(live_hub.stats().encoded == encoded_before_same,
+            "unchanged-plane streaming damage unexpectedly encoded a frame");
+
+    live_src->setChangedRects({});
+    live_src->damage();
+    std::this_thread::sleep_for(60ms);
+    {
+      std::lock_guard<std::mutex> lock(damage_mutex);
+      require(events.size() == seen_events, "empty-region wakeup emitted phantom damage");
+    }
 
     live_hub.detach(live_viewer->id);
     require(live_hub.state() == HubState::idle, "live damage hub did not return to idle after detach");
