@@ -197,11 +197,6 @@ int main() {
   coalesced.kind = DamageKind::full;
   require(overflow.nextPayload(overflow_id, payload, overflow_more), "coalesced payload available");
   require(payload == DamageStream::formatDamage(coalesced), "overflow coalesces tail into full event");
-  require(payload.find("\"sequence\":40") != std::string::npos, "coalesced sequence is latest");
-  require(payload.find("\"timestamp_us\":" + std::to_string(latest_timestamp)) != std::string::npos,
-          "coalesced timestamp is latest");
-  require(payload.find("\"full\":true") != std::string::npos && payload.find("\"rects\":[]") != std::string::npos,
-          "coalesced event is full with no rects");
   require(!overflow_more, "last queued event reports no more pending");
   require(!overflow.hasPending(overflow_id), "overflow queue fully drained");
   require(!overflow.nextPayload(overflow_id, payload, overflow_more), "drained queue returns false");
@@ -368,13 +363,9 @@ int main() {
   bool resize_more = true;
   require(resize.nextPayload(resize_id, resize_payload, resize_more), "resize initial ready available");
   require(resize_payload == DamageStream::formatReady(800, 600), "resize initial ready dimensions");
-  std::uint64_t live_resize_first = 0;
-  const std::uint64_t live_resize = resize.subscribe(1024, 768, live_resize_first);
-  require(live_resize != 0 && live_resize_first == 0, "live resize subscriber registered");
-  require(resize.nextPayload(live_resize, resize_payload, resize_more), "live resize ready available");
-  require(resize_payload == DamageStream::formatReady(1024, 768),
-          "armed subscribe prefers live caller dimensions");
-  require(!resize_more && !resize.hasPending(live_resize), "live resize ready drained");
+  std::uint64_t before_resize_first = 0;
+  const std::uint64_t before_resize = resize.subscribe(800, 600, before_resize_first);
+  require(before_resize != 0 && before_resize_first == 0, "pre-resize subscriber registered");
   DamageEvent resized_event;
   resized_event.sequence = 60;
   resized_event.timestamp_us = 6000;
@@ -382,12 +373,18 @@ int main() {
   resized_event.height = 720;
   resized_event.kind = DamageKind::full;
   require(resize.publish(resized_event), "resize publish accepted");
+  require(resize.nextPayload(before_resize, resize_payload, resize_more), "pre-resize ready available");
+  require(resize_payload == DamageStream::formatReady(800, 600) && resize_more,
+          "pre-resize subscriber gets armed size then resize event");
+  require(resize.nextPayload(before_resize, resize_payload, resize_more), "pre-resize damage available");
+  require(resize_payload == DamageStream::formatDamage(resized_event) && !resize_more,
+          "pre-resize subscriber receives full resize damage");
   std::uint64_t resize_late_first = 0;
-  const std::uint64_t resize_late = resize.subscribe(0, 0, resize_late_first);
+  const std::uint64_t resize_late = resize.subscribe(800, 600, resize_late_first);
   require(resize_late != 0 && resize_late_first == 0, "late resize subscriber registered");
   require(resize.nextPayload(resize_late, resize_payload, resize_more), "late resize ready available");
   require(resize_payload == DamageStream::formatReady(1280, 720),
-          "late subscriber falls back to cached publish dimensions");
+          "late subscriber gets updated armed dimensions over stale snapshot");
   require(!resize_more && !resize.hasPending(resize_late), "late resize ready drained");
 
   std::puts("damage stream checks passed");

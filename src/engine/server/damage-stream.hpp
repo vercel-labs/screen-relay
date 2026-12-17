@@ -32,8 +32,8 @@ class DamageStream {
     if (armed_) {
       sub.awaiting_ready = false;
       sub.ready_pending = true;
-      sub.ready_width = width > 0 ? width : armed_width_;
-      sub.ready_height = height > 0 ? height : armed_height_;
+      sub.ready_width = armed_width_ > 0 ? armed_width_ : width;
+      sub.ready_height = armed_height_ > 0 ? armed_height_ : height;
     } else {
       sub.awaiting_ready = true;
     }

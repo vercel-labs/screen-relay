@@ -382,10 +382,12 @@ void Server::expireGrants() {
     auto* response = static_cast<HttpResponse*>(lws_wsi_user(client));
     if (!response || response->closing) continue;
     const int fd = lws_get_socket_fd(client);
+    if (fd < 0) continue;
     char peek = 0;
-    const ssize_t n = fd >= 0 ? ::recv(fd, &peek, 1, MSG_PEEK | MSG_DONTWAIT) : -1;
-    if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
+    const ssize_t n = ::recv(fd, &peek, 1, MSG_PEEK | MSG_DONTWAIT);
+    if (n >= 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
       response->closing = true;
+      lws_callback_on_writable(client);
       lws_set_timer_usecs(client, 1);
     }
   }
@@ -1303,9 +1305,6 @@ int serve(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t le
             return -1;
           }
           lws_http_mark_sse(wsi);
-#if LWS_LIBRARY_VERSION_NUMBER < 4003002
-          lws_rx_flow_control(wsi, 0);
-#endif
           response->damage_subscriber = id;
           s->damage_clients.push_back(wsi);
           if (first_epoch) s->hub.setDamageObserved(true, first_epoch);
