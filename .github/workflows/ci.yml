@@ -417,7 +417,7 @@ jobs:
 
   ci:
     name: CI
-    if: always()
+    if: ${{ !cancelled() }}
     needs: [version-sync, engine, engine-rtc, windows, windows-host, macos, node, python, python-windows, smoke, smoke-wayland, smoke-wayland-attach, macos-token-acl, install, image]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
