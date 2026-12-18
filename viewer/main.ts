@@ -47,7 +47,7 @@ interface EmbeddedStream {
 }
 const embeddedStream = (window as any).__RELAY_EMBED__ as EmbeddedStream | undefined;
 const SESSION_KEY = 'relay.session';
-let accessToken = '', access: Access = 'owner', pendingJoin = '', startupError = '', credentialGeneration = 0;
+let accessToken = '', access: Access = 'owner', pendingJoin = '', startupError = '', redeeming = '', credentialGeneration = 0;
 const trustedPage = Boolean(embeddedStream) || location.protocol === 'https:' || isLoopback(location.hostname);
 function loadSession(): { token: string; scope: Access } | null {
   if (embeddedStream || !trustedPage) return null;
@@ -2383,6 +2383,7 @@ panels.keys.addEventListener('click', (e) => {
   focusSurface();
 });
 function replaceAccess(value: string, next: Access) {
+  redeeming = '';
   credentialGeneration++;
   stopStream('switching credentials');
   clipboardAvailable = false;
@@ -2402,6 +2403,7 @@ function replaceAccess(value: string, next: Access) {
   connect();
 }
 async function redeemJoin(ticket: string) {
+  redeeming = ticket;
   const attempt = ++credentialGeneration;
   clearSession();
   stopStream('redeeming join link');
@@ -2426,6 +2428,7 @@ async function redeemJoin(ticket: string) {
     replaceAccess(body.token, scope);
   } catch (error: any) {
     if (attempt !== credentialGeneration) return;
+    redeeming = '';
     clearSession();
     reconnectMode = 'grant-ended';
     setStatus(error?.message || 'Viewer link expired or already used');
@@ -2446,10 +2449,12 @@ panels.connection.addEventListener('submit', (e) => {
   }
   input.value = '';
   if (parsed.kind === 'join') {
+    if (redeeming === parsed.secret) return;
     void redeemJoin(parsed.secret);
     return;
   }
   if (parsed.kind === 'empty') {
+    if (redeeming) return;
     clearSession();
     replaceAccess('', 'owner');
     return;

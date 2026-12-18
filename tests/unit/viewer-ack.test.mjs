@@ -1439,6 +1439,46 @@ test('pasting a full join URL clears the input, redeems the ticket, and connects
   assert.deepEqual(JSON.parse(app.sessionStorage.getItem(SESSION_KEY)), { token: 'e'.repeat(64), scope: 'control' });
 });
 
+test('empty or duplicate submit while join redemption is in flight preserves the redeemed token', async () => {
+  const requests = [];
+  let finishRedeem;
+  const storage = memoryStorage();
+  const app = viewer({
+    sessionStorage: storage,
+    fetch: (path, init = {}) => {
+      requests.push([path, init.method || 'GET', init.headers?.Authorization]);
+      if (path === '/redeem') return new Promise((resolve) => { finishRedeem = resolve; });
+      return Promise.resolve({ ok: true, status: 200, json: async () => ({}) });
+    },
+  });
+  const initialSockets = app.sockets.length;
+  const input = app.document.querySelector('#access-token');
+  const submit = () => app.document.querySelector('#connection-panel').handlers.submit({ preventDefault() {} });
+  input.value = `https://example.test/#join=${'c'.repeat(64)}`;
+  submit();
+  assert.equal(input.value, '');
+  submit();
+  input.value = `https://example.test/#join=${'c'.repeat(64)}`;
+  submit();
+  assert.equal(app.sockets.length, initialSockets);
+  assert.equal(app.document.querySelector('#status').textContent, 'Opening viewer link…');
+  assert.equal(requests.filter(([path]) => path === '/redeem').length, 1);
+
+  finishRedeem({ ok: true, status: 200, json: async () => ({ token: 'e'.repeat(64), scope: 'watch' }) });
+  await settle();
+  await settle();
+  assert.deepEqual(JSON.parse(storage.getItem(SESSION_KEY)), { token: 'e'.repeat(64), scope: 'watch' });
+  assert.equal(app.sockets.length, initialSockets + 1);
+  assert.equal(app.sockets.at(-1).url, 'ws://localhost/stream?view=1');
+  app.sockets.at(-1).onopen();
+  assert.deepEqual(app.sockets.at(-1).auth, [authFrame('e'.repeat(64))]);
+
+  input.value = '';
+  submit();
+  assert.equal(storage.getItem(SESSION_KEY), null);
+  assert.equal(app.sockets.at(-1).url, 'ws://localhost/stream?clipboard=1');
+});
+
 test('a 1008 policy close clears the saved session and stops retrying', () => {
   for (const reason of ['grant ended', 'token rotated', 'unauthorized']) {
     const storage = memoryStorage({ [SESSION_KEY]: JSON.stringify({ token: 'f'.repeat(64), scope: 'owner' }) });
