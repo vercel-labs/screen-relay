@@ -115,11 +115,17 @@ ConnectionPlan connectionPlan(Socket socket, size_t viewerCount, bool streamOwns
                              (grantViewerCount == max_viewers - 1 && replacing && inputViewerHasGrant);
   switch (socket) {
     case Socket::none: return {};
-    case Socket::control: return {idle, false, false};
-    case Socket::watch: return {capacity && grantCapacity, false, false};
-    case Socket::stream: return {capacity && grantCapacity && idle, false, false};
+    case Socket::control:
+      return idle ? ConnectionPlan{true, false, false, OpenOutcome::accept}
+                  : ConnectionPlan{false, false, false, OpenOutcome::busy};
+    case Socket::watch:
+      return capacity && grantCapacity ? ConnectionPlan{true, false, false, OpenOutcome::accept} : ConnectionPlan{};
+    case Socket::stream:
+      if (!idle) return {false, false, false, OpenOutcome::busy};
+      return capacity && grantCapacity ? ConnectionPlan{true, false, false, OpenOutcome::accept} : ConnectionPlan{};
     case Socket::take:
-      return capacity && grantCapacity && (!grant || !streamOwnsInput || inputViewerHasGrant) ? ConnectionPlan{true, streamOwnsInput, controlOpen} : ConnectionPlan{};
+      if (grant && streamOwnsInput && !inputViewerHasGrant) return {false, false, false, OpenOutcome::busy};
+      return capacity && grantCapacity ? ConnectionPlan{true, streamOwnsInput, controlOpen, OpenOutcome::accept} : ConnectionPlan{};
   }
   return {};
 }
@@ -196,12 +202,6 @@ void inputReply(std::vector<uint8_t>& out, size_t pre, uint32_t generation, uint
 }
 size_t inboundLimit(AudioFormat audio) {
   return audio == AudioFormat::none ? 36 : max_audio_inbound;
-}
-OpenOutcome openOutcome(const Target& target, bool planOpen, bool inputHeld) {
-  if (planOpen) return OpenOutcome::accept;
-  if (target.socket == Socket::control) return OpenOutcome::busy;
-  if (target.socket == Socket::stream && inputHeld) return OpenOutcome::busy;
-  return OpenOutcome::reject;
 }
 bool trackMask(uint8_t byte, TrackMask& out) {
   const uint8_t known = track_video | track_audio | track_release_input;

@@ -149,7 +149,7 @@ ConnectionPlan Server::planConnection(Socket socket, bool guest) {
 #endif
   if (control && guest && socket == Socket::take) {
     const auto* owner = static_cast<HttpResponse*>(lws_wsi_user(control));
-    if (!owner || !owner->guest) return {};
+    if (!owner || !owner->guest) return {false, false, false, OpenOutcome::busy};
   }
   return connectionPlan(socket, count, stream_owns_input, control != nullptr, grantCount, guest, inputViewerHasGrant);
 }
@@ -300,8 +300,7 @@ int Server::admitConnection(lws* wsi, const HttpResponse* response) {
   const Target& target = response->target;
   const auto plan = planConnection(target.socket, response->guest);
   if (!plan.open) {
-    const auto outcome = openOutcome(target, false, holdsInput());
-    if (outcome == OpenOutcome::busy) { evict(wsi, close_busy, "busy"); return 0; }
+    if (plan.outcome == OpenOutcome::busy) { evict(wsi, close_busy, "busy"); return 0; }
     evict(wsi, close_full, "full");
     return 0;
   }
@@ -1614,7 +1613,7 @@ int serve(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t le
       if (on_admin || !allowedOrigin(s->config, wsi)) return 1;
       response->origin_allowed = true;
       response->awaiting_auth = false;
-      if (openOutcome(parsed, s->planConnection(parsed.socket, false).open, s->holdsInput()) == OpenOutcome::reject) return 1;
+      if (s->planConnection(parsed.socket, false).outcome == OpenOutcome::reject) return 1;
       return 0;
     }
     case LWS_CALLBACK_ESTABLISHED: {

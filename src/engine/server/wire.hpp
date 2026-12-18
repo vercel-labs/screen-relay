@@ -39,9 +39,12 @@ struct Target {
  * Rejects view=1 with take=1 or clipboard=1, video=0 without audio, and any other key, value, order, or path as Socket::none.
  */
 Target viewerTarget(const std::string& target);
+/** What an opening WebSocket does once its connection plan is known. */
+enum class OpenOutcome : uint8_t { accept, busy, reject };
 /** What opening a socket does to the sockets already open. */
 struct ConnectionPlan {
   bool open = false, closeStream = false, closeControl = false;
+  OpenOutcome outcome = OpenOutcome::reject;
 };
 constexpr size_t max_viewers = 4;
 constexpr uint16_t close_full = 1013;
@@ -90,10 +93,6 @@ struct TrackMask {
 bool trackMask(uint8_t byte, TrackMask& out);
 /** Largest inbound message a /stream socket may send: 36 bytes for legacy sockets and max_audio_inbound once it opted into audio. */
 size_t inboundLimit(AudioFormat audio);
-/** What an opening WebSocket does once its connection plan is known. */
-enum class OpenOutcome : uint8_t { accept, busy, reject };
-/** Accepts an open plan; a refused /control, or a refused plain /stream while input is held, closes with close_busy; anything else refused is rejected. */
-OpenOutcome openOutcome(const Target& target, bool planOpen, bool inputHeld);
 /** Plans a connection without changing the current input owner or any active stream. */
 ConnectionPlan connectionPlan(Socket socket, size_t viewerCount, bool streamOwnsInput, bool controlOpen,
                               size_t grantViewerCount, bool grant, bool inputViewerHasGrant);

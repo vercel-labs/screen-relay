@@ -102,6 +102,20 @@ for (const path of clipboardPaths) {
   assert.ok(await opens(path, token), `the owner token did not open ${path}`);
 }
 
+const hostClaim = await connect('/stream', token);
+assert.ok(hostClaim, 'host /stream did not claim input');
+assert.equal(await connect('/stream?take=1', control.token), null, 'control grant took input from host stream');
+assert.deepEqual(connect.lastClose, { code: 4003, reason: 'busy' });
+hostClaim.close();
+await sleep(400);
+
+const hostControl = await connect('/control', token);
+assert.ok(hostControl, 'host /control did not claim input');
+assert.equal(await connect('/stream?take=1', control.token), null, 'control grant took input from host control');
+assert.deepEqual(connect.lastClose, { code: 4003, reason: 'busy' });
+hostControl.close();
+await sleep(400);
+
 const owner = await connect(watchPath, token);
 const watching = await connect(watchPath, watch.token);
 const driving = await connect('/control', control.token);

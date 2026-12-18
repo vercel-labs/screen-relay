@@ -40,7 +40,8 @@ function encodeAuth(hex) {
  */
 export function createWebSocketClient(address, port, { retain = true } = {}) {
   const host = `127.0.0.1:${port}`;
-  return function connect(path, credential, origin) {
+  function connect(path, credential, origin) {
+    connect.lastClose = { code: 0, reason: '' };
     return new Promise((resolve) => {
       const req = http.request({ path, host: address, port, headers: {
         Host: host, Connection: 'Upgrade', Upgrade: 'websocket', 'Sec-WebSocket-Version': '13',
@@ -62,6 +63,7 @@ export function createWebSocketClient(address, port, { retain = true } = {}) {
         const connection = {
           closed: false,
           closeCode: 0,
+          closeReason: '',
           received,
           send: (payload) => socket.write(binaryFrame(payload)),
           next: (ms) => new Promise((done) => {
@@ -88,7 +90,11 @@ export function createWebSocketClient(address, port, { retain = true } = {}) {
               if (buffer.length < offset + length) return;
               const opcode = buffer[0] & 15, payload = buffer.subarray(offset, offset + length);
               if (opcode === 8) {
-                if (payload.length >= 2) connection.closeCode = payload.readUInt16BE(0);
+                if (payload.length >= 2) {
+                  connection.closeCode = payload.readUInt16BE(0);
+                  connection.closeReason = payload.toString('utf8', 2);
+                  connect.lastClose = { code: connection.closeCode, reason: connection.closeReason };
+                }
                 socket.destroy();
                 end();
                 return;
@@ -112,5 +118,7 @@ export function createWebSocketClient(address, port, { retain = true } = {}) {
       req.on('error', () => resolve(null));
       req.end();
     });
-  };
+  }
+  connect.lastClose = { code: 0, reason: '' };
+  return connect;
 }
