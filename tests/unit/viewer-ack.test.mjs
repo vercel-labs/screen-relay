@@ -35,11 +35,16 @@ function viewer({ devicePixelRatio = 1, storage, decode = true, deferDecode = fa
   class Socket {
     static OPEN = 1;
     static CLOSING = 2;
-    constructor(url, protocols) { this.url = String(url); this.protocols = [...protocols]; this.readyState = Socket.OPEN; this.events = []; this.inputs = []; this.waits = []; this.masks = []; this.mic = []; sockets.push(this); }
+    constructor(url, protocols) { this.url = String(url); this.protocols = [...protocols]; this.readyState = Socket.OPEN; this.events = []; this.auth = []; this.inputs = []; this.waits = []; this.masks = []; this.mic = []; sockets.push(this); }
     send(data) {
       const offset = data instanceof ArrayBuffer ? 0 : data.byteOffset;
       const length = data instanceof ArrayBuffer ? data.byteLength : data.byteLength;
       const view = new DataView(data instanceof ArrayBuffer ? data : data.buffer, offset, length), type = view.getUint8(5);
+      if (type === 12) {
+        const bytes = new Uint8Array(data instanceof ArrayBuffer ? data : data.buffer, offset, length);
+        this.auth.push(Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join(''));
+        return;
+      }
       if (type === 2 && this.failAck === view.getUint32(12)) throw new Error('send failed');
       this.events.push([type, view.getUint32(12)]);
       if (type === 2) { trace.push(['ack', view.getUint32(12)]); this.waits.push(length > 20 ? view.getUint32(20) : 0); }
@@ -1255,19 +1260,23 @@ function linkedViewer(fragment) {
 test('a token link without a scope opens the owner stream and reads capabilities with the token', () => {
   const { app, requests, action } = linkedViewer('');
   assert.equal(app.sockets[0].url, 'ws://localhost/stream?clipboard=1');
-  assert.deepEqual(app.sockets[0].protocols, ['nsl1', `bearer.${'a'.repeat(64)}`]);
+  assert.deepEqual(app.sockets[0].protocols, ['nsl1']);
   assert.deepEqual(requests, [['/capabilities', `Bearer ${'a'.repeat(64)}`]]);
   assert.equal(action('control').hidden, false);
+  assert.deepEqual(app.sockets[0].auth, []);
+  app.sockets[0].onopen();
+  assert.deepEqual(app.sockets[0].auth, ['4e534c31010c0000000000000000000000000020'.concat('aa'.repeat(32))]);
 });
 
 test('a watch link only opens the view-only stream, sends no HTTP request, and cannot take control', () => {
   const { app, requests, action } = linkedViewer('&scope=watch');
   assert.equal(app.sockets[0].url, 'ws://localhost/stream?view=1');
-  assert.deepEqual(app.sockets[0].protocols, ['nsl1', `bearer.${'a'.repeat(64)}`]);
+  assert.deepEqual(app.sockets[0].protocols, ['nsl1']);
   assert.equal(action('control').hidden, true);
   runInContext('relayViewer.setViewOnly(false)', app.context);
   assert.equal(app.sockets.length, 1);
   app.sockets[0].onopen();
+  assert.deepEqual(app.sockets[0].auth, ['4e534c31010c0000000000000000000000000020'.concat('aa'.repeat(32))]);
   app.frame(1);
   key(app, 'keydown', 'KeyA');
   assert.deepEqual(app.sockets[0].inputs, []);
@@ -1280,9 +1289,10 @@ test('a watch link only opens the view-only stream, sends no HTTP request, and c
 test('a control link claims, releases, and takes input without clipboard paths or HTTP requests', () => {
   const { app, requests, action } = linkedViewer('&scope=control');
   assert.equal(app.sockets[0].url, 'ws://localhost/stream');
-  assert.deepEqual(app.sockets[0].protocols, ['nsl1', `bearer.${'a'.repeat(64)}`]);
+  assert.deepEqual(app.sockets[0].protocols, ['nsl1']);
   assert.equal(action('control').hidden, false);
   app.sockets[0].onopen();
+  assert.deepEqual(app.sockets[0].auth, ['4e534c31010c0000000000000000000000000020'.concat('aa'.repeat(32))]);
   app.frame(1);
   runInContext('relayViewer.setViewOnly(true)', app.context);
   assert.equal(app.sockets.at(-1).url, 'ws://localhost/stream?view=1');
@@ -1312,6 +1322,29 @@ test('an ended grant stays disconnected until a new credential is supplied', () 
   app.document.querySelector('#connection-panel').handlers.submit({ preventDefault() {} });
   assert.equal(app.sockets.at(-1).url, 'ws://localhost/stream?clipboard=1');
   assert.equal(action('control').hidden, false);
+});
+
+test('an owner connection rejected by policy stops retrying and reopens the connection panel', () => {
+  const { app } = linkedViewer('');
+  const stream = app.sockets[0];
+  stream.onopen();
+  app.frame(1);
+  stream.onclose({ code: 1008, reason: 'token rotated' });
+  assert.equal(app.document.querySelector('#status').textContent, 'Access token rejected');
+  assert.equal(app.document.querySelector('#connection-panel').hidden, false);
+  assert.equal(app.document.querySelector('#toolbar-actions').hidden, false);
+  runInContext('relayViewer.connect()', app.context);
+  assert.equal(app.sockets.length, 1);
+});
+
+test('a forbidden viewer connection reports the origin or scope instead of retrying', () => {
+  const app = viewer();
+  app.sockets[0].onopen();
+  app.frame(1);
+  app.sockets[0].onclose({ code: 1008, reason: 'forbidden' });
+  assert.equal(app.document.querySelector('#status').textContent, 'Origin or scope forbidden');
+  runInContext('relayViewer.connect()', app.context);
+  assert.equal(app.sockets.length, 1);
 });
 
 test('a WebRTC link falls back to the WebSocket stream when the engine does not offer WebRTC', async () => {

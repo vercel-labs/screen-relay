@@ -289,6 +289,38 @@ int main() {
     assert(validGrantLabel("") && validGrantLabel("Alice-01_test.ok") && !validGrantLabel(std::string(33, 'a')));
   }
   {
+    uint8_t auth[auth_frame_size] = {'N', 'S', 'L', '1', 1, message_auth, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 32};
+    for (size_t i = 0; i < 32; ++i) auth[20 + i] = uint8_t(i);
+    std::string hex;
+    assert(parseAuthToken(auth, sizeof(auth), hex));
+    assert(hex == "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f");
+    assert(!parseAuthToken(auth, sizeof(auth) - 1, hex));
+    auth[8] = 1;
+    assert(!parseAuthToken(auth, sizeof(auth), hex));
+    auth[8] = 0;
+    auth[5] = 3;
+    assert(!parseAuthToken(auth, sizeof(auth), hex));
+  }
+  {
+    PreauthQueue queue;
+    int keys[90] = {};
+    void* evicted = nullptr;
+    for (int i = 0; i < 4; ++i) assert(queue.admit(&keys[i], "203.0.113.10", false, false, evicted) && !evicted);
+    assert(!queue.admit(&keys[4], "203.0.113.10", false, false, evicted));
+    assert(queue.admit(&keys[5], "203.0.113.11", false, false, evicted) && !evicted);
+    for (int i = 0; i < 4; ++i) assert(queue.admit(&keys[6 + i], "127.0.0.1:untrusted", false, false, evicted) && !evicted);
+    assert(!queue.admit(&keys[10], "127.0.0.1:untrusted", false, false, evicted));
+    assert(queue.admit(&keys[11], "127.0.0.1", false, false, evicted) && !evicted);
+    assert(queue.admit(&keys[12], "127.0.0.1", true, false, evicted) && !evicted);
+    assert(queue.release(&keys[0]));
+    assert(queue.admit(&keys[4], "203.0.113.10", false, false, evicted) && !evicted);
+    PreauthQueue proxied;
+    for (int i = 0; i < 64; ++i) assert(proxied.admit(&keys[i], "127.0.0.1", false, true, evicted) && !evicted);
+    assert(proxied.admit(&keys[64], "127.0.0.1", false, true, evicted) && evicted == &keys[0]);
+    for (int i = 0; i < 16; ++i) assert(proxied.admit(&keys[70 + i], "127.0.0.1", true, true, evicted) && !evicted);
+    assert(!proxied.admit(&keys[86], "127.0.0.1", true, true, evicted));
+  }
+  {
     unsigned char first[300] = {}, second[300] = {};
     assert(secureRandom(first, sizeof(first)) && secureRandom(second, sizeof(second)));
     assert(std::memcmp(first, second, sizeof(first)) != 0);
@@ -325,59 +357,50 @@ int main() {
     assert(viewerTarget(text).socket == Socket::none);
   }
   {
-    struct Row { Socket socket; size_t viewerCount; bool owns, control, open, closeStream, closeControl; };
+    struct Row { Socket socket; size_t viewerCount; bool owns, control, open, closeStream, closeControl; OpenOutcome outcome; };
     const Row rows[] = {
-      {Socket::watch, 0, false, false, true, false, false},
-      {Socket::watch, 1, true, false, true, false, false},
-      {Socket::watch, 1, false, true, true, false, false},
-      {Socket::watch, max_viewers, true, false, false, false, false},
-      {Socket::stream, 0, false, false, true, false, false},
-      {Socket::stream, 1, false, false, true, false, false},
-      {Socket::stream, 1, true, false, false, false, false},
-      {Socket::stream, 0, false, true, false, false, false},
-      {Socket::stream, max_viewers, false, false, false, false, false},
-      {Socket::control, max_viewers, false, false, true, false, false},
-      {Socket::control, 1, true, false, false, false, false},
-      {Socket::control, 0, false, true, false, false, false},
-      {Socket::take, 1, true, false, true, true, false},
-      {Socket::take, 1, false, true, true, false, true},
-      {Socket::take, max_viewers, true, false, true, true, false},
-      {Socket::take, max_viewers, false, true, false, false, false},
-      {Socket::none, 0, false, false, false, false, false},
+      {Socket::watch, 0, false, false, true, false, false, OpenOutcome::accept},
+      {Socket::watch, 1, true, false, true, false, false, OpenOutcome::accept},
+      {Socket::watch, 1, false, true, true, false, false, OpenOutcome::accept},
+      {Socket::watch, max_viewers, true, false, false, false, false, OpenOutcome::reject},
+      {Socket::stream, 0, false, false, true, false, false, OpenOutcome::accept},
+      {Socket::stream, 1, false, false, true, false, false, OpenOutcome::accept},
+      {Socket::stream, 1, true, false, false, false, false, OpenOutcome::busy},
+      {Socket::stream, 0, false, true, false, false, false, OpenOutcome::busy},
+      {Socket::stream, max_viewers, false, false, false, false, false, OpenOutcome::reject},
+      {Socket::control, max_viewers, false, false, true, false, false, OpenOutcome::accept},
+      {Socket::control, 1, true, false, false, false, false, OpenOutcome::busy},
+      {Socket::control, 0, false, true, false, false, false, OpenOutcome::busy},
+      {Socket::take, 1, true, false, true, true, false, OpenOutcome::accept},
+      {Socket::take, 1, false, true, true, false, true, OpenOutcome::accept},
+      {Socket::take, max_viewers, true, false, true, true, false, OpenOutcome::accept},
+      {Socket::take, max_viewers, false, true, false, false, false, OpenOutcome::reject},
+      {Socket::none, 0, false, false, false, false, false, OpenOutcome::reject},
     };
     for (const auto& row : rows) {
       const auto plan = connectionPlan(row.socket, row.viewerCount, row.owns, row.control, 0, false, false);
-      assert(plan.open == row.open && plan.closeStream == row.closeStream && plan.closeControl == row.closeControl);
+      assert(plan.open == row.open && plan.closeStream == row.closeStream && plan.closeControl == row.closeControl &&
+             plan.outcome == row.outcome);
     }
     const auto grantLimit = max_viewers - 1;
-    assert(!connectionPlan(Socket::watch, grantLimit, false, false, grantLimit, true, false).open);
+    assert(connectionPlan(Socket::watch, grantLimit, false, false, grantLimit, true, false).outcome == OpenOutcome::reject);
     assert(connectionPlan(Socket::watch, grantLimit, false, false, grantLimit, false, false).open);
     assert(connectionPlan(Socket::watch, max_viewers - 1, false, false, grantLimit - 1, true, false).open);
-    assert(!connectionPlan(Socket::watch, max_viewers, false, false, grantLimit - 1, true, false).open);
-    assert(!connectionPlan(Socket::take, max_viewers, true, false, grantLimit, true, false).open);
+    assert(connectionPlan(Socket::watch, max_viewers, false, false, grantLimit - 1, true, false).outcome == OpenOutcome::reject);
+    const auto guestTakeHost = connectionPlan(Socket::take, 1, true, false, 0, true, false);
+    assert(!guestTakeHost.open && guestTakeHost.outcome == OpenOutcome::busy);
+    const auto guestTakeFullHost = connectionPlan(Socket::take, max_viewers, true, false, grantLimit, true, false);
+    assert(!guestTakeFullHost.open && guestTakeFullHost.outcome == OpenOutcome::busy);
+    const auto guestTakeFullIdle = connectionPlan(Socket::take, grantLimit, false, false, grantLimit, true, false);
+    assert(!guestTakeFullIdle.open && guestTakeFullIdle.outcome == OpenOutcome::reject);
     const auto replacement = connectionPlan(Socket::take, grantLimit, true, false, grantLimit, true, true);
-    assert(replacement.open && replacement.closeStream);
-    assert(!connectionPlan(Socket::take, max_viewers, true, false, max_viewers, true, true).open);
-    assert(!connectionPlan(Socket::take, max_viewers + 1, true, false, grantLimit, false, true).open);
+    assert(replacement.open && replacement.closeStream && replacement.outcome == OpenOutcome::accept);
+    assert(connectionPlan(Socket::take, max_viewers, true, false, max_viewers, true, true).outcome == OpenOutcome::reject);
+    assert(connectionPlan(Socket::take, max_viewers + 1, true, false, grantLimit, false, true).outcome == OpenOutcome::reject);
     assert(connectionPlan(Socket::take, max_viewers, true, false, grantLimit, false, true).open);
     assert(connectionPlan(Socket::control, grantLimit, false, false, grantLimit, true, false).open);
   }
   {
-    assert(openOutcome(Target{Socket::stream, false, AudioFormat::none, true}, true, false) == OpenOutcome::accept);
-    assert(openOutcome(Target{Socket::watch, false, AudioFormat::none, true}, true, true) == OpenOutcome::accept);
-    assert(openOutcome(Target{Socket::control, false, AudioFormat::none, true}, false, true) == OpenOutcome::busy);
-    assert(openOutcome(Target{Socket::control, false, AudioFormat::none, true}, false, false) == OpenOutcome::busy);
-    assert(openOutcome(Target{Socket::stream, false, AudioFormat::opus, true}, false, true) == OpenOutcome::busy);
-    assert(openOutcome(Target{Socket::stream, false, AudioFormat::pcm, false}, false, true) == OpenOutcome::busy);
-    assert(openOutcome(Target{Socket::stream, true, AudioFormat::opus, true}, false, true) == OpenOutcome::busy);
-    assert(openOutcome(Target{Socket::stream, false, AudioFormat::none, true}, false, true) == OpenOutcome::reject);
-    assert(openOutcome(Target{Socket::stream, false, AudioFormat::none, true}, false, false) == OpenOutcome::reject);
-    assert(openOutcome(Target{Socket::take, false, AudioFormat::none, true}, false, true) == OpenOutcome::reject);
-    assert(openOutcome(Target{Socket::watch, false, AudioFormat::none, true}, false, true) == OpenOutcome::reject);
-    assert(openOutcome(Target{Socket::watch, false, AudioFormat::opus, true}, false, true) == OpenOutcome::reject);
-    assert(openOutcome(Target{Socket::take, false, AudioFormat::opus, true}, false, true) == OpenOutcome::reject);
-    assert(openOutcome(Target{Socket::none, false, AudioFormat::none, true}, false, false) == OpenOutcome::reject);
-    assert(openOutcome(Target{Socket::stream, false, AudioFormat::pcm, false}, false, false) == OpenOutcome::reject);
     assert(inboundLimit(AudioFormat::none) == 36);
     assert(inboundLimit(AudioFormat::opus) == max_audio_inbound);
     assert(inboundLimit(AudioFormat::pcm) == max_audio_inbound);

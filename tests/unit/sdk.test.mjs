@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
 import { capabilities, connect, createClient, screenshot, status } from '../../dist/sdk/index.js';
+import { encodeAuth } from '../../dist/protocol/index.js';
 import { nsl1Envelope } from './nsl1-envelope.mjs';
 
 test('HTTP status paths request engine metrics', async () => {
@@ -180,6 +181,55 @@ test('fetch transport bounds success and error bodies', async () => {
     await withServer(oversizedResponseServer(status), async (url) => {
       await assert.rejects(capabilities({ url, timeout: 10000 }), { code: 'PROTOCOL_ERROR' });
     });
+  }
+});
+
+test('a token connection sends the type 12 auth frame on open', async () => {
+  const original = globalThis.WebSocket;
+  class AuthSocket extends EventTarget {
+    static CLOSING = 2;
+    constructor(url, protocols) {
+      super();
+      assert.equal(url.protocol, 'wss:');
+      assert.deepEqual(protocols, ['nsl1']);
+      this.readyState = 1;
+      this.sent = [];
+      AuthSocket.current = this;
+      queueMicrotask(() => {
+        this.dispatchEvent(new Event('open'));
+        this.dispatchEvent(new MessageEvent('message', { data: nsl1Envelope(4, 7, 0, Buffer.from([5, 0, 2, 208])) }));
+      });
+    }
+    send(data) { this.sent.push(Buffer.from(data)); }
+    close() { this.readyState = 3; }
+  }
+  globalThis.WebSocket = AuthSocket;
+  const credential = 'ab'.repeat(32);
+  try {
+    const session = await connect({ url: 'https://remote.invalid', token: credential });
+    assert.equal(AuthSocket.current.sent.length, 1);
+    assert.deepEqual(AuthSocket.current.sent[0], Buffer.from(encodeAuth(credential)));
+    session.close();
+  } finally { globalThis.WebSocket = original; }
+});
+
+test('a policy close reports forbidden and expired credentials as permission errors', async () => {
+  const original = globalThis.WebSocket;
+  for (const [reason, expected] of [['forbidden', 'forbidden'], ['grant ended', 'unauthorized'], ['token rotated', 'unauthorized']]) {
+    class CloseSocket extends EventTarget {
+      static CLOSING = 2;
+      constructor() {
+        super();
+        this.readyState = 1;
+        queueMicrotask(() => this.dispatchEvent(Object.assign(new Event('close'), { code: 1008, reason })));
+      }
+      send() {}
+      close() { this.readyState = 3; }
+    }
+    globalThis.WebSocket = CloseSocket;
+    try {
+      await assert.rejects(connect({ url: 'https://remote.invalid', token: 'ab'.repeat(32) }), { reason: expected });
+    } finally { globalThis.WebSocket = original; }
   }
 });
 

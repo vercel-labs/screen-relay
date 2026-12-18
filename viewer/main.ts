@@ -1,5 +1,5 @@
 import {
-  CLOSE_BUSY, CLOSE_TAKEN, HEADER_SIZE, HID_KEYS, MAGIC, MAX_BYTES_IN_FLIGHT, MESSAGE_TYPES, VERSION, encodeAck, encodeAudioMic, encodeInput, encodeInputRecord,
+  CLOSE_BUSY, CLOSE_TAKEN, HEADER_SIZE, HID_KEYS, MAGIC, MAX_BYTES_IN_FLIGHT, MESSAGE_TYPES, VERSION, encodeAck, encodeAudioMic, encodeAuth, encodeInput, encodeInputRecord,
   encodeTrackMask, h264Codec, isLoopback, parseMessage, socketTarget, streamPath, validToken, type InputEvent, type Message,
 } from '../src/protocol/index.js';
 import {
@@ -1703,20 +1703,26 @@ function openWs(current: number) {
     view: viewOnly, take: !viewOnly && takeRequested, clipboard: !viewOnly && sync, audio: streamAudio(), video: withVideo ? undefined : false,
   });
   takeRequested = false;
-  const target = socketTarget(new URL(`${location.protocol}//${location.host}`), path, accessToken);
+  const target = socketTarget(new URL(`${location.protocol}//${location.host}`), path);
   socket = new WebSocket(target.url, target.protocols);
   transportBroken = false;
   loadCapabilities();
   const ws = socket;
   ws.binaryType = 'arraybuffer';
-  let opened = false;
-  ws.onopen = () => {
-    opened = true;
-    if (current !== epoch) return;
+  let opened = false, admitted = false;
+  const markAdmitted = () => {
+    if (admitted) return;
+    admitted = true;
     if (!fellBackToWs) {
       transport = { state: 'ws-live', rtcProbe: canProbeRtc() ? 'idle' : 'unavailable' };
       maybeProbeRtc();
     }
+  };
+  ws.onopen = () => {
+    if (accessToken) ws.send(encodeAuth(accessToken));
+    opened = true;
+    if (current !== epoch) return;
+    if (!accessToken) markAdmitted();
     if (audio.video.state !== 'active') {
       setStatus(audioView(audio).status ?? 'Waiting for frame…');
       return;
@@ -1731,6 +1737,7 @@ function openWs(current: number) {
     try {
       if (!(e.data instanceof ArrayBuffer)) throw new Error('Invalid frame length');
       const message = parseMessage(e.data);
+      markAdmitted();
       if (message.type === 'cursor') { receiveCursor(message); return; }
       if (message.type === 'clipboard') { remoteClipboardChanged(message.generation); return; }
       if (message.type === 'audioState' || message.type === 'audio') { receiveAudioMessage(message, 'ws'); return; }
@@ -1812,9 +1819,13 @@ function openWs(current: number) {
     reset();
     resetAudioStream();
     dispatchAudio({ type: 'link', link: 'closed' });
-    if (access !== 'owner' && e.code === 1008 && e.reason === 'grant ended') {
+    if (e.code === 1008 && (e.reason === 'grant ended' || e.reason === 'unauthorized' || e.reason === 'forbidden' || e.reason === 'token rotated')) {
       reconnectMode = 'grant-ended';
-      setStatus('Viewer link expired or was revoked');
+      setStatus(e.reason === 'grant ended' ? 'Viewer link expired or was revoked' : e.reason === 'forbidden' ? 'Origin or scope forbidden' : 'Access token rejected');
+      if (access === 'owner') {
+        setExpanded(true);
+        showPanel('connection', true);
+      }
       return;
     }
     if (e.code === CLOSE_TAKEN || e.code === CLOSE_BUSY) retry = 0;
