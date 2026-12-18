@@ -39,6 +39,7 @@ The session stays on loopback, so the tunnel reaches it without a public URL. Li
    - forward every path with no prefix, including `/viewer.js`, `/stream`, `/control`, `/redeem`, and the `/rtc` endpoints ([endpoints](/docs/protocol#endpoints))
    - forward WebSocket upgrades over HTTP/1.1
    - pass `Host`, `Origin`, and `Authorization` through unchanged
+   - forward `Sec-WebSocket-Protocol` in both directions so the viewer and SDK can negotiate `nsl1`
    - keep `Authorization` and WebSocket message bodies out of its logs, because the token travels in both
 
 3. Open the viewer link that `up` printed.
