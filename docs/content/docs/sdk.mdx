@@ -181,6 +181,68 @@ Input batches:
 
 An audio session from `connect({ audio: true })` exposes the same session methods plus `audio`. Its `input()` resolves once the event is sent, without waiting for an acknowledgement. See [Audio](#audio).
 
+## Grants
+
+A token-protected session exposes `client.grants` for viewer links. Pass the host token from `screen-relay status --show-token`. Each grant carries a single-use `#join=<ticket>` link.
+
+```ts
+import { createClient } from 'screen-relay';
+
+const origin = 'https://desktop.example.com';
+const desktop = createClient({ url: origin, token: process.env.SCREEN_RELAY_TOKEN });
+const grant = await desktop.grants.create('watch', { ttl: 600, label: 'alice' });
+console.log(`${origin}/#join=${grant.ticket}`);
+```
+
+Inspect active grants or revoke them explicitly when access should end:
+
+```ts
+const active = await desktop.grants.list();
+await desktop.grants.revoke(grant.id);
+// Or end every active grant at once:
+// const revoked = await desktop.grants.revokeAll();
+```
+
+| Method | Result or action |
+| --- | --- |
+| `create(scope, { ttl, label }?)` | Issue a grant and return its `IssuedGrant`. `scope` is `watch`, `control`, or `owner`. |
+| `list()` | Return the active grants as `GrantInfo[]`, without secrets. |
+| `revoke(id)` | Revoke one grant and close its live connections. |
+| `revokeAll()` | Revoke every active grant and return the number revoked. |
+
+```ts
+type GrantScope = 'watch' | 'control' | 'owner';
+
+interface CreateGrantOptions {
+  ttl?: number;
+  label?: string;
+}
+
+interface IssuedGrant {
+  id: string;
+  scope: GrantScope;
+  ticket: string;
+  ticket_expires_in: number;
+  expires_in: number;
+  token?: string;
+  label?: string;
+}
+
+interface GrantInfo {
+  id: string;
+  scope: GrantScope;
+  expires_in: number;
+  redeemed: boolean;
+  label?: string;
+}
+```
+
+- `ttl` is in seconds: 1 to 3600 for `watch` and `control`, or 1 to 43200 for `owner`.
+- `label` is 1 to 32 letters, digits, `.`, `_`, or `-`.
+- `create('watch')` and `create('control')` return a `token`. `create('owner')` omits `token` and returns only the `ticket`, so open `#join=${ticket}` to redeem it once.
+- A ticket is valid for `min(ttl, 600)` seconds. `list()` reports `redeemed: true` after the ticket is used.
+- The session must have a token. See [Grants](/docs/remote-access#grants) for scopes and origin rules.
+
 ## Input events
 
 | Type | Fields |
