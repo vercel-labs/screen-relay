@@ -251,7 +251,7 @@ int main() {
     assert(!grants.find("missing", start));
     assert(!grants.active(watch, start + std::chrono::seconds(1)));
     assert(!grants.find("watch", start + std::chrono::seconds(1)));
-    assert(grants.revoke(control) && !grants.active(control, start));
+    assert(grants.revoke(control, start) && !grants.active(control, start));
     for (size_t i = 0; i < Grants::capacity; ++i) {
       assert(grants.issue("tok-" + std::to_string(i), "tkt-" + std::to_string(i), GrantScope::watch,
                           start + std::chrono::seconds(2), 1));
@@ -277,8 +277,15 @@ int main() {
     assert(grants.find("owner-tok", start + std::chrono::seconds(11))->scope == GrantScope::owner);
     const auto guest = grants.issue("guest-tok", "guest-tkt", GrantScope::watch, start, 120, "guest");
     assert(guest && grants.list(start).size() == 2);
-    assert(grants.revokeAll(true) == 1 && !grants.active(owner, start) && grants.active(guest, start));
-    assert(grants.revokeAll(false) == 1 && grants.list(start).empty());
+    assert(grants.revokeAll(start, true) == 1 && !grants.active(owner, start) && grants.active(guest, start));
+    assert(grants.revokeAll(start, false) == 1 && grants.list(start).empty());
+    const auto staleOwner = grants.issue("stale-owner", "stale-owner-tkt", GrantScope::owner, start, 1);
+    assert(staleOwner && grants.revokeAll(start + std::chrono::seconds(1), true) == 0);
+    const auto staleWatch = grants.issue("stale-watch", "stale-watch-tkt", GrantScope::watch, start, 1);
+    assert(staleWatch && grants.revokeAll(start + std::chrono::seconds(1), false) == 0);
+    const auto staleOne = grants.issue("stale-one", "stale-one-tkt", GrantScope::watch, start, 1);
+    assert(staleOne && !grants.revoke(staleOne, start + std::chrono::seconds(1)));
+    assert(grants.list(start + std::chrono::seconds(1)).empty());
     assert(validGrantLabel("") && validGrantLabel("Alice-01_test.ok") && !validGrantLabel(std::string(33, 'a')));
   }
   {

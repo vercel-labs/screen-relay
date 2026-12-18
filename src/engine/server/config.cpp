@@ -262,13 +262,15 @@ std::vector<Grants::Grant> Grants::list(Clock::time_point now) {
   prune(now);
   return grants;
 }
-bool Grants::revoke(uint64_t id) {
+bool Grants::revoke(uint64_t id, Clock::time_point now) {
+  prune(now);
   const auto entry = std::find_if(grants.begin(), grants.end(), [id](const auto& grant) { return grant.id == id; });
   if (entry == grants.end()) return false;
   grants.erase(entry);
   return true;
 }
-size_t Grants::revokeAll(bool owner_only) {
+size_t Grants::revokeAll(Clock::time_point now, bool owner_only) {
+  prune(now);
   const size_t before = grants.size();
   if (!owner_only) {
     grants.clear();

@@ -353,7 +353,7 @@ bool Server::rotateToken(bool revoke_all_grants, size_t& revoked_count) {
   if (config.token_file.empty() || !readTokenFile(config.token_file, next_token)) return false;
   config.token = std::move(next_token);
   ++token_epoch;
-  revoked_count = grants.revokeAll(!revoke_all_grants);
+  revoked_count = grants.revokeAll(Grants::Clock::now(), !revoke_all_grants);
   auto is_master = [](lws* wsi) {
     auto* response = static_cast<HttpResponse*>(lws_wsi_user(wsi));
     return !response || !response->grant_id;
@@ -1283,7 +1283,7 @@ int serve(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t le
             return jsonResponse(wsi, response, HTTP_STATUS_OK, json);
           }
           if (lws_hdr_total_length(wsi, WSI_TOKEN_DELETE_URI) > 0) {
-            const size_t revoked = s->grants.revokeAll(false);
+            const size_t revoked = s->grants.revokeAll(Grants::Clock::now(), false);
             s->expireGrants();
             return jsonResponse(wsi, response, HTTP_STATUS_OK, "{\"revoked\":" + std::to_string(revoked) + "}");
           }
@@ -1337,7 +1337,7 @@ int serve(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t le
         if (lws_hdr_total_length(wsi, WSI_TOKEN_DELETE_URI) <= 0) {
           return errorResponse(wsi, response, HTTP_STATUS_METHOD_NOT_ALLOWED, "method_not_allowed");
         }
-        if (!s->grants.revoke(id)) return errorResponse(wsi, response, HTTP_STATUS_NOT_FOUND, "not_found");
+        if (!s->grants.revoke(id, Grants::Clock::now())) return errorResponse(wsi, response, HTTP_STATUS_NOT_FOUND, "not_found");
         s->expireGrants();
         return jsonResponse(wsi, response, HTTP_STATUS_OK, "{\"revoked\":true}");
       }

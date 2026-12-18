@@ -187,20 +187,46 @@ assert.ok(JSON.parse(clearRes.body).revoked >= 1);
 assert.ok(await closesWithin(ownerSession, 2000), 'DELETE /grants did not close active grant');
 assert.equal(JSON.parse((await request('GET', '/grants', token)).body).grants.length, 0);
 
+const stale = await grant('watch', 1);
+await sleep(1100);
+const staleRes = await request('DELETE', '/grants', token);
+assert.equal(staleRes.status, 200, staleRes.body);
+assert.equal(JSON.parse(staleRes.body).revoked, 0);
+assert.equal(JSON.parse((await request('GET', '/grants', token)).body).grants.length, 0);
+
 const adminHost = `127.0.0.1:${adminPort}`;
 assert.equal((await request('GET', '/grants', token, adminPort, '127.0.0.1', adminHost)).status, 200);
 assert.equal((await request('GET', '/screenshot.png', token, adminPort, '127.0.0.1', adminHost)).status, 404);
 assert.equal((await request('POST', '/token', token)).status, 404);
 if (tokenFile) {
+  const kept = await grant('watch');
+  const keptSession = await connect(watchPath, kept.token);
+  assert.ok(keptSession, 'kept grant did not connect');
+  const retiring = await grant('owner');
+  const staleOwner = await grant('owner', 1);
+  await sleep(1100);
+
   const rotatedToken = randomBytes(32).toString('hex');
   writeFileSync(tokenFile, `${rotatedToken}\n`, { mode: 0o600 });
   const rotRes = await request('POST', '/token', token, adminPort, '127.0.0.1', adminHost);
   assert.equal(rotRes.status, 200, rotRes.body);
+  assert.deepEqual(JSON.parse(rotRes.body), { rotated: true, revoked_grants: 1 });
+  assert.ok(await closesWithin(owner, 2000), 'POST /token left the host-token socket open');
+  assert.equal(owner.closeCode, 1008, 'POST /token close code');
+  assert.ok(!keptSession.closed, 'default rotation closed a non-owner grant');
   assert.equal((await request('GET', '/capabilities', token)).status, 401);
   assert.equal((await request('GET', '/capabilities', rotatedToken)).status, 200);
+  const afterRotate = JSON.parse((await request('GET', '/grants', rotatedToken)).body).grants;
+  assert.deepEqual(afterRotate.map((g) => g.id), [kept.id]);
+  assert.ok(!afterRotate.some((g) => g.id === retiring.id || g.id === staleOwner.id));
+
   writeFileSync(tokenFile, `${token}\n`, { mode: 0o600 });
-  const restoreRes = await request('POST', '/token', rotatedToken, adminPort, '127.0.0.1', adminHost);
+  const restoreRes = await request('POST', '/token?revoke_grants=1', rotatedToken, adminPort, '127.0.0.1', adminHost);
   assert.equal(restoreRes.status, 200, restoreRes.body);
+  assert.deepEqual(JSON.parse(restoreRes.body), { rotated: true, revoked_grants: 1 });
+  assert.ok(await closesWithin(keptSession, 2000), 'POST /token?revoke_grants=1 left the grant connection open');
+  assert.equal(keptSession.closeCode, 1008, 'POST /token?revoke_grants=1 close code');
+  assert.equal(JSON.parse((await request('GET', '/grants', token)).body).grants.length, 0);
 }
 
 assert.equal((await request('GET', '/capabilities', token)).status, 200);

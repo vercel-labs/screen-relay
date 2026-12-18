@@ -81,9 +81,9 @@ class Grants {
   bool active(uint64_t id, Clock::time_point now) const;
   /** Prunes expired grants and returns the live entries without modifying redemption state. */
   std::vector<Grant> list(Clock::time_point now);
-  bool revoke(uint64_t id);
-  /** Revokes every grant, or only owner-scoped grants when owner_only is true. */
-  size_t revokeAll(bool owner_only = false);
+  bool revoke(uint64_t id, Clock::time_point now);
+  /** Prunes expired grants and revokes every live grant, or only owner-scoped grants when owner_only is true. */
+  size_t revokeAll(Clock::time_point now, bool owner_only = false);
  private:
   void prune(Clock::time_point now);
   std::vector<Grant> grants;
