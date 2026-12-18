@@ -20,14 +20,31 @@ const REFRESH_LEAD_MS = 120_000;
 
 async function mintGrant(origin: URL, owner: string, scope: "watch" | "control"): Promise<ActiveGrant> {
   const startedAt = Date.now();
-  const issued = await createClient({ url: origin.href, token: owner, timeout: 10_000 }).grants.create(scope, { ttl: GRANT_TTL_SECONDS });
-  if (!issued.token || !/^[0-9a-f]{64}$/.test(issued.token)) throw new Error("screen-relay grant token was missing or malformed.");
+  const client = createClient({ url: origin.href, token: owner, timeout: 10_000 });
+  const issued = await client.grants.create(scope, { ttl: GRANT_TTL_SECONDS });
+  if (
+    issued.scope !== scope ||
+    !issued.token ||
+    !/^[0-9a-f]{64}$/.test(issued.token) ||
+    issued.token === owner ||
+    !Number.isInteger(issued.expires_in) ||
+    issued.expires_in < 1 ||
+    issued.expires_in > GRANT_TTL_SECONDS
+  ) {
+    await client.grants.revoke(issued.id).catch(() => {});
+    throw new Error("The relay returned an invalid viewer grant.");
+  }
   const ttlMs = issued.expires_in * 1000;
+  const expiresAt = startedAt + ttlMs;
+  if (expiresAt <= Date.now()) {
+    await client.grants.revoke(issued.id).catch(() => {});
+    throw new Error("The viewer grant expired before it could be used. Call open_desktop again.");
+  }
   return {
     id: issued.id,
     token: issued.token,
-    scope: issued.scope === "control" ? "control" : "watch",
-    expiresAt: startedAt + ttlMs,
+    scope,
+    expiresAt,
     refreshAt: startedAt + Math.max(1000, ttlMs - REFRESH_LEAD_MS),
     revokeUntil: Date.now() + ttlMs + 5000,
   };
