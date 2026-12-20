@@ -22,6 +22,34 @@ export type Options = ClientOptions;
 export interface ConnectOptions extends ClientOptions { audio?: boolean; video?: boolean; viewOnly?: boolean }
 export interface InputResult { events: number }
 export type Status = Record<string, unknown>;
+export type GrantScope = 'watch' | 'control' | 'owner';
+export interface CreateGrantOptions { ttl?: number; label?: string }
+export interface IssuedGrant {
+  id: string;
+  scope: GrantScope;
+  ticket: string;
+  ticket_expires_in: number;
+  expires_in: number;
+  token?: string;
+  label?: string;
+}
+export interface GrantInfo {
+  id: string;
+  scope: GrantScope;
+  expires_in: number;
+  redeemed: boolean;
+  label?: string;
+}
+export interface GrantsClient {
+  /** Issues a scoped grant and its single-use redemption ticket. */
+  create(scope: GrantScope, options?: CreateGrantOptions): Promise<IssuedGrant>;
+  /** Lists active grants without exposing any secret values. */
+  list(): Promise<GrantInfo[]>;
+  /** Revokes one active grant by id and closes its live connections. */
+  revoke(id: string): Promise<void>;
+  /** Revokes all active grants and returns the number revoked. */
+  revokeAll(): Promise<number>;
+}
 /** What the desktop can do with audio. `sample_rate` is 48000. */
 export interface AudioInfo { output: boolean; microphone: boolean; mic_demand: boolean; loopback_mix: boolean; codecs: ('opus' | 'pcm-s16le')[]; sample_rate: number }
 export interface Capabilities {
@@ -52,6 +80,8 @@ export interface Client {
   recordAudio(options: { durationMs: number; signal?: AbortSignal }): Promise<Uint8Array>;
   /** Plays a 16-bit PCM WAV at 48 kHz, or raw mono 48 kHz PCM with `format: 'pcm-s16le'`, into the session microphone and resolves after it has played. It owns input while it runs. */
   injectAudio(data: Uint8Array, options?: { format?: 'wav' | 'pcm-s16le'; signal?: AbortSignal }): Promise<{ durationMs: number }>;
+  /** Issues, lists, and revokes scoped viewer grants on a token-protected session. */
+  grants: GrantsClient;
 }
 /** A control connection that owns input until `close()`, or until a viewer takes control, which rejects with `control_taken`. `input` sends one raw event. */
 export interface Session {
@@ -120,7 +150,7 @@ async function readResponseBody(response: Awaited<ReturnType<typeof fetch>>): Pr
   return Buffer.concat(chunks, size);
 }
 
-function nodeRequest<Result>(server: Server, where: Extract<Plan, { kind: 'node' }>, path: string, binary: boolean, body?: Uint8Array): Promise<Result> {
+function nodeRequest<Result>(server: Server, where: Extract<Plan, { kind: 'node' }>, path: string, binary: boolean, body?: Uint8Array, method?: 'GET' | 'POST' | 'DELETE'): Promise<Result> {
   const base = server.base;
   const requestHeaders = headers(server, body);
   if (body !== undefined) requestHeaders['Content-Length'] = String(body.length);
@@ -130,7 +160,7 @@ function nodeRequest<Result>(server: Server, where: Extract<Plan, { kind: 'node'
     hostname: where.dial,
     port: Number(base.port || (base.protocol === 'https:' ? 443 : 80)),
     path: `${base.pathname === '/' ? '' : base.pathname}${path}`,
-    method: body === undefined ? 'GET' : 'POST',
+    method: method ?? (body === undefined ? 'GET' : 'POST'),
     headers: requestHeaders,
     timeout: server.timeout,
     signal: server.signal,
@@ -197,11 +227,11 @@ function nodeRequest<Result>(server: Server, where: Extract<Plan, { kind: 'node'
 }
 
 async function request<Result>(
-  server: Server, path: string, binary = false, body?: Uint8Array,
+  server: Server, path: string, binary = false, body?: Uint8Array, method?: 'GET' | 'POST' | 'DELETE',
 ): Promise<Result> {
   if (server.signal?.aborted) throw new RelayError('canceled', 'Request canceled.');
   const transport = transportPlan(server);
-  if (transport.kind === 'node') return nodeRequest<Result>(server, transport, path, binary, body);
+  if (transport.kind === 'node') return nodeRequest<Result>(server, transport, path, binary, body, method);
   const controller = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
   const deadline = new Promise<never>((_, reject) => {
@@ -217,7 +247,7 @@ async function request<Result>(
     const response = await fetch(new URL(path, server.base), {
       signal: server.signal ? AbortSignal.any([controller.signal, server.signal]) : controller.signal,
       redirect: 'error', headers: headers(server, body),
-      method: body === undefined ? 'GET' : 'POST', body: body === undefined ? undefined : Buffer.from(body),
+      method: method ?? (body === undefined ? 'GET' : 'POST'), body: body === undefined ? undefined : Buffer.from(body),
     }).catch(error => fail(error, networkError));
     if (response.ok && binary && !response.body) throw new RelayError('protocol_error', 'Missing screenshot body');
     const data = await readResponseBody(response).catch(error => fail(error, disconnectedResponse));
@@ -332,6 +362,44 @@ export function createClient(options: ClientOptions = {}): Client {
       const link = await AudioLink.open(withSignal(server, signal), false);
       try { await play(link, pcm); } finally { link.close(); }
       return { durationMs: monoDurationMs(pcm) };
+    },
+    grants: {
+      async create(scope, options = {}) {
+        if (scope !== 'watch' && scope !== 'control' && scope !== 'owner') {
+          throw new RelayError('invalid_input', `Invalid grant scope "${String(scope)}"`);
+        }
+        const query = new URLSearchParams();
+        if (options.ttl !== undefined) {
+          const maxTtl = scope === 'owner' ? 43200 : 3600;
+          query.set('ttl', String(integer(options.ttl, 1, maxTtl, 'ttl')));
+        }
+        if (options.label !== undefined) {
+          if (typeof options.label !== 'string' || !/^[A-Za-z0-9._-]{1,32}$/.test(options.label)) {
+            throw new RelayError('invalid_input', 'Grant label must be 1 to 32 letters, digits, ".", "_", or "-"');
+          }
+          query.set('label', options.label);
+        }
+        const suffix = query.size ? `?${query.toString()}` : '';
+        const issued = await request<IssuedGrant>(server, `/grants/${scope}${suffix}`, false, undefined, 'POST');
+        if (!issued || typeof issued.id !== 'string' || typeof issued.ticket !== 'string') {
+          throw new RelayError('protocol_error', 'Invalid grant response');
+        }
+        return issued;
+      },
+      async list() {
+        const result = await request<{ grants?: unknown }>(server, '/grants', false, undefined, 'GET');
+        if (!result || !Array.isArray(result.grants)) throw new RelayError('protocol_error', 'Invalid grants list response');
+        return result.grants as GrantInfo[];
+      },
+      async revoke(id) {
+        if (typeof id !== 'string' || !/^[1-9]\d*$/.test(id)) throw new RelayError('invalid_input', 'Invalid grant id');
+        await request(server, `/grants/${id}`, false, undefined, 'DELETE');
+      },
+      async revokeAll() {
+        const result = await request<{ revoked?: unknown }>(server, '/grants', false, undefined, 'DELETE');
+        if (!result || typeof result.revoked !== 'number') throw new RelayError('protocol_error', 'Invalid revoke-all response');
+        return result.revoked;
+      },
     },
   };
 }
