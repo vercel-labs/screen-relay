@@ -19,13 +19,13 @@ Run screen-relay in a container instead of installing it on the host, and open t
    docker run -d --name desk -p 127.0.0.1:8080:8080 screen-relay
    ```
 
-3. Get the viewer link, which includes the session token:
+3. Get the one-time `#join=` viewer link:
 
    ```sh
    docker logs desk
    ```
 
-   Open the link. If you published a different port, change the port in the link. Keep the link and any token output private. To print the token again, run `docker exec desk screen-relay status --show-token`.
+   Open the link. If you published a different port, change the port in the link. The link redeems once into that browser tab and does not contain the host token. Keep the link and any token output private. To print the session token, run `docker exec desk screen-relay status --show-token`.
 
 Stop the session and remove the container:
 

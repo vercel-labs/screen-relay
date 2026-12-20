@@ -1,10 +1,11 @@
+import { randomBytes } from 'node:crypto';
 import { closeSync, fchmodSync, fstatSync, linkSync, lstatSync, openSync, readFileSync, readdirSync, readSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { execFileSync, spawn } from 'node:child_process';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { Failure } from '../output.js';
-import { killTree, windowsStartTime } from './windows.js';
+import { killTree, restrictWindowsPrivateFile, windowsStartTime } from './windows.js';
 
 export type ProcessIdentity = { pid: number; start: string | null };
 export type SessionData = Record<string, any>;
@@ -35,10 +36,29 @@ export function writePrivateFile(path: string, contents: string): void {
   rmSync(path, { force: true });
   const descriptor = openSync(path, 'wx', 0o600);
   try {
-    fchmodSync(descriptor, 0o600);
+    if (process.platform === 'win32') {
+      restrictWindowsPrivateFile(path);
+    } else {
+      fchmodSync(descriptor, 0o600);
+    }
     writeFileSync(descriptor, contents);
-  } finally {
+  } catch (error) {
     closeSync(descriptor);
+    rmSync(path, { force: true });
+    throw error;
+  }
+  closeSync(descriptor);
+}
+
+/** Atomically replaces a private file with owner-only permissions. */
+export function swapPrivateFile(path: string, contents: string): void {
+  const temporary = `${path}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
+  writePrivateFile(temporary, contents);
+  try {
+    renameSync(temporary, path);
+  } catch (error) {
+    rmSync(temporary, { force: true });
+    throw error;
   }
 }
 
@@ -195,11 +215,13 @@ export async function reap(directory: string, session: SessionData | null, signa
   await sweep(directory, signal);
 }
 
-/** Holds the session lock until close: flock on Linux, lockf on macOS, and a lock file on Windows. */
-export async function lock(name: string, directory: string): Promise<{ close(): Promise<void> }> {
-  const file = join(directory, 'lock');
-  const busy = () => new Failure('already_running', `Session "${name}" is already running`,
-    'Stop it with `screen-relay down --name ' + name + '` or pick another --name.');
+/** Holds an exclusive lock file until close: flock on Linux, lockf on macOS, and a lock file on Windows. */
+export async function lock(name: string, directory: string, fileName = 'lock'): Promise<{ close(): Promise<void> }> {
+  const file = join(directory, fileName);
+  const busy = () => fileName === 'lock'
+    ? new Failure('already_running', `Session "${name}" is already running`,
+      'Stop it with `screen-relay down --name ' + name + '` or pick another --name.')
+    : new Failure('busy', `Another operation is already running on session "${name}"`, 'Wait for it to finish, then retry.');
   if (process.platform === 'win32') {
     while (!claimLock(file)) {
       if (lockOwnerAlive(file)) throw busy();

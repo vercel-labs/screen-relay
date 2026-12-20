@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { encodeInputRecord, encodeAck, encodeInput, encodeInputBatch, comboEvents, textEvents, batches, baseUrl, parseHeader, parseMessage, header, RelayError,
-  encodeAudioMic, encodeTrackMask, parseSocketTarget, streamPath, socketTarget, MAX_MIC_BYTES } from '../../dist/protocol/index.js';
+  encodeAudioMic, encodeAuth, encodeTrackMask, parseSocketTarget, streamPath, socketTarget, MAX_MIC_BYTES } from '../../dist/protocol/index.js';
 const hex = bytes => Buffer.from(bytes).toString('hex');
 const fromHex = text => new Uint8Array(text.match(/../g).map(byte => parseInt(byte, 16)));
 
@@ -225,7 +225,20 @@ test('socketTarget rejects invalid paths and accepts streamPath output', () => {
   assert.equal(url.pathname, '/stream');
   assert.equal(url.search, '?view=1&audio=pcm&video=0');
   assert.deepEqual(protocols, ['nsl1']);
-  const secure = socketTarget(new URL('https://example.com'), '/control', 'a'.repeat(64));
+  const secure = socketTarget(new URL('https://example.com'), '/control');
   assert.equal(secure.url.protocol, 'wss:');
-  assert.deepEqual(secure.protocols, ['nsl1', `bearer.${'a'.repeat(64)}`]);
+  assert.deepEqual(secure.protocols, ['nsl1']);
+});
+
+test('auth frames carry a 52-byte NSL1 type 12 envelope and the raw token bytes', () => {
+  const token = 'ab'.repeat(32);
+  const message = encodeAuth(token);
+  assert.equal(message.byteLength, 52);
+  assert.equal(hex(message), `4e534c31010c0000000000000000000000000020${token}`);
+  const view = new DataView(message.buffer);
+  assert.deepEqual([view.getUint16(6), view.getUint32(8), view.getUint32(12), view.getUint32(16)], [0, 0, 0, 32]);
+  assert.throws(() => parseHeader(message), { reason: 'protocol_error' });
+  for (const invalid of ['a'.repeat(63), 'A'.repeat(64), 'g'.repeat(64), undefined, null, 1]) {
+    assert.throws(() => encodeAuth(invalid), { reason: 'invalid_input', message: 'Invalid token' });
+  }
 });

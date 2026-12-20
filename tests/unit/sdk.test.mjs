@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
 import { capabilities, connect, createClient, screenshot, status } from '../../dist/sdk/index.js';
+import { encodeAuth } from '../../dist/protocol/index.js';
 import { nsl1Envelope } from './nsl1-envelope.mjs';
 
 test('HTTP status paths request engine metrics', async () => {
@@ -20,6 +21,77 @@ test('HTTP status paths request engine metrics', async () => {
     server.close();
     await once(server, 'close');
   }
+});
+
+test('SDK grants create, list, and revoke call the documented endpoints', async () => {
+  const requests = [];
+  const ticket = 'ab'.repeat(32);
+  const server = createServer(async (request, response) => {
+    for await (const chunk of request);
+    requests.push({ method: request.method, url: request.url, authorization: request.headers.authorization });
+    response.setHeader('content-type', 'application/json');
+    const parsed = new URL(request.url, 'http://relay.test');
+    if (request.method === 'POST' && parsed.pathname.startsWith('/grants/')) {
+      const scope = parsed.pathname.split('/').pop();
+      const label = parsed.searchParams.get('label');
+      if (label === 'full') {
+        response.statusCode = 503;
+        return response.end(JSON.stringify({ error: 'grant_limit' }));
+      }
+      return response.end(JSON.stringify({ id: scope === 'owner' ? '3' : scope === 'control' ? '2' : '1', scope, ticket,
+        ticket_expires_in: 600, expires_in: scope === 'owner' ? 43200 : 3600, ...(label ? { label } : {}) }));
+    }
+    if (request.method === 'GET' && parsed.pathname === '/grants') {
+      return response.end(JSON.stringify({ grants: [{ id: '1', scope: 'watch', expires_in: 600, redeemed: false, label: 'alice' }] }));
+    }
+    if (request.method === 'DELETE' && parsed.pathname === '/grants') return response.end(JSON.stringify({ revoked: 4 }));
+    if (request.method === 'DELETE' && parsed.pathname.startsWith('/grants/')) return response.end(JSON.stringify({ revoked: 1 }));
+    response.statusCode = 404;
+    response.end('{}');
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  try {
+    const token = 'cd'.repeat(32);
+    const client = createClient({ url: `http://127.0.0.1:${server.address().port}`, token });
+    assert.deepEqual(await client.grants.create('watch', { ttl: 600, label: 'alice' }), {
+      id: '1', scope: 'watch', ticket, ticket_expires_in: 600, expires_in: 3600, label: 'alice',
+    });
+    assert.equal((await client.grants.create('control')).scope, 'control');
+    assert.equal((await client.grants.create('owner')).expires_in, 43200);
+    await assert.rejects(() => client.grants.create('watch', { label: 'full' }), {
+      reason: 'busy',
+      message: 'The engine already has the maximum number of active grants.',
+    });
+    assert.deepEqual(await client.grants.list(), [{ id: '1', scope: 'watch', expires_in: 600, redeemed: false, label: 'alice' }]);
+    await client.grants.revoke('2');
+    assert.equal(await client.grants.revokeAll(), 4);
+    assert.deepEqual(requests.map(({ method, url, authorization }) => [method, url, authorization]), [
+      ['POST', '/grants/watch?ttl=600&label=alice', `Bearer ${token}`],
+      ['POST', '/grants/control', `Bearer ${token}`],
+      ['POST', '/grants/owner', `Bearer ${token}`],
+      ['POST', '/grants/watch?label=full', `Bearer ${token}`],
+      ['GET', '/grants', `Bearer ${token}`],
+      ['DELETE', '/grants/2', `Bearer ${token}`],
+      ['DELETE', '/grants', `Bearer ${token}`],
+    ]);
+  } finally {
+    server.closeAllConnections();
+    server.close();
+    await once(server, 'close');
+  }
+});
+
+test('SDK grants validate scope, ttl, label, and grant id before sending', async () => {
+  const client = createClient({ url: 'http://127.0.0.1:1', token: 'ef'.repeat(32) });
+  await assert.rejects(client.grants.create('admin'), { code: 'INVALID_ARGUMENT', reason: 'invalid_input' });
+  for (const [scope, ttl] of [['watch', 0], ['watch', 3601], ['control', 3601], ['owner', 43201]]) {
+    await assert.rejects(client.grants.create(scope, { ttl }), { code: 'INVALID_ARGUMENT', reason: 'invalid_input' });
+  }
+  for (const label of ['bad/name', 'a'.repeat(33), '']) {
+    await assert.rejects(client.grants.create('watch', { label }), { code: 'INVALID_ARGUMENT', reason: 'invalid_input' });
+  }
+  for (const id of ['0', 'abc', '01', '']) await assert.rejects(client.grants.revoke(id), { code: 'INVALID_ARGUMENT', reason: 'invalid_input' });
 });
 
 test('HTTP input batches events and validates before sending', async () => {
@@ -147,6 +219,122 @@ async function withServer(server, run) {
   }
 }
 
+function inputServer(capabilities = () => ({ body: { max_input_batch: 8 } })) {
+  const requests = { capabilities: 0, lengths: [] };
+  const server = createServer(async (request, response) => {
+    response.setHeader('content-type', 'application/json');
+    if (request.url === '/capabilities') {
+      requests.capabilities += 1;
+      const { status = 200, body } = await capabilities(requests);
+      response.writeHead(status);
+      return response.end(JSON.stringify(body));
+    }
+    const chunks = [];
+    for await (const chunk of request) chunks.push(chunk);
+    const body = Buffer.concat(chunks);
+    requests.lengths.push(body.length);
+    response.end(JSON.stringify({ applied: body.length / 16 }));
+  });
+  return { server, requests };
+}
+
+test('a client reads the batch limit once for concurrent and later input', async () => {
+  const { server, requests } = inputServer();
+  await withServer(server, async (url) => {
+    const client = createClient({ url });
+    assert.deepEqual(await Promise.all([client.click(0.25, 0.25), client.click(0.75, 0.75)]), [{ events: 2 }, { events: 2 }]);
+    assert.deepEqual(await client.move(0.5, 0.5), { events: 1 });
+    assert.deepEqual(requests, { capabilities: 1, lengths: [32, 32, 16] });
+  });
+});
+
+test('a failed capabilities read is not cached for the next input', async () => {
+  const { server, requests } = inputServer(state => state.capabilities === 1
+    ? { status: 503, body: { error: 'busy' } }
+    : { body: { max_input_batch: 8 } });
+  await withServer(server, async (url) => {
+    const client = createClient({ url });
+    await assert.rejects(client.click(0.5, 0.5), { code: 'BUSY' });
+    assert.deepEqual(await client.click(0.5, 0.5), { events: 2 });
+    assert.deepEqual(requests, { capabilities: 2, lengths: [32] });
+  });
+});
+
+test('a live capabilities read refreshes the batch size input uses', async () => {
+  let limit = 8;
+  const { server, requests } = inputServer(() => ({ body: { max_input_batch: limit } }));
+  await withServer(server, async (url) => {
+    const client = createClient({ url });
+    assert.deepEqual(await client.input([{ type: 'releaseAll' }]), { events: 1 });
+    limit = 2;
+    assert.deepEqual(await client.capabilities(), { max_input_batch: 2 });
+    assert.deepEqual(await client.input([{ type: 'releaseAll' }, { type: 'releaseAll' }, { type: 'releaseAll' }]), { events: 3 });
+    assert.deepEqual(requests.lengths, [16, 32, 16]);
+  });
+});
+
+test('a capabilities read that resolves late cannot replace a newer batch size', async () => {
+  const gate = Promise.withResolvers();
+  const firstRead = Promise.withResolvers();
+  const { server, requests } = inputServer(async (state) => {
+    if (state.capabilities === 1) { firstRead.resolve(); await gate.promise; return { body: { max_input_batch: 16 } }; }
+    return { body: { max_input_batch: 32 } };
+  });
+  await withServer(server, async (url) => {
+    const client = createClient({ url });
+    const older = client.capabilities();
+    await firstRead.promise;
+    assert.deepEqual(await client.capabilities(), { max_input_batch: 32 });
+    gate.resolve();
+    assert.deepEqual(await older, { max_input_batch: 16 });
+    assert.deepEqual(await client.input(Array.from({ length: 20 }, () => ({ type: 'releaseAll' }))), { events: 20 });
+    assert.deepEqual(requests.lengths, [320]);
+  });
+});
+
+test('waiting input uses the refreshed limit when its first capabilities read resolves late', async () => {
+  const gate = Promise.withResolvers();
+  const firstRead = Promise.withResolvers();
+  const { server, requests } = inputServer(async ({ capabilities }) => {
+    if (capabilities !== 1) return { body: { max_input_batch: 2 } };
+    firstRead.resolve();
+    await gate.promise;
+    return { body: { max_input_batch: 8 } };
+  });
+  await withServer(server, async (url) => {
+    const client = createClient({ url });
+    const waiting = client.input(Array.from({ length: 3 }, () => ({ type: 'releaseAll' })));
+    await firstRead.promise;
+    try {
+      assert.deepEqual(await client.capabilities(), { max_input_batch: 2 });
+    } finally {
+      gate.resolve();
+      await waiting;
+    }
+    assert.deepEqual(requests.lengths, [32, 16]);
+  });
+});
+
+for (const { timing, maxBatch } of [
+  { timing: 'before', maxBatch: 1 },
+  { timing: 'same-turn', maxBatch: 1 },
+  { timing: 'same-turn', maxBatch: 2 },
+]) {
+  test(`an abort ${timing === 'before' ? 'before the call' : 'in the same turn'} cancels a warm client (max_input_batch ${maxBatch})`, async () => {
+    const abort = new AbortController();
+    const { server, requests } = inputServer(() => ({ body: { max_input_batch: maxBatch } }));
+    await withServer(server, async (url) => {
+      const client = createClient({ url, signal: abort.signal });
+      assert.deepEqual(await client.input([{ type: 'releaseAll' }]), { events: 1 });
+      if (timing === 'before') abort.abort();
+      const pending = client.click(0.5, 0.5);
+      if (timing === 'same-turn') abort.abort();
+      await assert.rejects(pending, { reason: 'canceled', data: undefined });
+      assert.deepEqual(requests, { capabilities: 1, lengths: [16] });
+    });
+  });
+}
+
 test('custom transport returns a normal response', async () => {
   const server = createServer((request, response) => {
     response.writeHead(200, { 'content-type': 'application/json' });
@@ -180,6 +368,80 @@ test('fetch transport bounds success and error bodies', async () => {
     await withServer(oversizedResponseServer(status), async (url) => {
       await assert.rejects(capabilities({ url, timeout: 10000 }), { code: 'PROTOCOL_ERROR' });
     });
+  }
+});
+
+const outcome = operation => operation().catch(error => error);
+
+test('fetch and custom transports agree on status and error handling', async () => {
+  const original = globalThis.fetch;
+  try {
+    for (const [status, body] of [[200, '{"max_input_batch":4}'], [409, '{"error":"busy","applied":2}'], [500, 'not json']]) {
+      globalThis.fetch = async () => new Response(body, { status });
+      const throughFetch = await outcome(() => capabilities());
+      await withServer(createServer((request, response) => response.writeHead(status, { 'content-type': 'application/json' }).end(body)), async (url) => {
+        assert.deepEqual(await outcome(() => capabilities({ url, connect: '127.0.0.1' })), throughFetch);
+      });
+    }
+  } finally { globalThis.fetch = original; }
+});
+
+test('the custom transport refuses a redirect instead of following it', async () => {
+  for (const status of [302, 304]) {
+    await withServer(createServer((request, response) => response.writeHead(status, { 'content-type': 'application/json' }).end()), async (url) => {
+      await assert.rejects(capabilities({ url, connect: '127.0.0.1' }), {
+        code: 'HTTP_ERROR', reason: 'component_failed', message: /refusing to follow it/,
+      });
+    });
+  }
+});
+
+test('a token connection sends the type 12 auth frame on open', async () => {
+  const original = globalThis.WebSocket;
+  class AuthSocket extends EventTarget {
+    static CLOSING = 2;
+    constructor(url, protocols) {
+      super();
+      assert.equal(url.protocol, 'wss:');
+      assert.deepEqual(protocols, ['nsl1']);
+      this.readyState = 1;
+      this.sent = [];
+      AuthSocket.current = this;
+      queueMicrotask(() => {
+        this.dispatchEvent(new Event('open'));
+        this.dispatchEvent(new MessageEvent('message', { data: nsl1Envelope(4, 7, 0, Buffer.from([5, 0, 2, 208])) }));
+      });
+    }
+    send(data) { this.sent.push(Buffer.from(data)); }
+    close() { this.readyState = 3; }
+  }
+  globalThis.WebSocket = AuthSocket;
+  const credential = 'ab'.repeat(32);
+  try {
+    const session = await connect({ url: 'https://remote.invalid', token: credential });
+    assert.equal(AuthSocket.current.sent.length, 1);
+    assert.deepEqual(AuthSocket.current.sent[0], Buffer.from(encodeAuth(credential)));
+    session.close();
+  } finally { globalThis.WebSocket = original; }
+});
+
+test('a policy close reports forbidden and expired credentials as permission errors', async () => {
+  const original = globalThis.WebSocket;
+  for (const [reason, expected] of [['forbidden', 'forbidden'], ['grant ended', 'unauthorized'], ['token rotated', 'unauthorized']]) {
+    class CloseSocket extends EventTarget {
+      static CLOSING = 2;
+      constructor() {
+        super();
+        this.readyState = 1;
+        queueMicrotask(() => this.dispatchEvent(Object.assign(new Event('close'), { code: 1008, reason })));
+      }
+      send() {}
+      close() { this.readyState = 3; }
+    }
+    globalThis.WebSocket = CloseSocket;
+    try {
+      await assert.rejects(connect({ url: 'https://remote.invalid', token: 'ab'.repeat(32) }), { reason: expected });
+    } finally { globalThis.WebSocket = original; }
   }
 });
 

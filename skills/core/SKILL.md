@@ -56,9 +56,10 @@ screen-relay up -d
 screen-relay status --json
 ```
 
-- `up -d` returns when the display, desktop and engine are ready. Piped, it prints the viewer URL, with the `#token=` fragment when the session has a token. Treat that URL as a secret.
+- `up -d` returns when the display, desktop and engine are ready. On a token-protected session it prints a one-time `#join=` viewer link and never the host session token. Treat the link as a secret. `--no-link` omits it, and `screen-relay status --show-token` reveals the host token.
 - `status --json` prints `{"session": {...}}`. Read `session.state` (`starting`, `ready`, `stopped`, `failed`), `session.running`, `session.url` and `session.display`.
 - An existing session exits 0 in any state. A missing session exits 1 with `not_running`.
+- Share the desktop without the host token. `screen-relay share` mints a one-time read-only link that expires in 10 minutes; add `--control` to allow input, and `--ttl` to change the lifetime. `screen-relay link` mints a one-time owner link. `screen-relay grants` lists active grants without secrets, and `screen-relay revoke <id>` or `screen-relay revoke --all` ends them. `screen-relay rotate` replaces the host token without stopping the desktop.
 
 ## Control loop
 
@@ -144,7 +145,7 @@ Exit codes: [CLI exit codes](references/cli.md#exit-codes).
 | Reason | Meaning | Recovery |
 | --- | --- | --- |
 | `busy` | Another controller holds input, or a screenshot is already running. | See [One controller](#one-controller). Screenshots still work. |
-| `unauthorized` | Missing or wrong token. | Pass `--token-file FILE` or set `SCREEN_RELAY_TOKEN_FILE`. Or open the `#token=` viewer link. |
+| `unauthorized` | Missing or wrong token. | Run `screen-relay link` for a fresh viewer link, or pass `--token-file FILE` or set `SCREEN_RELAY_TOKEN_FILE` for CLI and SDK calls. |
 | `forbidden` | The engine rejected `Host` or `Origin`. | Use the `--public` URL or a loopback page whose origin matches the address it connects to. For a browser page on another origin, restart with `--allow-origin`. |
 | `unreachable` | Cannot connect: `Connection refused.`, `The host name did not resolve.` or `The TLS certificate was rejected.` | Check the address, then `screen-relay status --url <URL>`. |
 | `timeout` | No reply within `--timeout`, or `up` was not ready in time. | Raise `--timeout`. For `up`, read the component log. |

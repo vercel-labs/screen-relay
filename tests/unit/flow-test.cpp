@@ -666,5 +666,150 @@ int main() {
   }
   assert(sub_cadence.target_bitrate > 8000000);
 
+  {
+    struct ShadowFrame { uint32_t sequence; size_t bytes; bool sent; uint64_t captured_us; };
+    using History = std::deque<std::pair<uint64_t, uint64_t>>;
+    constexpr uint64_t none = ~0ULL;
+    auto pushSample = [](History& history, uint64_t now, uint64_t value) {
+      while (!history.empty() && FlowControl::elapsedUs(now, history.front().first) >= FlowControl::base_window_us) {
+        history.pop_front();
+      }
+      history.emplace_back(now, value);
+    };
+    auto checkExtreme = [](const FlowControl::WindowExtreme& extreme, const History& history, uint64_t now,
+                           uint64_t window_us, uint64_t floor_us) {
+      bool found = false;
+      uint64_t expected = 0;
+      for (const auto& [time_us, value] : history) {
+        if (time_us <= std::max(extreme.forgotten_us, floor_us)) continue;
+        if (FlowControl::elapsedUs(now, time_us) >= window_us) continue;
+        if (!found || (extreme.smallest ? value < expected : value > expected)) { expected = value; found = true; }
+      }
+      assert(extreme.over(now, window_us, none, floor_us) == (found ? expected : none));
+    };
+    auto checkQueue = [](const FlowControl& flow) {
+      size_t sum = 0;
+      for (size_t i = 0; i < flow.frames.size(); ++i) {
+        const auto& frame = flow.frames[i];
+        sum += frame.bytes;
+        assert(frame.bytes > 0 && frame.bytes <= FlowControl::max_bytes);
+        if (i) {
+          assert(frame.sequence == flow.frames[i - 1].sequence + 1);
+          assert(flow.frames[i - 1].sent || !frame.sent);
+        }
+      }
+      assert(sum == flow.bytes);
+      assert(flow.frames.empty() || flow.last_encoded == flow.frames.back().sequence);
+      assert(flow.frameLimit() >= 2 && flow.window >= 1 && flow.window <= flow.frameLimit());
+      assert(flow.initial_bitrate >= flow.min_bitrate && flow.target_bitrate >= flow.min_bitrate);
+      assert(flow.initial_bitrate <= flow.max_bitrate && flow.target_bitrate <= flow.max_bitrate);
+    };
+
+    for (unsigned seed = 0; seed < 500; ++seed) {
+      uint64_t rng = 0x9e3779b97f4a7c15ULL ^ (uint64_t(seed) * 0x2545f4914f6cdd1dULL);
+      auto random = [&rng]() {
+        rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+        return rng >> 33;
+      };
+      const bool allow_backwards = seed % 5 == 4;
+      FlowControl flow;
+      if (seed % 7 == 0) flow.configure(40000000, 8000000, 1000000, unsigned(10 + random() % 111));
+      else flow.configure(500000 + random() % 4000000, random() % 40000000, 8000000 + random() % 32000000,
+                          unsigned(10 + random() % 111));
+      std::deque<ShadowFrame> shadow;
+      History depth_history, held_history, network_history, waiting_history;
+      uint64_t now = 1000 + random() % 1000000;
+      uint64_t bytes_acked = 0;
+      checkQueue(flow);
+      for (unsigned op = 0; op < 1000; ++op) {
+        now += random() % 20000;
+        if (allow_backwards && random() % 16 == 0) now -= std::min<uint64_t>(now - 1, random() % 3000);
+        const unsigned choice = unsigned(random() % 100);
+        if (choice < 30) {
+          const uint32_t next = flow.last_encoded + 1;
+          size_t size = size_t(random() % 300000);
+          if (random() % 32 == 0) size = 0;
+          if (random() % 64 == 0) size = FlowControl::max_bytes + 1;
+          const uint32_t seq = random() % 16 == 0 ? next + 2 : next;
+          const uint64_t captured = random() % 6 == 0 ? now + random() % 40000 : now - std::min<uint64_t>(now, random() % 40000);
+          const bool fits = seq == next && size > 0 && size <= FlowControl::max_bytes &&
+                            flow.bytes + size <= FlowControl::max_bytes && flow.frames.size() < flow.frameLimit();
+          assert(flow.enqueue(seq, size, captured, now) == fits);
+          if (fits) shadow.push_back({seq, size, false, captured});
+        } else if (choice < 45) {
+          auto first_unsent = shadow.begin();
+          while (first_unsent != shadow.end() && first_unsent->sent) ++first_unsent;
+          const uint32_t seq = first_unsent != shadow.end()
+              ? (random() % 8 == 0 ? first_unsent->sequence + 3 : first_unsent->sequence) : 0;
+          const bool expected = first_unsent != shadow.end() && first_unsent->sequence == seq;
+          assert(flow.sent(seq, now) == expected);
+          if (expected) first_unsent->sent = true;
+        } else if (choice < 60) {
+          uint32_t seq = shadow.empty() ? 1 : shadow.front().sequence;
+          if (random() % 10 == 0) seq += 1;
+          const uint64_t wait = random() % 4 == 0 ? random() % 200000 : (random() % 8 == 0 ? 4294967295ULL : 0);
+          const bool expected = !shadow.empty() && shadow.front().sent && shadow.front().sequence == seq;
+          assert(flow.ack(seq, now, wait) == expected);
+          if (!expected) continue;
+          const uint64_t total = FlowControl::elapsedUs(now, shadow.front().captured_us);
+          const uint64_t held = wait <= total ? wait : 0;
+          shadow.pop_front();
+          pushSample(depth_history, now, total);
+          pushSample(held_history, now, held);
+          pushSample(network_history, now, total - held);
+          if (!flow.transport_available && !shadow.empty()) {
+            pushSample(waiting_history, now, FlowControl::elapsedUs(now, shadow.front().captured_us));
+          }
+        } else if (choice < 76) {
+          if (random() % 4 == 0) {
+            flow.clearTransport();
+          } else {
+            FlowControl::TransportSample sample;
+            sample.min_rtt_us = 1000 + random() % 400000;
+            sample.rtt_us = sample.min_rtt_us + random() % 100000;
+            sample.delivery_rate_bps = random() % 5 == 0 ? 0 : 500000 + random() % 60000000;
+            sample.notsent_bytes = random() % 200000;
+            sample.bytes_acked = bytes_acked += random() % 30000;
+            sample.app_limited = random() % 3 == 0;
+            flow.sampleTransport(sample, now);
+          }
+        } else if (choice < 84) {
+          flow.dropOldest();
+          if (!shadow.empty()) shadow.pop_front();
+        } else if (choice < 92) {
+          const uint32_t before = flow.last_encoded;
+          const uint32_t seq = random() % 6 == 0 ? before + 1 : before;
+          const bool expected = !shadow.empty() && !shadow.back().sent && shadow.back().sequence == seq;
+          assert(flow.dropBackIfUnsent(seq) == expected);
+          assert(flow.last_encoded == (expected ? seq - 1 : before));
+          if (expected) shadow.pop_back();
+        } else if (choice < 99) {
+          flow.update(now);
+          if (!flow.transport_available && !shadow.empty())
+            pushSample(waiting_history, now, FlowControl::elapsedUs(now, shadow.front().captured_us));
+        } else {
+          flow.reset();
+          shadow.clear();
+          depth_history.clear(); held_history.clear(); network_history.clear(); waiting_history.clear();
+          assert(flow.frames.empty() && flow.bytes == 0 && flow.window == 1);
+        }
+        checkQueue(flow);
+        if (op % 4 == 0) {
+          size_t shadow_bytes = 0;
+          for (const auto& frame : shadow) shadow_bytes += frame.bytes;
+          assert(shadow.size() == flow.frames.size() && shadow_bytes == flow.bytes);
+        }
+        if (allow_backwards || op % 4) continue;
+        const FlowControl::WindowExtreme* extremes[] = {&flow.depth, &flow.peak, &flow.network, &flow.held, &flow.waiting};
+        const History* histories[] = {&depth_history, &depth_history, &network_history, &held_history, &waiting_history};
+        const unsigned probe = unsigned(random() % 5);
+        const uint64_t window_us = random() % 4 == 0 ? FlowControl::base_window_us
+                                                     : random() % (FlowControl::base_window_us + 1);
+        const uint64_t floor_us = random() % 3 == 0 ? now - std::min<uint64_t>(now, random() % 2000000) : 0;
+        checkExtreme(*extremes[probe], *histories[probe], now, window_us, floor_us);
+      }
+    }
+  }
+
   std::cout << "flow policy checks passed\n";
 }

@@ -132,7 +132,7 @@ export function networkError(error: unknown): RelayError {
 export function responseError(status: number, detail: unknown): RelayError {
   const body = detail && typeof detail === 'object' ? detail as Record<string, unknown> : {};
   const reason: ErrorReason = status === 401 ? 'unauthorized' : status === 403 ? 'forbidden'
-    : status === 404 ? 'not_found' : status === 409 || status === 429 || (status === 503 && body.error === 'busy') || body.error === 'busy' ? 'busy'
+    : status === 404 ? 'not_found' : status === 409 || status === 429 || (status === 503 && (body.error === 'busy' || body.error === 'grant_limit')) || body.error === 'busy' || body.error === 'grant_limit' ? 'busy'
     : body.error === 'clipboard_busy' ? 'busy'
     : body.error === 'clipboard_too_large' ? 'component_failed'
     : body.error === 'clipboard_unavailable' ? 'clipboard_unavailable'
@@ -152,11 +152,14 @@ export function responseError(status: number, detail: unknown): RelayError {
     too_large: 'The text is larger than the engine accepts.',
     clipboard_busy: 'The desktop clipboard request queue is full.',
     clipboard_too_large: 'The desktop clipboard exceeds the 256 KiB read limit.',
+    grant_limit: 'The engine already has the maximum number of active grants.',
   };
   const message = (typeof body.error === 'string' && Object.hasOwn(details, body.error) ? details[body.error] : undefined)
     ?? messages[reason] ?? 'The engine could not complete the request.';
+  const hint = body.error === 'clipboard_busy' ? 'Wait briefly, then retry.'
+    : body.error === 'grant_limit' ? 'Revoke a grant with screen-relay revoke, then retry.' : undefined;
   return new RelayError(reason, message, {
-    ...(body.error === 'clipboard_busy' ? { hint: 'Wait briefly, then retry.' } : {}),
+    ...(hint ? { hint } : {}),
     data: { httpStatus: status, ...(index === undefined ? {} : { index }), ...(applied === undefined ? {} : { applied }) },
   });
 }

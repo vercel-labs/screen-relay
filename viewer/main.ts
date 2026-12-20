@@ -1,5 +1,5 @@
 import {
-  CLOSE_BUSY, CLOSE_TAKEN, HEADER_SIZE, HID_KEYS, MAGIC, MAX_BYTES_IN_FLIGHT, MESSAGE_TYPES, VERSION, encodeAck, encodeAudioMic, encodeInput, encodeInputRecord,
+  CLOSE_BUSY, CLOSE_TAKEN, HEADER_SIZE, HID_KEYS, MAGIC, MAX_BYTES_IN_FLIGHT, MESSAGE_TYPES, VERSION, encodeAck, encodeAudioMic, encodeAuth, encodeInput, encodeInputRecord,
   encodeTrackMask, h264Codec, isLoopback, parseMessage, socketTarget, streamPath, validToken, type InputEvent, type Message,
 } from '../src/protocol/index.js';
 import {
@@ -11,7 +11,7 @@ declare const __RELAY_AUDIO_WORKLET__: string;
 
 const keys = HID_KEYS;
 const canvas = document.querySelector('#screen') as HTMLCanvasElement,
-  ctx = canvas.getContext('2d')!,
+  ctx = canvas.getContext('2d', { alpha: false, desynchronized: true }) || canvas.getContext('2d')!,
   status = document.querySelector('#status')!;
 const cursor = document.querySelector('#cursor') as HTMLCanvasElement, cursorContext = cursor.getContext('2d')!;
 const video = document.querySelector('#video') as HTMLVideoElement;
@@ -37,35 +37,139 @@ const transportMode: TransportMode = parseTransport(transportParam);
 /** True when the link is allowed WebRTC and a WebSocket fallback behind it. */
 const rtcFallback = transportMode === 'rtc';
 let transport: TransportState = { state: 'ws-connecting' };
-/** The credential the link carries: the session token, or a watch or control grant that opens a view-only stream. */
+/** The credential the link carries: an owner session, or a scoped watch or control grant. */
 type Access = 'owner' | 'watch' | 'control';
-let accessToken = '', access: Access = 'owner';
-const trustedPage = location.protocol === 'https:' || isLoopback(location.hostname);
-{
-  const fragmentToken = new URLSearchParams(location.hash.slice(1)).get('token');
-  const fragmentScope = new URLSearchParams(location.hash.slice(1)).get('scope');
-  access = fragmentScope === 'watch' ? 'watch' : fragmentScope === 'control' ? 'control' : 'owner';
-  if (fragmentToken !== null) {
+interface EmbeddedStream {
+  url: string;
+  token?: string;
+  scope: Access;
+  onReady?: (replace: (token: string, scope: Access) => void) => void;
+}
+const embeddedStream = (window as any).__RELAY_EMBED__ as EmbeddedStream | undefined;
+const SESSION_KEY = 'relay.session';
+let accessToken = '', access: Access = 'owner', pendingJoin = '', startupError = '', redeeming = '', credentialGeneration = 0;
+const trustedPage = Boolean(embeddedStream) || location.protocol === 'https:' || isLoopback(location.hostname);
+function loadSession(): { token: string; scope: Access } | null {
+  if (embeddedStream || !trustedPage) return null;
+  try {
+    const raw = (globalThis as any).sessionStorage?.getItem(SESSION_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (!parsed || !validToken(parsed.token)) return null;
+    if (parsed.scope !== 'owner' && parsed.scope !== 'watch' && parsed.scope !== 'control') return null;
+    return { token: parsed.token, scope: parsed.scope };
+  } catch {
+    return null;
+  }
+}
+function saveSession(token: string, scope: Access) {
+  if (embeddedStream || !trustedPage) return;
+  try { (globalThis as any).sessionStorage?.setItem(SESSION_KEY, JSON.stringify({ token, scope })); } catch {}
+}
+function clearSession() {
+  if (embeddedStream) return;
+  try { (globalThis as any).sessionStorage?.removeItem(SESSION_KEY); } catch {}
+}
+/** Parses a pasted viewer URL, #join=/#token= fragment, or raw 64-character hex credential. */
+function parseAccessScope(value: string | null): Access {
+  return value === 'watch' ? 'watch' : value === 'control' ? 'control' : 'owner';
+}
+function parseCredentialInput(raw: string):
+  | { kind: 'empty' | 'invalid' }
+  | { kind: 'join'; secret: string }
+  | { kind: 'token'; secret: string; scope: Access } {
+  const value = raw.trim();
+  if (!value) return { kind: 'empty' };
+  if (validToken(value)) return { kind: 'token', secret: value, scope: 'owner' };
+  let fragment = '';
+  const hashIndex = value.indexOf('#');
+  if (hashIndex >= 0) fragment = value.slice(hashIndex + 1);
+  else if (value.startsWith('join=') || value.startsWith('token=')) fragment = value;
+  if (fragment) {
+    const params = new URLSearchParams(fragment);
+    const join = params.get('join');
+    if (join !== null) return validToken(join) ? { kind: 'join', secret: join } : { kind: 'invalid' };
+    const token = params.get('token');
+    if (token !== null) return validToken(token) ? { kind: 'token', secret: token, scope: parseAccessScope(params.get('scope')) } : { kind: 'invalid' };
+  }
+  return { kind: 'invalid' };
+}
+if (embeddedStream) {
+  access = parseAccessScope(embeddedStream.scope);
+  if (validToken(embeddedStream.token ?? '')) accessToken = embeddedStream.token!;
+} else {
+  const params = new URLSearchParams(location.hash.slice(1));
+  const fragmentJoin = params.get('join');
+  const fragmentToken = params.get('token');
+  if (fragmentJoin !== null || fragmentToken !== null) {
     history.replaceState(null, '', location.pathname + location.search);
-    if (validToken(fragmentToken) && trustedPage) accessToken = (document.querySelector('#access-token') as HTMLInputElement).value = fragmentToken;
+  }
+  if (fragmentJoin !== null && validToken(fragmentJoin) && trustedPage) {
+    clearSession();
+    pendingJoin = fragmentJoin;
+  } else if (fragmentJoin === null && fragmentToken !== null && validToken(fragmentToken) && trustedPage) {
+    clearSession();
+    access = parseAccessScope(params.get('scope'));
+    accessToken = (document.querySelector('#access-token') as HTMLInputElement).value = fragmentToken;
+    saveSession(fragmentToken, access);
+  } else {
+    const saved = loadSession();
+    if (saved) {
+      accessToken = saved.token;
+      access = saved.scope;
+    } else if (fragmentJoin !== null) {
+      startupError = 'Use a valid viewer link over HTTPS or a localhost tunnel';
+    }
   }
 }
 let cursorAvailable = false, cursorHotX = 0, cursorHotY = 0, pointerPosition: any;
-/** Projects the remote cursor onto whichever surface shows the stream, so it lands on the same spot over WebRTC and on the canvas. */
-function renderCursor() {
+/** A box in client coordinates: the canvas, or the video content inside its letterbox. */
+type Box = { left: number; top: number; width: number; height: number };
+let canvasBox: Box | undefined;
+/** Measures the canvas box once per layout change and reuses it until the layout moves it, and never caches an empty box. */
+function measureCanvasBox(): Box {
+  if (canvasBox) return canvasBox;
+  const box = canvas.getBoundingClientRect();
+  if (box.width > 0 && box.height > 0) canvasBox = box;
+  return box;
+}
+/** Forgets the measured canvas box after anything that can move or resize the canvas. */
+function canvasMoved() {
+  canvasBox = undefined;
+}
+/** Shows the surface carrying the stream, and forgets the canvas box measured for the layout that preceded it. */
+function showSurface(surface: 'canvas' | 'video') {
+  canvas.hidden = surface !== 'canvas';
+  video.hidden = surface !== 'video';
+  canvasMoved();
+}
+/** The box the stream is drawn in, with the stream size that fills it. */
+function surfaceBox(): [Box, number, number] {
+  return isRtcActive() ? videoRect() : [measureCanvasBox(), canvas.width, canvas.height];
+}
+/** Writes a style property only when it changed, so a pointer move that lands on the same spot does no style work. */
+function setStyle(element: HTMLElement, property: 'cursor' | 'width' | 'height' | 'left' | 'top', value: string) {
+  if (element.style[property] === value) return;
+  element.style[property] = value;
+}
+/** Sizes and places the cursor layer over the box the stream is drawn in. */
+function paintCursor(box: Box, w: number, h: number) {
   const pointer = cursorAvailable && ready ? 'none' : 'default';
-  canvas.style.cursor = isRtcActive() ? 'default' : pointer;
-  video.style.cursor = isRtcActive() ? pointer : 'default';
-  const [r, w, h] = isRtcActive() ? videoRect() : [canvas.getBoundingClientRect(), canvas.width, canvas.height];
+  setStyle(canvas, 'cursor', isRtcActive() ? 'default' : pointer);
+  setStyle(video, 'cursor', isRtcActive() ? pointer : 'default');
   const p = pointerPosition;
   cursor.hidden = !cursorAvailable || !ready || !p || p.pointerType === 'touch' || !(w > 0) || !(h > 0) ||
-    p.clientX < r.left || p.clientX >= r.left + r.width || p.clientY < r.top || p.clientY >= r.top + r.height;
+    p.clientX < box.left || p.clientX >= box.left + box.width || p.clientY < box.top || p.clientY >= box.top + box.height;
   if (cursor.hidden) return;
-  const sx = r.width / w, sy = r.height / h;
-  cursor.style.width = `${cursor.width * sx}px`;
-  cursor.style.height = `${cursor.height * sy}px`;
-  cursor.style.left = `${p.clientX - cursorHotX * sx}px`;
-  cursor.style.top = `${p.clientY - cursorHotY * sy}px`;
+  const sx = box.width / w, sy = box.height / h;
+  setStyle(cursor, 'width', `${cursor.width * sx}px`);
+  setStyle(cursor, 'height', `${cursor.height * sy}px`);
+  setStyle(cursor, 'left', `${p.clientX - cursorHotX * sx}px`);
+  setStyle(cursor, 'top', `${p.clientY - cursorHotY * sy}px`);
+}
+/** Projects the remote cursor onto whichever surface shows the stream, so it lands on the same spot over WebRTC and on the canvas. */
+function renderCursor() {
+  paintCursor(...surfaceBox());
 }
 function receiveCursor({ generation: gen, width, height, hotX, hotY, pixels }: Extract<Message, { type: 'cursor' }>) {
   if (!gen || gen !== currentGeneration()) throw new Error('Invalid cursor envelope');
@@ -80,6 +184,7 @@ const stats = ((window as any).nativeStats = {
 });
 let reconnectMode: 'automatic' | 'grant-ended' = 'automatic';
 let socket: WebSocket, decoder: VideoDecoder, retryTimer: any, deadline: any, frameHandle = 0, drawnThisFrame = false, transportBroken = false;
+let pendingTimerSeq: number | undefined, pendingTimerGen: number | undefined;
 let generation = 0, sequence = 0, lastTimestamp = -1, ready = false, retry = 0, epoch = 0, takeRequested = false;
 let backlogSince: number | null = null, lastCatchUp = -Infinity;
 /** How far back the smallest arrival-minus-capture offset is searched, in ms. */
@@ -447,7 +552,7 @@ function reset() {
   cursorAvailable = false;
   cursor.width = cursor.height = 1;
   renderCursor();
-  clearTimeout(deadline);
+  clearDeadline();
   cancelAnimationFrame(frameHandle);
   frameHandle = 0;
   drawnThisFrame = false;
@@ -475,19 +580,31 @@ function fail(message: string) {
   reset();
   if (old && old.readyState < WebSocket.CLOSING) old.close();
 }
+/** Cancels the shared decode deadline and forgets the pending frame it watched. */
+function clearDeadline() {
+  pendingTimerSeq = undefined;
+  pendingTimerGen = undefined;
+  clearTimeout(deadline);
+}
 /**
  * Arms the decode deadline for the oldest pending frame while video is active. While video is suspended or resuming it
- * leaves the deadline alone, so a stale frame can neither end the stream nor cancel the resume watchdog.
+ * leaves the deadline alone, so a stale frame can neither end the stream nor cancel the resume watchdog. Frames that
+ * leave the oldest pending frame in the same generation keep the timer it already has.
  */
 function watchPending(current: number) {
   if (audio.video.state !== 'active') return;
-  clearTimeout(deadline);
   const oldest = pending.values().next().value as any;
-  if (oldest) {
-    deadline = setTimeout(() => {
-      if (current === epoch && audio.video.state === 'active') fail('Decoder timed out; reconnecting');
-    }, Math.max(0, oldest.arrived + 5000 - performance.now()));
+  if (!oldest) {
+    if (pendingTimerSeq !== undefined) clearDeadline();
+    return;
   }
+  if (pendingTimerSeq === oldest.seq && pendingTimerGen === generation) return;
+  clearDeadline();
+  pendingTimerSeq = oldest.seq;
+  pendingTimerGen = generation;
+  deadline = setTimeout(() => {
+    if (current === epoch && audio.video.state === 'active') fail('Decoder timed out; reconnecting');
+  }, Math.max(0, oldest.arrived + 5000 - performance.now()));
 }
 /**
  * Returns the smallest recent arrival-minus-capture offset, the base the frame is timed against, and sets the hold
@@ -950,8 +1067,7 @@ function failRtc(reason: string, fallback = rtcFallback) {
   }
   epoch++;
   endRtc();
-  video.hidden = true;
-  canvas.hidden = false;
+  showSurface('canvas');
   transport = { state: 'rtc-failed', reason };
   dispatchAudio({ type: 'link', link: 'closed' });
   setStatus(`WebRTC failed: ${reason}`);
@@ -965,8 +1081,7 @@ function connectRtc() {
   const current = epoch;
   endRtc();
   reset();
-  canvas.hidden = true;
-  video.hidden = false;
+  showSurface('video');
   transport = { state: 'rtc-connecting', fallback: rtcFallback };
   dispatchAudio({ type: 'link', link: 'closed' });
   setStatus('Connecting… · WebRTC');
@@ -1049,8 +1164,7 @@ function tryCutOver(attempt: RtcProbeSession) {
   rtcAudioTransceiver = attempt.audioTransceiver;
   generation = events.generation;
   ready = true;
-  video.hidden = false;
-  canvas.hidden = true;
+  showSurface('video');
   transport = { state: 'rtc-live', fallback: true };
   if (events.audioState) receiveAudioMessage(events.audioState, 'rtc');
   else dispatchAudio({ type: 'link', link: 'rtc' });
@@ -1235,13 +1349,27 @@ function changeAudioSettings(settings: Partial<Omit<AudioSettings, 'output' | 'm
   dispatchAudio({ type: 'settings', settings });
   storeAudioSettings(audio.settings);
 }
-/** The page's one audio context, the gain that carries volume and the cross-fade, and the gain value it is ramping to. */
-type AudioGraph = { context: AudioContext; gain: GainNode; target: number; ready: Promise<AudioWorkletNode> };
-let graph: AudioGraph | undefined, playout: AudioWorkletNode | undefined, opusDecoder: AudioDecoder | undefined;
-let workletState: 'idle' | 'loading' | 'ready' | 'failed' = 'idle';
-/** Creates the audio context and starts loading the playout worklet the first time output is wanted. */
-function ensureGraph(): AudioGraph | undefined {
-  if (graph) return graph;
+/** The page's audio graph: idle, loading its worklet, ready to play, or failed until the next attempt. */
+type AudioGraphState =
+  | { kind: 'idle' }
+  | { kind: 'loading'; context: AudioContext; gain: GainNode; target: number; ready: Promise<AudioWorkletNode> }
+  | { kind: 'ready'; context: AudioContext; gain: GainNode; target: number; playout: AudioWorkletNode }
+  | { kind: 'failed' };
+/** A graph that exists: loading its worklet, or ready to play. */
+type LiveGraph = Extract<AudioGraphState, { kind: 'loading' | 'ready' }>;
+let audioGraph: AudioGraphState = { kind: 'idle' }, opusDecoder: AudioDecoder | undefined;
+/** The graph in use, or undefined before output starts and while a failed graph waits for the next attempt. */
+function activeGraph(): LiveGraph | undefined {
+  return audioGraph.kind === 'loading' || audioGraph.kind === 'ready' ? audioGraph : undefined;
+}
+/** The playout node once the worklet has loaded. */
+function playoutNode(): AudioWorkletNode | undefined {
+  return audioGraph.kind === 'ready' ? audioGraph.playout : undefined;
+}
+/** Creates the audio context and starts loading the playout worklet, and starts a fresh one after a worklet failure. */
+function ensureGraph(): LiveGraph | undefined {
+  const current = activeGraph();
+  if (current) return current;
   try {
     const context = new AudioContext({ sampleRate: 48000, latencyHint: 'interactive' });
     const gain = context.createGain();
@@ -1250,35 +1378,42 @@ function ensureGraph(): AudioGraph | undefined {
     context.onstatechange = () => {
       if (context.state === 'running' && audio.autoplay !== 'allowed') dispatchAudio({ type: 'autoplay', autoplay: 'allowed' });
     };
-    const created: AudioGraph = { context, gain, target: 0, ready: loadPlayout(context, gain) };
-    created.ready.catch(() => {});
-    graph = created;
+    const loading: LiveGraph = { kind: 'loading', context, gain, target: 0, ready: loadPlayout(context, gain) };
+    audioGraph = loading;
+    loading.ready.then((playout) => {
+      if (audioGraph !== loading) return;
+      playout.port.onmessage = (e: MessageEvent) => {
+        if (e.data?.type !== 'level' || audioGraph.kind !== 'ready' || audioGraph.playout !== playout) return;
+        dispatchAudio({ type: 'playout', level: e.data.level });
+      };
+      audioGraph = { kind: 'ready', context, gain, target: loading.target, playout };
+      renderAudio();
+    }, () => failGraph(loading));
     renderAudio();
-    return created;
+    return loading;
   } catch (error: any) {
-    dispatchAudio({ type: 'output-failed', reason: error?.message || 'no audio context' });
+    const reason = error?.message || 'no audio context';
+    audioGraph = { kind: 'failed' };
+    dispatchAudio({ type: 'output-failed', reason });
     return undefined;
   }
 }
-/** Loads the inlined worklet module from a Blob URL and connects the playout ring to the output gain. */
+/** Closes the context of a graph whose worklet never loaded, so the next attempt starts on a clean one. */
+function failGraph(graph: LiveGraph) {
+  if (audioGraph !== graph) return;
+  const reason = 'the audio worklet did not load';
+  audioGraph = { kind: 'failed' };
+  void graph.context.close().catch(() => {});
+  dispatchAudio({ type: 'output-failed', reason });
+}
+/** Loads the inlined worklet module from a Blob URL and connects the playout ring to the output gain, or rejects. */
 async function loadPlayout(context: AudioContext, gain: GainNode): Promise<AudioWorkletNode> {
-  workletState = 'loading';
   const url = URL.createObjectURL(new Blob([__RELAY_AUDIO_WORKLET__], { type: 'text/javascript' }));
   try {
     await context.audioWorklet.addModule(url);
     const node = new AudioWorkletNode(context, 'relay-playout', { numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [2] });
-    node.port.onmessage = (e: MessageEvent) => {
-      if (e.data?.type !== 'level' || playout !== node) return;
-      dispatchAudio({ type: 'playout', level: e.data.level });
-    };
     node.connect(gain);
-    playout = node;
-    workletState = 'ready';
     return node;
-  } catch (error) {
-    workletState = 'failed';
-    dispatchAudio({ type: 'output-failed', reason: 'the audio worklet did not load' });
-    throw error;
   } finally {
     URL.revokeObjectURL(url);
   }
@@ -1290,13 +1425,13 @@ function startOutput() {
   if (current.context.state !== 'running') {
     current.context.resume().catch(() => {});
     setTimeout(() => {
-      if (graph === current && current.context.state !== 'running' && audible(audio)) dispatchAudio({ type: 'autoplay', autoplay: 'blocked' });
+      if (activeGraph()?.context === current.context && current.context.state !== 'running' && audible(audio)) dispatchAudio({ type: 'autoplay', autoplay: 'blocked' });
     }, AUTOPLAY_CHECK_MS);
   }
   playRtcAudio();
 }
 /** Ramps the playout gain to a new value over CROSS_FADE_MS, so mute, volume, and cutover never click. */
-function rampGain(current: AudioGraph, value: number) {
+function rampGain(current: LiveGraph, value: number) {
   if (current.target === value) return;
   current.target = value;
   const param = current.gain.gain, now = current.context.currentTime;
@@ -1322,7 +1457,7 @@ function failAudio(reason: string) {
 }
 /** Plays one desktop audio packet from the WebSocket stream through the worklet ring, unless output is silent or WebRTC carries audio. */
 function receiveAudio(message: Extract<Message, { type: 'audio' }>) {
-  if (!audible(audio) || isRtcActive() || !playout) return;
+  if (!audible(audio) || isRtcActive() || !playoutNode()) return;
   if (message.format === 'pcm-s16le') {
     const frames = message.data.byteLength >> 2, view = new DataView(message.data.buffer, message.data.byteOffset, frames * 4);
     const left = new Float32Array(frames), right = new Float32Array(frames);
@@ -1358,10 +1493,10 @@ function createOpusDecoder(): AudioDecoder {
   return decoder;
 }
 function postPlayout(left: Float32Array, right: Float32Array) {
-  playout?.port.postMessage({ type: 'frame', left, right }, [left.buffer, right.buffer]);
+  playoutNode()?.port.postMessage({ type: 'frame', left, right }, [left.buffer, right.buffer]);
 }
 function flushPlayout() {
-  playout?.port.postMessage({ type: 'flush' });
+  playoutNode()?.port.postMessage({ type: 'flush' });
 }
 function clearAudioStream(order: 'close-first' | 'flush-first') {
   if (order === 'flush-first') flushPlayout();
@@ -1397,7 +1532,7 @@ function sendTrackMask(mask: TrackMask) {
 }
 /** Stops the first-frame and decode deadlines while video is suspended, and gives resumed video VIDEO_RESUME_MS to deliver its keyframe. */
 function watchVideoResume(mask: TrackMask) {
-  clearTimeout(deadline);
+  clearDeadline();
   if (!mask.video) return;
   const owner = epoch;
   deadline = setTimeout(() => {
@@ -1469,7 +1604,8 @@ function startCapture(track: MediaStreamTrack) {
   if (!current) return;
   const capture: MicCapture = { track, timestamp: 0 };
   micCapture = capture;
-  current.ready.then(() => {
+  const loaded = current.kind === 'loading' ? current.ready : Promise.resolve(current.playout);
+  loaded.then(() => {
     if (micCapture !== capture) return;
     try {
       capture.source = new MediaStreamAudioSourceNode(current.context, { mediaStream: new MediaStream([track]) });
@@ -1589,6 +1725,7 @@ function setText(element: Element, text: string) {
 /** Projects the audio model onto the playout gain, the `<audio>` element, the microphone routing, and every audio control. */
 function renderAudio() {
   const view = audioView(audio), settings = effectiveSettings(audio), volume = audio.settings.volume;
+  const graph = activeGraph();
   if (graph) rampGain(graph, audible(audio) && !isRtcActive() ? volume : 0);
   audioElement.muted = !(audible(audio) && isRtcActive());
   audioElement.volume = clamp(volume * rtcFade, 0, 1);
@@ -1643,21 +1780,26 @@ function watchMicPermission() {
     status.onchange = apply;
   }, () => {});
 }
-/** Closes the stream while the tab is hidden, the behavior for a tab with no audio worth keeping. */
-function pauseHidden() {
+/** Tears down active WebSocket, WebRTC, and background probe transports and cancels pending reconnect timers. */
+function stopStream(reason: string) {
   release();
   epoch++;
   retireDecoded();
   if (socket) socket.close();
-  abandonProbe('the page was hidden');
+  abandonProbe(reason);
   endRtc();
   reset();
   clearTimeout(retryTimer);
+  clearTimeout(deadline);
   resetAudioStream();
   dispatchAudio({ type: 'link', link: 'closed' });
+}
+/** Closes the stream while the tab is hidden, the behavior for a tab with no audio worth keeping. */
+function pauseHidden() {
+  stopStream('the page was hidden');
   if (reconnectMode === 'automatic') setStatus('Paused while hidden');
 }
-(window as any).__relayAudio = () => ({ model: audio, worklet: workletState });
+(window as any).__relayAudio = () => ({ model: audio, worklet: audioGraph.kind });
 function connectWhenAudioReady(owner: number, open: () => void) {
   if (audioCodec === undefined) pendingAudioConnection = { epoch: owner, open };
   else open();
@@ -1672,8 +1814,7 @@ function connect() {
 }
 function connectWs() {
   endRtc();
-  video.hidden = true;
-  canvas.hidden = false;
+  showSurface('canvas');
   if (reconnectMode === 'grant-ended') return;
   reconnectMode = 'automatic';
   clearTimeout(retryTimer);
@@ -1703,20 +1844,26 @@ function openWs(current: number) {
     view: viewOnly, take: !viewOnly && takeRequested, clipboard: !viewOnly && sync, audio: streamAudio(), video: withVideo ? undefined : false,
   });
   takeRequested = false;
-  const target = socketTarget(new URL(`${location.protocol}//${location.host}`), path, accessToken);
+  const target = socketTarget(new URL(embeddedStream?.url ?? `${location.protocol}//${location.host}`), path);
   socket = new WebSocket(target.url, target.protocols);
   transportBroken = false;
   loadCapabilities();
   const ws = socket;
   ws.binaryType = 'arraybuffer';
-  let opened = false;
-  ws.onopen = () => {
-    opened = true;
-    if (current !== epoch) return;
+  let opened = false, admitted = false;
+  const markAdmitted = () => {
+    if (admitted) return;
+    admitted = true;
     if (!fellBackToWs) {
       transport = { state: 'ws-live', rtcProbe: canProbeRtc() ? 'idle' : 'unavailable' };
       maybeProbeRtc();
     }
+  };
+  ws.onopen = () => {
+    if (accessToken) ws.send(encodeAuth(accessToken));
+    opened = true;
+    if (current !== epoch) return;
+    if (!accessToken) markAdmitted();
     if (audio.video.state !== 'active') {
       setStatus(audioView(audio).status ?? 'Waiting for frame…');
       return;
@@ -1731,6 +1878,7 @@ function openWs(current: number) {
     try {
       if (!(e.data instanceof ArrayBuffer)) throw new Error('Invalid frame length');
       const message = parseMessage(e.data);
+      markAdmitted();
       if (message.type === 'cursor') { receiveCursor(message); return; }
       if (message.type === 'clipboard') { remoteClipboardChanged(message.generation); return; }
       if (message.type === 'audioState' || message.type === 'audio') { receiveAudioMessage(message, 'ws'); return; }
@@ -1812,9 +1960,14 @@ function openWs(current: number) {
     reset();
     resetAudioStream();
     dispatchAudio({ type: 'link', link: 'closed' });
-    if (access !== 'owner' && e.code === 1008 && e.reason === 'grant ended') {
+    if (e.code === 1008 && (e.reason === 'grant ended' || e.reason === 'unauthorized' || e.reason === 'forbidden' || e.reason === 'token rotated')) {
+      clearSession();
       reconnectMode = 'grant-ended';
-      setStatus('Viewer link expired or was revoked');
+      setStatus(e.reason === 'grant ended' ? 'Viewer link expired or was revoked' : e.reason === 'forbidden' ? 'Origin or scope forbidden' : 'Access token rejected');
+      if (!embeddedStream && (access === 'owner' || e.reason !== 'forbidden')) {
+        setExpanded(true);
+        showPanel('connection', true);
+      }
       return;
     }
     if (e.code === CLOSE_TAKEN || e.code === CLOSE_BUSY) retry = 0;
@@ -1845,11 +1998,11 @@ function openWs(current: number) {
 }
 function position(e: MouseEvent) {
   pointerPosition = { clientX: e.clientX, clientY: e.clientY, pointerType: (e as PointerEvent).pointerType };
-  renderCursor();
-  const [r, w, h] = isRtcActive() ? videoRect() : [canvas.getBoundingClientRect(), canvas.width, canvas.height];
-  if (r.width <= 0 || r.height <= 0) return;
-  const px = clamp(Math.floor((e.clientX - r.left) * w / r.width), 0, w - 1);
-  const py = clamp(Math.floor((e.clientY - r.top) * h / r.height), 0, h - 1);
+  const [box, w, h] = surfaceBox();
+  paintCursor(box, w, h);
+  if (box.width <= 0 || box.height <= 0) return;
+  const px = clamp(Math.floor((e.clientX - box.left) * w / box.width), 0, w - 1);
+  const py = clamp(Math.floor((e.clientY - box.top) * h / box.height), 0, h - 1);
   x = px / (w - 1);
   y = py / (h - 1);
 }
@@ -1963,8 +2116,8 @@ function bindSurface(surface: HTMLElement) {
 }
 bindSurface(canvas);
 bindSurface(video);
-new ResizeObserver(renderCursor).observe(canvas);
-window.addEventListener('scroll', renderCursor, { passive: true });
+new ResizeObserver(() => { canvasMoved(); renderCursor(); }).observe(canvas);
+window.addEventListener('scroll', () => { canvasMoved(); renderCursor(); }, { capture: true, passive: true });
 window.addEventListener('blur', () => { release(); pointerPosition = null; renderCursor(); });
 const METRICS_UNAVAILABLE = 'Cgroup CPU (one core): unavailable · Cgroup RAM: unavailable';
 let hudTimer: any, hudGeneration = 0, metricsRequest: AbortController | null, configuredFps = 0, activeEncoder = '', activeTransferTier: string | number | null = null;
@@ -2057,7 +2210,7 @@ document.addEventListener('visibilitychange', () => {
     document.querySelector('#hud')!.textContent = hudText(0, 0, METRICS_UNAVAILABLE);
     dispatchAudio({ type: 'hidden' });
     if (audio.video.state !== 'suspended') return;
-    clearTimeout(deadline);
+    clearDeadline();
     abandonProbe('the page was hidden');
     setStatus(audioView(audio).status!);
   } else {
@@ -2071,6 +2224,7 @@ function checkAccess(current: number) {
   fetch('/capabilities', { cache: 'no-store', redirect: 'error', headers: authHeaders() })
     .then((response) => {
       if (response.status !== 401 || current !== epoch) return;
+      clearSession();
       clearTimeout(retryTimer);
       setStatus(accessToken ? 'Access token rejected' : 'Access token required');
       setExpanded(true);
@@ -2098,6 +2252,7 @@ const scaleButtons: Record<string, Element> = {
 };
 let scaleMode = stored('relay.scale') === 'actual' ? 'actual' : 'fit', sharpPixels = stored('relay.sharp') === '1', dprQuery: MediaQueryList | undefined;
 function syncSize() {
+  canvasMoved();
   if (scaleMode !== 'actual') {
     canvas.style.width = canvas.style.height = '';
     return;
@@ -2238,6 +2393,8 @@ document.addEventListener('fullscreenchange', () => {
   const keyboard = (navigator as Navigator & { keyboard?: { lock(codes: string[]): Promise<void>; unlock(): void } }).keyboard;
   if (fullscreen) keyboard?.lock(['Escape']).catch(() => {});
   else keyboard?.unlock();
+  canvasMoved();
+  renderCursor();
 });
 panels.clipboard.addEventListener('click', (e) => {
   const button = (e.target as Element).closest('[data-clipboard]') as HTMLElement | null;
@@ -2293,6 +2450,9 @@ panels.keys.addEventListener('click', (e) => {
   focusSurface();
 });
 function replaceAccess(value: string, next: Access) {
+  redeeming = '';
+  credentialGeneration++;
+  stopStream('switching credentials');
   clipboardAvailable = false;
   accessToken = value;
   access = next;
@@ -2303,16 +2463,71 @@ function replaceAccess(value: string, next: Access) {
   retry = 0;
   dispatchAudio({ type: 'session-reset' });
   applyControl();
-  connect();
-}
-panels.connection.addEventListener('submit', (e) => {
-  e.preventDefault();
-  const value = (document.querySelector('#access-token') as HTMLInputElement).value.trim();
-  if (value && (!validToken(value) || !trustedPage)) {
-    setStatus('Use a 64-character token over HTTPS or a localhost tunnel');
+  if (document.hidden && !embeddedStream) {
+    setStatus('Paused while hidden');
     return;
   }
-  replaceAccess(value, 'owner');
+  connect();
+}
+async function redeemJoin(ticket: string) {
+  redeeming = ticket;
+  const attempt = ++credentialGeneration;
+  clearSession();
+  stopStream('redeeming join link');
+  accessToken = '';
+  clipboardAvailable = false;
+  reconnectMode = 'grant-ended';
+  setStatus('Opening viewer link…');
+  try {
+    const response = await fetch('/redeem', {
+      method: 'POST', cache: 'no-store', redirect: 'error',
+      headers: { Authorization: `Bearer ${ticket}` },
+    });
+    if (attempt !== credentialGeneration) return;
+    if (!response.ok) throw new Error('Viewer link expired or already used');
+    const body = await response.json();
+    const scope = body?.scope;
+    if (!validToken(body?.token ?? '') || (scope !== 'owner' && scope !== 'watch' && scope !== 'control')) {
+      throw new Error('Viewer link response was invalid');
+    }
+    if (attempt !== credentialGeneration) return;
+    saveSession(body.token, scope);
+    replaceAccess(body.token, scope);
+  } catch (error: any) {
+    if (attempt !== credentialGeneration) return;
+    redeeming = '';
+    clearSession();
+    reconnectMode = 'grant-ended';
+    setStatus(error?.message || 'Viewer link expired or already used');
+    if (!embeddedStream) {
+      setExpanded(true);
+      showPanel('connection', true);
+    }
+  }
+}
+embeddedStream?.onReady?.(replaceAccess);
+panels.connection.addEventListener('submit', (e) => {
+  e.preventDefault();
+  const input = document.querySelector('#access-token') as HTMLInputElement;
+  const parsed = parseCredentialInput(input.value);
+  if (parsed.kind === 'invalid' || (parsed.kind !== 'empty' && !trustedPage)) {
+    setStatus('Paste a viewer link or 64-character token over HTTPS or a localhost tunnel');
+    return;
+  }
+  input.value = '';
+  if (parsed.kind === 'join') {
+    if (redeeming === parsed.secret) return;
+    void redeemJoin(parsed.secret);
+    return;
+  }
+  if (parsed.kind === 'empty') {
+    if (redeeming) return;
+    clearSession();
+    replaceAccess('', 'owner');
+    return;
+  }
+  saveSession(parsed.secret, parsed.scope);
+  replaceAccess(parsed.secret, parsed.scope);
 });
 audioMute.addEventListener('click', () => dispatchAudio({ type: 'output', choice: audioView(audio).output.muted === 'muted' ? 'on' : 'muted' }));
 audioVolume.addEventListener('input', () => changeAudioSettings({ volume: Number(audioVolume.value) / 100 }));
@@ -2340,7 +2555,16 @@ applyMeta();
 applyControl();
 watchDpr();
 renderAudio();
-connectWhenAudioReady(epoch, connect);
+if (pendingJoin) {
+  void redeemJoin(pendingJoin);
+} else if (startupError) {
+  reconnectMode = 'grant-ended';
+  setStatus(startupError);
+  setExpanded(true);
+  showPanel('connection', true);
+} else {
+  connectWhenAudioReady(epoch, connect);
+}
 audioSupport?.then(() => {
   const connection = pendingAudioConnection;
   pendingAudioConnection = undefined;

@@ -17,7 +17,7 @@ export const SUBPROTOCOL = 'nsl1';
 export const CLOSE_TAKEN = 4001;
 /** Close code for a /control socket refused because input is already owned. */
 export const CLOSE_BUSY = 4003;
-export const MESSAGE_TYPES = { frame: 1, ack: 2, input: 3, controlReady: 4, inputResponse: 5, cursor: 6, clipboard: 7, audio: 8, mic: 9, audioState: 10, trackMask: 11 } as const;
+export const MESSAGE_TYPES = { frame: 1, ack: 2, input: 3, controlReady: 4, inputResponse: 5, cursor: 6, clipboard: 7, audio: 8, mic: 9, audioState: 10, trackMask: 11, auth: 12 } as const;
 export const INPUT_TYPES = { keyDown: 1, keyUp: 2, pointerMove: 3, buttonDown: 4, buttonUp: 5, wheel: 6, releaseAll: 7, text: 8 } as const;
 export const AUDIO_SAMPLE_RATE = 48000;
 export const AUDIO_FLAG_PCM = 1;
@@ -300,11 +300,24 @@ export function streamPath(options: { view?: boolean; take?: boolean; clipboard?
 }
 
 /** Returns the WebSocket URL and subprotocols for a valid `/stream` or `/control` request target on an engine origin. */
-export function socketTarget(origin: URL, path: string, token?: string): { url: URL; protocols: string[] } {
+export function socketTarget(origin: URL, path: string): { url: URL; protocols: string[] } {
   if (parseSocketTarget(path) === null) throw new RelayError('invalid_input', 'Invalid socket path');
   const url = new URL(path, origin);
   url.protocol = origin.protocol === 'https:' ? 'wss:' : 'ws:';
-  return { url, protocols: token ? [SUBPROTOCOL, `bearer.${token}`] : [SUBPROTOCOL] };
+  return { url, protocols: [SUBPROTOCOL] };
+}
+
+/** Builds the 52-byte type 12 authentication message a client sends as the first binary message on an authenticated socket. */
+export function encodeAuth(token: string): Uint8Array {
+  if (!validToken(token)) throw new RelayError('invalid_input', 'Invalid token');
+  const bytes = new Uint8Array(HEADER_SIZE + 32);
+  const view = new DataView(bytes.buffer);
+  view.setUint32(0, MAGIC);
+  view.setUint8(4, VERSION);
+  view.setUint8(5, MESSAGE_TYPES.auth);
+  view.setUint32(16, 32);
+  for (let index = 0; index < 32; index++) bytes[HEADER_SIZE + index] = parseInt(token.slice(index * 2, index * 2 + 2), 16);
+  return bytes;
 }
 
 export const HID_KEYS: Record<string, number> = {};
