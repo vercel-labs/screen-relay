@@ -14,6 +14,11 @@ struct RgbaScaleTable {
   int src_height = 0;
   int dst_width = 0;
   int dst_height = 0;
+  /** Offset and size of this table within the destination it was built for; a slice keeps its parent's. */
+  int origin_x = 0;
+  int origin_y = 0;
+  int full_width = 0;
+  int full_height = 0;
   std::vector<int> x0;
   std::vector<int> x1;
   std::vector<int> y0;
@@ -25,6 +30,10 @@ struct RgbaScaleTable {
     src_height = sh;
     dst_width = dw;
     dst_height = dh;
+    origin_x = 0;
+    origin_y = 0;
+    full_width = dw;
+    full_height = dh;
     x0.resize(size_t(dw));
     x1.resize(size_t(dw));
     y0.resize(size_t(dh));
@@ -51,28 +60,30 @@ inline void scaleRgbaRect(const uint8_t* src, int src_stride, const RgbaScaleTab
   if (!total) return;
   const int sw = table.src_width;
   const int sh = table.src_height;
-  const int dw = table.dst_width;
-  const int dh = table.dst_height;
-  const int dx0 = std::clamp(rect.x, 0, dw);
-  const int dy0 = std::clamp(rect.y, 0, dh);
-  const int dx1 = std::clamp(rect.x + rect.width, dx0, dw);
-  const int dy1 = std::clamp(rect.y + rect.height, dy0, dh);
+  const int dw = table.full_width;
+  const int dh = table.full_height;
+  const int dx0 = std::clamp(rect.x, 0, table.dst_width);
+  const int dy0 = std::clamp(rect.y, 0, table.dst_height);
+  const int dx1 = std::clamp(rect.x + rect.width, dx0, table.dst_width);
+  const int dy1 = std::clamp(rect.y + rect.height, dy0, table.dst_height);
   for (int dy = dy0; dy < dy1; ++dy) {
     const int sy0 = table.y0[size_t(dy)];
     const int sy1 = table.y1[size_t(dy)];
+    const int64_t full_y = int64_t(dy) + table.origin_y;
     uint8_t* out_row = dst + size_t(dy) * size_t(dst_stride);
     for (int dx = dx0; dx < dx1; ++dx) {
       const int sx0 = table.x0[size_t(dx)];
       const int sx1 = table.x1[size_t(dx)];
+      const int64_t full_x = int64_t(dx) + table.origin_x;
       uint64_t c0 = 0, c1 = 0, c2 = 0, c3 = 0;
       for (int sy = sy0; sy < sy1; ++sy) {
-        const int64_t wy = std::min(int64_t(dy + 1) * sh, int64_t(sy + 1) * dh) -
-                           std::max(int64_t(dy) * sh, int64_t(sy) * dh);
+        const int64_t wy = std::min((full_y + 1) * sh, int64_t(sy + 1) * dh) -
+                           std::max(full_y * sh, int64_t(sy) * dh);
         uint32_t r0 = 0, r1 = 0, r2 = 0, r3 = 0;
         const uint8_t* in_row = src + size_t(sy) * size_t(src_stride) + size_t(sx0) * 4u;
         for (int sx = sx0; sx < sx1; ++sx, in_row += 4) {
-          const int64_t wx = std::min(int64_t(dx + 1) * sw, int64_t(sx + 1) * dw) -
-                             std::max(int64_t(dx) * sw, int64_t(sx) * dw);
+          const int64_t wx = std::min((full_x + 1) * sw, int64_t(sx + 1) * dw) -
+                             std::max(full_x * sw, int64_t(sx) * dw);
           r0 += uint32_t(wx) * in_row[0];
           r1 += uint32_t(wx) * in_row[1];
           r2 += uint32_t(wx) * in_row[2];
@@ -103,6 +114,10 @@ inline RgbaScaleTable scaleTableForRect(const RgbaScaleTable& table, const Damag
   slice.src_height = table.src_height;
   slice.dst_width = int(right - left);
   slice.dst_height = int(bottom - top);
+  slice.origin_x = table.origin_x + int(left);
+  slice.origin_y = table.origin_y + int(top);
+  slice.full_width = table.full_width;
+  slice.full_height = table.full_height;
   slice.x0.assign(table.x0.begin() + ptrdiff_t(left), table.x0.begin() + ptrdiff_t(right));
   slice.x1.assign(table.x1.begin() + ptrdiff_t(left), table.x1.begin() + ptrdiff_t(right));
   slice.y0.assign(table.y0.begin() + ptrdiff_t(top), table.y0.begin() + ptrdiff_t(bottom));
