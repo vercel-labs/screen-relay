@@ -68,7 +68,7 @@ export class AudioLink {
     socket.addEventListener('error', () => this.finish(this.phase.name === 'connecting'
       ? new RelayError('unreachable', 'The connection failed.')
       : new RelayError('disconnected', 'Audio connection failed')));
-    socket.addEventListener('close', ({ code }) => this.finish(closeError(code, 'Audio')));
+    socket.addEventListener('close', ({ code, reason }) => this.finish(closeError(code, 'Audio', reason)));
     socket.addEventListener('message', ({ data }) => this.receive(data));
   }
 

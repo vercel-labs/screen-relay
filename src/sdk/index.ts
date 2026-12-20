@@ -396,7 +396,7 @@ async function controlSession(options: ClientOptions): Promise<Session> {
   const cancel = () => finish(new RelayError('canceled', 'Control connection canceled.'));
   server.signal?.addEventListener('abort', cancel, { once: true });
   socket.addEventListener('error', () => finish(new RelayError('unreachable', 'The connection failed.')));
-  socket.addEventListener('close', ({ code }) => finish(closeError(code, 'Control')));
+  socket.addEventListener('close', ({ code, reason }) => finish(closeError(code, 'Control', reason)));
   socket.addEventListener('message', ({ data }) => {
     try {
       const message = decodeMessage(data);
