@@ -32,25 +32,38 @@ test("MCP sessions revoke only their grants on DELETE, idle expiry, and stdio EO
   let holdNext = false;
   let release;
   let held = false;
+  let grantOverride;
   const issued = new Map();
   const revoked = [];
   const relay = createServer(async (req, res) => {
     assert.equal(req.headers.authorization, `Bearer ${owner}`);
-    if (req.method === "POST" && req.url === "/grants/watch") {
+    const parsed = new URL(req.url ?? "/", "http://relay.test");
+    if (req.method === "POST" && parsed.pathname === "/grants/watch") {
+      assert.equal(parsed.searchParams.get("ttl"), "3600");
       const id = String(++nextId);
       const token = id.padStart(64, "0");
-      issued.set(id, token);
+      const ticket = id.padStart(63, "0") + "b";
+      const override = grantOverride;
+      grantOverride = undefined;
+      issued.set(id, override?.token ?? token);
       if (holdNext) {
         holdNext = false;
         held = true;
         await new Promise((resolve) => { release = resolve; });
       }
       res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ id, token, scope: "watch", expires_in: 3600 }));
+      res.end(JSON.stringify({
+        id,
+        token: override?.token ?? token,
+        ticket,
+        ticket_expires_in: 600,
+        scope: override?.scope ?? "watch",
+        expires_in: 3600,
+      }));
       return;
     }
-    if (req.method === "DELETE" && /^\/grants\/[1-9][0-9]*$/.test(req.url)) {
-      const id = req.url.slice("/grants/".length);
+    if (req.method === "DELETE" && /^\/grants\/[1-9][0-9]*$/.test(parsed.pathname)) {
+      const id = parsed.pathname.slice("/grants/".length);
       revoked.push(id);
       issued.delete(id);
       res.writeHead(200, { "Content-Type": "application/json" }).end("{}");
@@ -98,6 +111,15 @@ test("MCP sessions revoke only their grants on DELETE, idle expiry, and stdio EO
       return result.session;
     }
     const open = (session) => rpc(session, "tools/call", { name: "open_desktop", arguments: { url: origin } });
+    const openRaw = async (session) => {
+      const response = await fetch(endpoint, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream", "Mcp-Session-Id": session },
+        body: JSON.stringify({ jsonrpc: "2.0", id: ++requestId, method: "tools/call", params: { name: "open_desktop", arguments: { url: origin } } }),
+      });
+      assert.equal(response.status, 200, await response.clone().text());
+      return resultBody(await response.text());
+    };
     const remove = (session) => fetch(endpoint, { method: "DELETE", headers: { "Mcp-Session-Id": session } });
     const a = await initialize();
     const b = await initialize();
@@ -133,6 +155,18 @@ test("MCP sessions revoke only their grants on DELETE, idle expiry, and stdio EO
     await inflight;
     assert(revoked.includes("3"));
 
+    for (const bad of [{ token: owner }, { scope: "control" }]) {
+      const badSession = await initialize();
+      grantOverride = bad;
+      const expectedId = String(nextId + 1);
+      const body = await openRaw(badSession);
+      assert(body.error || body.result?.isError === true, JSON.stringify(body));
+      assert.equal(body.result?._meta?.["relay/viewer"], undefined);
+      assert(!JSON.stringify(body).includes(owner));
+      assert(revoked.includes(expectedId));
+      assert.equal((await remove(badSession)).status, 200);
+    }
+
     stdio = spawn(process.execPath, [script], { env, stdio: ["pipe", "pipe", "pipe"] });
     const replies = new Map();
     createInterface({ input: stdio.stdout }).on("line", (line) => {
@@ -152,7 +186,7 @@ test("MCP sessions revoke only their grants on DELETE, idle expiry, and stdio EO
     stdio.stdin.end();
     await waitFor(() => stdio.exitCode !== null);
     assert.equal(stdio.exitCode, 0, stdioErrors);
-    assert(revoked.includes("4"));
+    assert(revoked.includes("6"));
   } finally {
     release?.();
     stdio?.kill();

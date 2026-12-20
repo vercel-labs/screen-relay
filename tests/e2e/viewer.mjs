@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
+import { encodeAuth } from '../../dist/protocol/index.js';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '../..');
 const browserBin = join(root, 'node_modules/.bin/agent-browser');
@@ -92,20 +93,26 @@ try {
   execInRoot(['sh', '-c', 'apt-get update -qq && env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends xdotool'],
     { stdio: ['ignore', 'ignore', 'inherit'] });
 
-  const relay = await poll(
+  const session = await poll(
     () => JSON.parse(text(execIn(['screen-relay', 'status', '--show-token', '--json']))).session,
     (value) => value?.running === true && /^[0-9a-f]{64}$/.test(value?.token ?? ''),
     120000,
     'the session did not become ready with a token',
   );
-  assert.equal(relay.resolution, '1920x1080', `the session resolution is ${relay.resolution}, expected 1920x1080`);
-  assert.ok(relay.display && relay.xauthority, `status has no display or X authority: ${JSON.stringify(relay)}`);
+  assert.equal(session.resolution, '1920x1080', `the session resolution is ${session.resolution}, expected 1920x1080`);
+  assert.ok(session.display && session.xauthority, `status has no display or X authority: ${JSON.stringify(session)}`);
+  const granted = JSON.parse(text(execIn(['screen-relay', 'link', '--json']))).grant;
+  const viewer = new URL(granted.viewer);
+  viewer.protocol = 'http:';
+  viewer.host = `127.0.0.1:${port}`;
+  const relay = { ...session, viewer: viewer.href };
+  assert.match(relay.viewer, /#join=[0-9a-f]{64}$/);
   console.log(`session ready on ${relay.display}, ${relay.resolution}`);
   const xdotool = (args) => text(run('docker', ['exec', '-e', `DISPLAY=${relay.display}`, '-e', `XAUTHORITY=${relay.xauthority}`,
     container, 'xdotool', ...args]));
 
   browser(['set', 'viewport', '1280', '720']);
-  browser(['open', `http://127.0.0.1:${port}/#token=${relay.token}`]);
+  browser(['open', relay.viewer]);
   browserOpened = true;
   const cdpUrl = browser(['get', 'cdp-url']).trim();
   cdpPort = Number(new URL(cdpUrl).port);
@@ -139,7 +146,8 @@ try {
   assert.equal(view.status, 'Live · you have control', `the viewer status is "${view.status}"`);
   assert.equal(view.control, 'true', 'the first viewer did not claim idle input');
 
-  const watcher = new WebSocket(`ws://127.0.0.1:${port}/stream?view=1`, ['nsl1', `bearer.${relay.token}`]);
+  const watcher = new WebSocket(`ws://127.0.0.1:${port}/stream?view=1`, ['nsl1']);
+  watcher.addEventListener('open', () => watcher.send(encodeAuth(relay.token)), { once: true });
   try {
     await new Promise((resolve, reject) => {
       const timer = setTimeout(() => reject(new Error('the second viewer received no video')), 10000);

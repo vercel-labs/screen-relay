@@ -66,7 +66,7 @@ The default session listens on `127.0.0.1:8080` on the VM. From your laptop, for
 ssh -N -L 8080:127.0.0.1:8080 user@your-vm
 ```
 
-Leave the tunnel running and open the viewer link printed by `screen-relay up`. You should see the desktop. The default loopback session needs no token. If a link contains `#token=`, keep the whole link secret.
+Leave the tunnel running and open the viewer link printed by `screen-relay up`. You should see the desktop. The default loopback session needs no token. If a link contains `#join=`, keep the whole link secret.
 
 Use HTTPS or `http://127.0.0.1` for the viewer's secure context. See [Remote access](/docs/remote-access) for other ways to connect.
 

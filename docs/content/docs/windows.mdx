@@ -68,7 +68,7 @@ Run this in a terminal on the signed-in user's desktop:
 screen-relay up -d
 ```
 
-`up` attaches to that desktop. It prints the viewer link, and the link always carries a token, as on a Mac. A PC that is not set up is set up first. Open the viewer link in a browser. For a viewer on another machine, see [Remote access](/docs/remote-access). Stop the session with `screen-relay down`.
+`up` attaches to that desktop. Windows sessions always have a token, as on a Mac, and by default `up` prints a one-time `#join=` viewer link without the host token. A PC that is not set up is set up first. Open the viewer link in a browser. For a viewer on another machine, see [Remote access](/docs/remote-access). Stop the session with `screen-relay down`.
 
 Over SSH or from a service session, `install` works and `up` fails. The error carries the engine's message, which is one of these:
 
