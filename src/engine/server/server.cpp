@@ -373,14 +373,19 @@ void Server::end() {
   damage_clients.clear();
 }
 
+namespace {
+/** Marks an /events client closed; its timer callback then ends the stream. */
+void evictDamageClient(lws* client) {
+  if (auto* response = static_cast<HttpResponse*>(lws_wsi_user(client))) response->closing = true;
+  lws_set_timer_usecs(client, 1);
+}
+}  // namespace
+
 void Server::dropDamageClients() {
   if (damage_clients.empty()) return;
   damage.closeAll();
   hub.setDamageObserved(false);
-  for (lws* client : damage_clients) {
-    if (auto* response = static_cast<HttpResponse*>(lws_wsi_user(client))) response->closing = true;
-    lws_set_timer_usecs(client, 1);
-  }
+  for (lws* client : damage_clients) evictDamageClient(client);
 }
 
 void Server::expireGrants() {
@@ -394,6 +399,7 @@ void Server::expireGrants() {
     evict(slot.viewer, LWS_CLOSE_STATUS_POLICY_VIOLATION, "grant ended");
     endStream(slot.viewer);
   }
+  for (lws* client : damage_clients) if (expired(client)) evictDamageClient(client);
 #ifdef RELAY_RTC
   if (rtc.hasOffer() && rtc.offer.grant_id && !grants.active(rtc.offer.grant_id, now)) {
     abortPendingRtc(true, LWS_CLOSE_STATUS_POLICY_VIOLATION, "grant ended");
@@ -448,6 +454,7 @@ bool Server::rotateToken(bool revoke_all_grants, size_t& revoked_count) {
     evict(slot.viewer, LWS_CLOSE_STATUS_POLICY_VIOLATION, "token rotated");
     endStream(slot.viewer);
   }
+  for (lws* client : damage_clients) if (is_master(client)) evictDamageClient(client);
 #ifdef RELAY_RTC
   if (rtc.hasOffer() && !rtc.offer.grant_id) {
     abortPendingRtc(true, LWS_CLOSE_STATUS_POLICY_VIOLATION, "token rotated");
