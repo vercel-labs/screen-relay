@@ -107,7 +107,7 @@ $(WAYLAND_PROTOCOL_SOURCES): build/protocols/%-protocol.c: src/engine/backends/l
 	mkdir -p $(@D)
 	$(WAYLAND_SCANNER) private-code $< $@
 
-$(WAYLAND_PROTOCOL_OBJECTS): build/protocols/%-protocol.o: build/protocols/%-protocol.c build/protocols/%-client-protocol.h
+$(WAYLAND_PROTOCOL_OBJECTS): build/protocols/%-protocol.o: build/protocols/%-protocol.c build/protocols/%-client-protocol.h build/options
 	$(CC) $(CPPFLAGS) $(CFLAGS) -c $< -o $@
 
 $(OBJECT_DEPS): $(WAYLAND_PROTOCOL_HEADERS)
@@ -126,11 +126,10 @@ install: relay-engine
 	install -m 0644 dist/viewer/index.html dist/viewer/viewer.js "$(DESTDIR)$(PREFIX)/lib/relay/viewer/"
 	ln -sfn ../lib/relay/relay-engine "$(DESTDIR)$(PREFIX)/bin/relay-engine"
 
-BUILD_OPTIONS = $(strip $(BACKENDS)) HWENC=$(if $(filter 1,$(HWENC)),1,0) RTC=$(if $(filter 1,$(RTC)),1,0) AUDIO=$(if $(AUDIO_ENABLED),1,0)
-
+build/options: export BUILD_OPTIONS = $(CC) $(CFLAGS) $(CXX) $(CPPFLAGS) $(CXXFLAGS)
 build/options: FORCE
 	mkdir -p build
-	@printf '%s\n' '$(BUILD_OPTIONS)' | cmp -s - $@ || printf '%s\n' '$(BUILD_OPTIONS)' > $@
+	@printf '%s\n' "$$BUILD_OPTIONS" | cmp -s - $@ || printf '%s\n' "$$BUILD_OPTIONS" > $@
 
 FORCE:
 
@@ -144,9 +143,9 @@ $(OBJDIR)/%.o: %.mm build/options
 
 $(TEST_OBJDIR)/%.o: tests/%.cpp build/options
 	@mkdir -p $(dir $@)
-	$(CXX) $(CPPFLAGS) -Itests/unit $(CXXFLAGS) -MMD -MP -c $< -o $@
+	$(CXX) $(CPPFLAGS) -Itests/unit $(TEST_CPPFLAGS) $(CXXFLAGS) -MMD -MP -c $< -o $@
 
-$(TEST_OBJDIR)/unit/backend-source-test.o: CXXFLAGS += $(BACKEND_TEST_CFLAGS)
+$(TEST_OBJDIR)/unit/backend-source-test.o: TEST_CPPFLAGS = $(BACKEND_TEST_CFLAGS)
 
 $(TEST_OBJDIR)/src/engine/backends/windows/mix-converter.o: src/engine/backends/windows/mix-converter.cpp build/options
 	@mkdir -p $(dir $@)
