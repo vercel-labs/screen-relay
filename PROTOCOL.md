@@ -179,7 +179,7 @@ An invalid value also returns HTTP 400 `invalid_query`.
 
 ## Damage events
 
-`GET /events` streams desktop damage as Server-Sent Events with `Content-Type: text/event-stream`. When the session has a token, `/events` requires the session bearer token, matching `/screenshot.png` and `/windows`; a grant cannot open it. Up to 8 clients can subscribe at once, and another gets HTTP 503 `busy`. The engine observes damage only while at least one client is subscribed. With no video viewer connected, it reports damage without encoding video. On Wayland, `wlr-screencopy` delivers damage through `copy_with_damage` while subscribed, still with zero H.264 encoding; when no video stream has started, disconnecting the last subscriber cancels the pending `copy_with_damage` request.
+`GET /events` streams desktop damage as Server-Sent Events with `Content-Type: text/event-stream`. When the session has a token, `/events` requires the host token or a redeemed `owner` grant, matching `/screenshot.png` and `/windows`; a `watch` or `control` grant cannot open it. The engine closes the stream when the host token that opened it is rotated, or when the grant that opened it ends. Up to 8 clients can subscribe at once, and another gets HTTP 503 `busy`. The engine observes damage only while at least one client is subscribed. With no video viewer connected, it reports damage without encoding video. On Wayland, `wlr-screencopy` delivers damage through `copy_with_damage` while subscribed, still with zero H.264 encoding; when no video stream has started, disconnecting the last subscriber cancels the pending `copy_with_damage` request.
 
 A new subscription first receives:
 

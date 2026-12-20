@@ -134,7 +134,7 @@ A WebRTC session carries the same desktop audio on its own Opus track. The track
 
 ## Damage events
 
-`GET /events` streams desktop damage as Server-Sent Events with `text/event-stream`. When the session has a token, `/events` requires the session bearer token, matching `/screenshot.png` and `/windows`; a grant cannot open it. Up to 8 clients can subscribe at once; another gets `503 busy`. The engine observes damage only while at least one client is subscribed. With no video viewer connected, it reports damage without encoding video. On Wayland, `wlr-screencopy` delivers damage through `copy_with_damage` while subscribed, still with zero H.264 encoding; when no video stream has started, disconnecting the last subscriber cancels the pending `copy_with_damage` request.
+`GET /events` streams desktop damage as Server-Sent Events with `text/event-stream`. When the session has a token, `/events` requires the host token or a redeemed `owner` grant, matching `/screenshot.png` and `/windows`; a `watch` or `control` grant cannot open it. The engine closes the stream when the host token that opened it is rotated, or when the grant that opened it ends. Up to 8 clients can subscribe at once; another gets `503 busy`. The engine observes damage only while at least one client is subscribed. With no video viewer connected, it reports damage without encoding video. On Wayland, `wlr-screencopy` delivers damage through `copy_with_damage` while subscribed, still with zero H.264 encoding; when no video stream has started, disconnecting the last subscriber cancels the pending `copy_with_damage` request.
 
 Each connection starts with a `ready` event carrying the desktop size:
 
@@ -169,7 +169,7 @@ When the session has a token, the endpoints that return session data require the
 | --- | --- | --- |
 | `GET` | <span id="get-capabilities" />`/capabilities` | Returns the desktop size, backend, features, and input limits as JSON. |
 | `GET` | `/screenshot.png`, `/screenshot` | Returns the desktop without the cursor, even when another client owns input: PNG by default, or JPEG with `format=jpeg`. Optional `width` (1 to 16384), `format` (`png` or `jpeg`), and `quality` (1 to 100, JPEG only). Maximum 8 MiB and a 5-second timeout. |
-| `GET` | <span id="get-events" />`/events` | Streams damage events as Server-Sent Events. Uses the session bearer token when one is configured; grants cannot open it. Up to 8 concurrent clients. |
+| `GET` | <span id="get-events" />`/events` | Streams damage events as Server-Sent Events. Up to 8 concurrent clients. |
 | `POST` | <span id="post-input" />`/input` | Sends a batch of binary input records. |
 | `GET`, `POST` | <span id="clipboard" />`/clipboard` | Reads or replaces the clipboard text. |
 | `GET` | <span id="get-metrics" />`/metrics` | Returns stream and resource metrics as JSON. |
