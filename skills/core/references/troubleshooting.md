@@ -20,7 +20,7 @@ Start with `screen-relay doctor`. For each reason, such as `busy` or `unauthoriz
 | Engine log says `Display N not found; active displays: ...` | `--output` is not the CGDirectDisplayID of an active display. | Use one of the listed IDs. |
 | Engine log says `The display changed from ... restart screen-relay to stream it` | The display's size, position or ID changed during the session. The stream stops. | `screen-relay down`, then `screen-relay up -d`. |
 | Blank viewer page or WebCodecs error | The browser lacks H.264 WebCodecs, or the page is not a secure context. | Use a current Chrome, Edge or Safari over `https://` or `http://127.0.0.1`. |
-| Viewer cannot connect through a proxy | The proxy drops WebSocket upgrades or rewrites headers. | Forward `/stream`, `/control`, `/input` and the rest without a path prefix. Keep `Host`, `Origin` and `Authorization`. |
+| Viewer cannot connect through a proxy | The proxy drops WebSocket upgrades or rewrites headers. | Forward `/stream`, `/control`, `/input` and the rest without a path prefix. Keep `Host`, `Origin`, `Authorization`, and `Sec-WebSocket-Protocol` in both directions. |
 
 ## Doctor checks that need a manual step
 

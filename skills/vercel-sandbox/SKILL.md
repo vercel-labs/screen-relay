@@ -36,13 +36,26 @@ Run these steps in order. The port must be published before the first `up`, so t
    screen-relay up -d --bind 0.0.0.0 --public https://<id>.vercel.run
    ```
 
-   `--bind 0.0.0.0` lets the Sandbox HTTPS proxy reach the engine. `--public` creates a token and sets the host the proxy must send. Piped, `up -d` prints the viewer URL with its `#token=` fragment. Treat the whole URL as a secret, and share it only through the user's secret channel.
+   `--bind 0.0.0.0` lets the Sandbox HTTPS proxy reach the engine. `--public` creates a token and sets the host the proxy must send. `up -d` prints a one-time `#join=` owner viewer link and never the host token. Opening the link redeems it once into that browser tab; opening the same link again fails. Treat the link as a secret, and share it only through the user's secret channel.
 
 5. Check the session:
 
    ```sh
    screen-relay status --json
    ```
+
+Share access, revoke it, or rotate the token from the sandbox shell:
+
+```sh
+screen-relay link                    # fresh one-time owner link
+screen-relay share --label alice     # read-only link, 10 minutes
+screen-relay share --control --ttl 15m --label bob
+screen-relay grants                  # active grants, without secrets
+screen-relay revoke 2                # end one link
+screen-relay revoke --all            # end every link
+screen-relay rotate                  # new host token; desktop apps keep running
+screen-relay status --show-token     # host token for a remote CLI or SDK
+```
 
 Run the commands in the sandbox itself. `sandbox ssh <name>` opens a shell in it.
 
