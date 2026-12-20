@@ -25,13 +25,15 @@ namespace relay {
 
 struct HttpResponse {
   unsigned char body[4096], input[max_input_batch * 16];
-  size_t length, input_length, input_expected;
+  uint8_t auth_buf[auth_frame_size];
+  char peer_ip[64];
+  size_t length, input_length, input_expected, auth_len;
   std::vector<uint8_t>* image;
   std::string* upload;
   size_t offset;
   Target target;
-  uint64_t upload_expected, grant_id, rtc_session_id;
-  bool image_headers, input_reply, input_headers, clip_request, closing, rtc_offer;
+  uint64_t upload_expected, grant_id, auth_epoch, rtc_session_id;
+  bool image_headers, input_reply, input_headers, clip_request, closing, rtc_offer, guest, awaiting_auth, origin_allowed, local_preauth, admin_only, saw_first_message;
   unsigned reply_status, image_status;
   const char* image_type;
 };
@@ -68,7 +70,9 @@ struct Server {
 
   Config config;
   Grants grants;
+  uint64_t token_epoch = 1;
   lws_context* context = nullptr;
+  lws_vhost* admin_vhost = nullptr;
   std::shared_ptr<InputWake> wake = std::make_shared<InputWake>();
   StreamHub hub;
   std::array<ViewerSlot, max_viewers> viewers;
@@ -76,6 +80,7 @@ struct Server {
   lws* control = nullptr;
   /** Sockets scheduled to close with a status code on their next timer callback. */
   std::set<lws*> closing;
+  PreauthQueue preauth;
   Screenshot screenshot;
   lws* screenshot_client = nullptr;
   ClipboardWorker clipboard;
@@ -108,17 +113,22 @@ struct Server {
     std::shared_ptr<StreamHub::Subscriber> sub;
     uint64_t subscriber_id = 0;
     uint64_t grant_id = 0;
+    bool guest = false;
     bool can_input = false;
     InputLease lease = InputLease::idle;
     bool can_receive_clipboard = false;
     AudioStatus audio_status{};
+    uint64_t guestKey() const { return guest ? grant_id : 0; }
   };
   struct PendingRtcOffer {
     RtcOfferStage stage = RtcOfferStage::none;
     lws* client = nullptr;
     std::shared_ptr<RtcSession> session;
     uint64_t grant_id = 0;
+    uint64_t auth_epoch = 0;
+    bool guest = false;
     bool can_input = false;
+    uint64_t guestKey() const { return guest ? grant_id : 0; }
   };
   struct RtcSlot {
     std::vector<ActiveRtcSession> active;
@@ -132,9 +142,9 @@ struct Server {
   explicit Server(Config settings);
   ViewerSlot* slotFor(lws* wsi);
   void wsViewerCounts(size_t& count, size_t& grantCount, bool& inputViewerHasGrant) const;
-  ConnectionPlan planConnection(Socket socket, bool grant);
+  ConnectionPlan planConnection(Socket socket, bool guest);
 #ifdef RELAY_RTC
-  RtcAdmission planRtcAdmission(uint64_t callerGrantId) const;
+  RtcAdmission planRtcAdmission(uint64_t callerGrantId, bool callerIsGuest) const;
   void abortPendingRtc(bool evictClient, uint16_t code = LWS_CLOSE_STATUS_POLICY_VIOLATION,
                        const char* reason = "grant ended");
   void closeActiveRtc(size_t index);
@@ -142,6 +152,8 @@ struct Server {
   void assignRtcInput();
 #endif
   int startStream(lws* wsi, const Target& target, const ConnectionPlan& plan);
+  /** Admits an authenticated WebSocket to /control or a stream slot. */
+  int admitConnection(lws* wsi, const HttpResponse* response);
   /** Whether sub currently owns the desktop input. */
   bool ownsInput(const std::shared_ptr<StreamHub::Subscriber>& sub) const;
   /** The id of the subscriber that owns input right now, 0 when none does. */
@@ -161,6 +173,8 @@ struct Server {
   void endRtc();
   void end();
   void expireGrants();
+  /** Reloads the host token file, revokes owner (or all) grants, and closes master-token connections. */
+  bool rotateToken(bool revoke_all_grants, size_t& revoked_count);
   /** Sends a close code from the timer callback; defaults to the takeover code. */
   void evict(lws* wsi, uint16_t code = close_taken, const char* reason = "taken");
   bool holdsInput() const;

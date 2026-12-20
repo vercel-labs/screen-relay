@@ -39,7 +39,9 @@ The sandbox runs Ubuntu 26.04 on x86_64 as the `ubuntu` user, which has password
 
    `--bind 0.0.0.0` lets the Sandbox HTTPS proxy reach the engine. Use this bind inside the sandbox, not on a public VM with an exposed engine port.
 
-   Open the viewer link that the command prints in your browser. It includes `#token=` and grants access to the desktop, so keep it secret.
+   Open the viewer link that the command prints in your browser. It is a one-time `#join=` owner link, so the tab that opens it keeps working across reloads. Opening the same link in another tab or browser fails. Keep the link secret.
+
+   To open the desktop again later, run `screen-relay link` inside the sandbox for a fresh owner link. Use `screen-relay share` for a read-only link, or `screen-relay share --control` for a control link. `screen-relay grants`, `screen-relay revoke`, and `screen-relay rotate` manage live access.
 
    For Wayland, add `--backend wayland` to both the `screen-relay install` and `screen-relay up` commands. See [Linux](/docs/linux).
 
@@ -49,7 +51,13 @@ The sandbox runs Ubuntu 26.04 on x86_64 as the `ubuntu` user, which has password
    sandbox exec screen-relay sh -c 'screen-relay screenshot /tmp/screen.png'
    ```
 
-   The PNG is saved inside the sandbox. To control the desktop from your laptop, [install the screen-relay CLI and save the token from the viewer link in a private file](/docs/remote-access#control-a-session-from-your-laptop). Run the following command in the same shell where you saved the token:
+   The PNG is saved inside the sandbox. To control the desktop from your laptop, get the host token on the sandbox:
+
+   ```sh
+   sandbox exec screen-relay sh -c 'screen-relay status --show-token'
+   ```
+
+   [Install the screen-relay CLI and save that token in a private file](/docs/remote-access#control-a-session-from-your-laptop). Run the following command in the same shell where you saved the token:
 
    ```sh
    screen-relay screenshot screen.png --url https://sb-xxxx.vercel.run --token-file "$relay_token_dir/token"
@@ -115,6 +123,6 @@ Prerequisites:
    node --env-file=.env.local relay-sandbox.mjs
    ```
 
-The script prints the viewer link after installation. Open it in your browser, and keep it secret.
+The script prints a one-time `#join=` owner link after installation. Open it in your browser. Reloading that tab keeps working, and opening the same link in another tab or browser fails. Keep it secret. For a fresh owner link, run `screen-relay link` inside the sandbox, and use `screen-relay status --show-token` when a remote CLI or SDK needs the host token.
 
 To clean up, remove the sandbox with `sandbox rm relay-sdk`, or call [`sandbox.delete()`](https://vercel.com/docs/sandbox/sdk-reference#sandbox.delete) in your application. Removal keeps existing snapshots.
