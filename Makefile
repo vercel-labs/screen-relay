@@ -89,7 +89,7 @@ TEST_OBJS = $(patsubst tests/%.cpp,$(TEST_OBJDIR)/%.o,$(TEST_SRCS))
 OBJECT_DEPS = $(sort $(ENGINE_OBJS) $(AUDIO_TEST_OBJS) $(TEST_OBJS))
 
 WAYLAND_PROTOCOLS = wlr-data-control-unstable-v1 wlr-screencopy-unstable-v1 wlr-virtual-pointer-unstable-v1 virtual-keyboard-unstable-v1
-.PHONY: all deps install test test-color test-flow test-capture-bucket test-cpu-budget test-capture-errors test-capture-telemetry test-recovery-policy test-surface-budget test-image-crop test-screenshot-query test-clip-id test-clip-request test-virtual-display-spec test-png-fit test-input test-encoder-state test-stream-hub test-audio-hub test-backend test-server test-keymap test-android test-macos-keys clean FORCE
+.PHONY: all deps install test test-color test-flow test-capture-bucket test-cpu-budget test-capture-errors test-capture-telemetry test-recovery-policy test-surface-budget test-image-crop test-image-scale test-screenshot-query test-clip-id test-clip-request test-virtual-display-spec test-png-fit test-input test-encoder-state test-stream-hub test-audio-hub test-backend test-server test-keymap test-android test-macos-keys clean FORCE
 all: relay-engine
 
 ifeq ($(HAS_WAYLAND),wayland)
@@ -217,6 +217,13 @@ build/image-crop-test: tests/unit/image-crop-test.cpp src/engine/core/image-crop
 test-image-crop: build/image-crop-test
 	./build/image-crop-test
 
+build/image-scale-test: tests/unit/image-scale-test.cpp src/engine/core/image-scale.hpp src/engine/core/capture-source.hpp
+	mkdir -p build
+	$(CXX) -Isrc/engine $(CXXFLAGS) tests/unit/image-scale-test.cpp -o $@
+
+test-image-scale: build/image-scale-test
+	./build/image-scale-test
+
 build/screenshot-query-test: tests/unit/screenshot-query-test.cpp src/engine/core/screenshot-query.hpp src/engine/core/image-crop.hpp
 	mkdir -p build
 	$(CXX) -Isrc/engine $(CXXFLAGS) tests/unit/screenshot-query-test.cpp -o $@
@@ -315,7 +322,7 @@ build/macos-keys-test: tests/unit/macos-keys-test.cpp src/engine/backends/macos/
 test-macos-keys: build/macos-keys-test
 	./build/macos-keys-test
 
-test: test-color test-flow test-capture-bucket test-cpu-budget test-capture-errors test-capture-telemetry test-recovery-policy test-surface-budget test-image-crop test-screenshot-query test-clip-id test-clip-request test-virtual-display-spec test-png-fit test-input test-encoder-state test-stream-hub test-audio-hub test-backend test-server $(if $(HAS_WAYLAND),test-keymap) $(if $(HAS_ANDROID),test-android) $(if $(filter macos,$(BACKENDS)),test-macos-keys)
+test: test-color test-flow test-capture-bucket test-cpu-budget test-capture-errors test-capture-telemetry test-recovery-policy test-surface-budget test-image-crop test-image-scale test-screenshot-query test-clip-id test-clip-request test-virtual-display-spec test-png-fit test-input test-encoder-state test-stream-hub test-audio-hub test-backend test-server $(if $(HAS_WAYLAND),test-keymap) $(if $(HAS_ANDROID),test-android) $(if $(filter macos,$(BACKENDS)),test-macos-keys)
 
 clean:
 	rm -rf build relay-engine
