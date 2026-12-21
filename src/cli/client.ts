@@ -145,12 +145,49 @@ function finish(args: Args, events: number, what: string, target: Target): numbe
   return 0;
 }
 
-export async function cmdScreenshot(args: Args): Promise<number> {
-  if (args.json && args.file === '-') throw new Failure('invalid_input', '--json cannot be combined with PNG output on stdout', 'Run `screen-relay screenshot --help`.');
-  const data = await withClient(args, (client) => client.screenshot());
-  if (data.length < 24 || !Buffer.from(data).subarray(0, 8).equals(PNG)) throw new Failure('internal', 'Engine did not return a PNG', 'Run `screen-relay doctor`.');
+/** Reads the frame size from a complete JPEG with a valid SOF header, scan header, and EOI marker. */
+function jpegDimensions(data: Uint8Array): { width: number; height: number } | undefined {
+  if (data.length < 4 || data[0] !== 0xff || data[1] !== 0xd8 || data[data.length - 2] !== 0xff || data[data.length - 1] !== 0xd9) return undefined;
   const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
-  const width = view.getUint32(16), height = view.getUint32(20);
+  let offset = 2;
+  let dimensions: { width: number; height: number } | undefined;
+  while (offset + 2 <= data.length) {
+    if (data[offset] !== 0xff) return undefined;
+    while (offset < data.length && data[offset] === 0xff) offset++;
+    if (offset >= data.length) return undefined;
+    const marker = data[offset++];
+    if (marker === 0x00 || marker === 0xd8 || marker === 0xd9) return undefined;
+    if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) continue;
+    if (offset + 2 > data.length) return undefined;
+    const length = view.getUint16(offset, false);
+    if (length < 2 || offset + length > data.length) return undefined;
+    if (marker === 0xc0 || marker === 0xc1 || marker === 0xc2) {
+      if (length < 11) return undefined;
+      const height = view.getUint16(offset + 3, false), width = view.getUint16(offset + 5, false);
+      if (!width || !height) return undefined;
+      dimensions = { width, height };
+    } else if (marker === 0xda) {
+      return dimensions && offset + length < data.length - 2 ? dimensions : undefined;
+    }
+    offset += length;
+  }
+  return undefined;
+}
+
+export async function cmdScreenshot(args: Args): Promise<number> {
+  if (args.json && args.file === '-') throw new Failure('invalid_input', '--json cannot be combined with binary image output on stdout', 'Run `screen-relay screenshot --help`.');
+  const data = await withClient(args, (client) => client.screenshot({ width: args.width, format: args.format, quality: args.quality }));
+  let width: number, height: number;
+  if (args.format === 'jpeg') {
+    const dimensions = jpegDimensions(data);
+    if (!dimensions) throw new Failure('internal', 'Engine did not return a JPEG', 'Run `screen-relay doctor`.');
+    ({ width, height } = dimensions);
+  } else {
+    if (data.length < 24 || !Buffer.from(data.buffer, data.byteOffset, 8).equals(PNG)) throw new Failure('internal', 'Engine did not return a PNG', 'Run `screen-relay doctor`.');
+    const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
+    width = view.getUint32(16);
+    height = view.getUint32(20);
+  }
   if (args.file === '-') {
     process.stdout.write(data);
     return 0;

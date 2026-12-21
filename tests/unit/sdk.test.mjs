@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
-import { capabilities, connect, createClient, screenshot, status } from '../../dist/sdk/index.js';
+import { capabilities, connect, createClient, damageEvents, screenshot, status } from '../../dist/sdk/index.js';
 import { encodeAuth } from '../../dist/protocol/index.js';
 import { nsl1Envelope } from './nsl1-envelope.mjs';
 
@@ -598,7 +598,7 @@ test('screenshot body failures and file failures have stable codes', async () =>
 test('SDK screenshots do not open a control connection', async () => {
   const original = globalThis.WebSocket, originalFetch = globalThis.fetch;
   globalThis.WebSocket = class { constructor() { throw new Error('Unexpected control connection'); } };
-  globalThis.fetch = async url => { assert.equal(url.pathname, '/screenshot.png'); return new Response(new Uint8Array([1, 2, 3])); };
+  globalThis.fetch = async url => { assert.equal(url.pathname, '/screenshot.png'); assert.equal(url.search, ''); return new Response(new Uint8Array([1, 2, 3])); };
   try {
     assert.deepEqual(await screenshot(), Buffer.from([1, 2, 3]));
   } finally {
@@ -703,4 +703,155 @@ test('clipboard text round-trips as UTF-8 and engine refusals keep their reasons
     server.close();
     await once(server, 'close');
   }
+});
+
+async function withHttpServer(handler, run) {
+  const server = createServer(handler);
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  try {
+    return await run(`http://127.0.0.1:${server.address().port}`, server);
+  } finally {
+    server.close();
+    server.closeAllConnections?.();
+    await once(server, 'close');
+  }
+}
+
+test('screenshots pass width, format, and quality query options and validate inputs', async () => {
+  const seen = [];
+  const body = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x11, 0x22, 0x33]);
+  await withHttpServer((request, response) => {
+    seen.push(request.url);
+    response.writeHead(200, { 'content-type': 'application/octet-stream' });
+    response.end(body);
+  }, async (url) => {
+    const client = createClient({ url });
+    assert.deepEqual(Buffer.from(await screenshot({ url })), body);
+    assert.deepEqual(Buffer.from(await screenshot({ url, width: 1024, format: 'jpeg', quality: 55 })), body);
+    assert.deepEqual(Buffer.from(await client.screenshot({ width: 800, format: 'png' })), body);
+    assert.deepEqual(seen, ['/screenshot.png', '/screenshot?width=1024&format=jpeg&quality=55', '/screenshot?width=800&format=png']);
+    for (const bad of [{ width: 0 }, { width: 16385 }, { format: 'webp' }, { quality: 55 }, { format: 'png', quality: 55 }, { format: 'jpeg', quality: 101 }]) {
+      await assert.rejects(client.screenshot(bad), { reason: 'invalid_option' });
+    }
+  });
+});
+
+test('damage events parse ready, damage, keepalive, resize, and close cleanly on break', async () => {
+  let closedByClient = false;
+  let authHeader = '';
+  let hostHeader = '';
+  let sendSecond;
+  await withHttpServer((request, response) => {
+    authHeader = request.headers.authorization ?? '';
+    hostHeader = request.headers.host ?? '';
+    response.on('close', () => { closedByClient = true; });
+    response.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8' });
+    response.write('\uFEFF: keepalive\r\nevent: ready\r\ndata: {"width":1280,"height":720}\r\n\r\n');
+    sendSecond = () => {
+      response.write('event: damage\ndata: {"sequence":1,"timestamp_us":100,"width":1280,"height":720,"full":false,"rects":[{"x":1,"y":2,"width":3,"height":4}]}\n\n');
+      response.write('event: damage\ndata: {"sequence":2,"timestamp_us":200,"width":800,"height":600,"full":true,"rects":[]}\n\n');
+    };
+  }, async (url, server) => {
+    const stream = await damageEvents({ url, token: 'a'.repeat(64) });
+    assert.equal(authHeader, `Bearer ${'a'.repeat(64)}`);
+    assert.deepEqual(stream.surface, { width: 1280, height: 720 });
+    sendSecond();
+    const received = [];
+    for await (const ev of stream) {
+      received.push(ev);
+      if (received.length === 2) break;
+    }
+    assert.deepEqual(received, [
+      { sequence: 1, timestampUs: 100, width: 1280, height: 720, full: false, rects: [{ x: 1, y: 2, width: 3, height: 4 }] },
+      { sequence: 2, timestampUs: 200, width: 800, height: 600, full: true, rects: [] },
+    ]);
+    assert.deepEqual(stream.surface, { width: 800, height: 600 });
+    await new Promise(r => setTimeout(r, 30));
+    assert.equal(closedByClient, true);
+
+    const custom = await damageEvents({ url: `http://localhost:${server.address().port}`, connect: '127.0.0.1' });
+    assert.equal(hostHeader, `localhost:${server.address().port}`);
+    custom.close();
+  });
+});
+
+test('damage events coalesce overflow to full and drain queued events before remote disconnect', async () => {
+  await withHttpServer((request, response) => {
+    response.writeHead(200, { 'content-type': 'text/event-stream' });
+    response.write('event: ready\ndata: {"width":640,"height":360}\n\n');
+    for (let i = 1; i <= 70; i++) {
+      response.write(`event: damage\ndata: {"sequence":${i},"timestamp_us":${i * 10},"width":640,"height":360,"full":false,"rects":[{"x":1,"y":1,"width":2,"height":2}]}\n\n`);
+    }
+    response.end();
+  }, async (url) => {
+    const stream = await damageEvents({ url });
+    await new Promise(r => setTimeout(r, 40));
+    const events = [];
+    await assert.rejects(async () => {
+      for await (const ev of stream) events.push(ev);
+    }, { reason: 'disconnected' });
+    assert.equal(events.length, 64);
+    assert.equal(events[0].sequence, 1);
+    assert.equal(events[63].sequence, 70);
+    assert.equal(events[63].full, true);
+    assert.deepEqual(events[63].rects, []);
+  });
+});
+
+test('damage events map HTTP status, protocol, redirect, reset, timeout, and abort errors', async () => {
+  let mode = 'busy';
+  await withHttpServer((request, response) => {
+    if (mode === 'busy') {
+      response.writeHead(503, { 'content-type': 'application/json' });
+      response.end(JSON.stringify({ error: 'busy' }));
+    } else if (mode === 'auth') {
+      response.writeHead(401, { 'content-type': 'application/json' });
+      response.end(JSON.stringify({ error: 'unauthorized' }));
+    } else if (mode === 'redirect') {
+      response.writeHead(302, { location: '/other' });
+      response.end();
+    } else if (mode === 'dup-ct') {
+      response.writeHead(200, [['content-type', 'text/event-stream'], ['content-type', 'text/plain']]);
+      response.end('event: ready\ndata: {"width":640,"height":360}\n\n');
+    } else if (mode === 'bad-rect') {
+      response.writeHead(200, { 'content-type': 'text/event-stream' });
+      response.end('event: ready\ndata: {"width":10,"height":10}\n\nevent: damage\ndata: {"sequence":1,"timestamp_us":1,"width":10,"height":10,"full":false,"rects":[{"x":9,"y":0,"width":2,"height":1}]}\n\n');
+    } else if (mode === 'oversized') {
+      response.writeHead(200, { 'content-type': 'text/event-stream' });
+      response.end(`event: ready\ndata: ${'x'.repeat(70000)}\n\n`);
+    } else if (mode === 'reset') {
+      response.writeHead(200, { 'content-type': 'text/event-stream' });
+      response.flushHeaders();
+      setTimeout(() => response.socket?.destroy(), 10);
+    } else if (mode === 'stall') {
+      response.writeHead(200, { 'content-type': 'text/event-stream' });
+      response.flushHeaders();
+    }
+  }, async (url, server) => {
+    const port = server.address().port;
+    const targets = [{ url }, { url: `http://localhost:${port}`, connect: '127.0.0.1' }];
+    for (const target of targets) {
+      mode = 'busy';
+      await assert.rejects(damageEvents(target), err => err.reason === 'busy' && err.data?.httpStatus === 503);
+      mode = 'auth';
+      await assert.rejects(damageEvents(target), { reason: 'unauthorized' });
+      mode = 'redirect';
+      await assert.rejects(damageEvents(target), { reason: 'component_failed' });
+      mode = 'dup-ct';
+      await assert.rejects(damageEvents(target), { reason: 'protocol_error' });
+      mode = 'oversized';
+      await assert.rejects(damageEvents(target), { reason: 'protocol_error' });
+      mode = 'reset';
+      await assert.rejects(damageEvents(target), { reason: 'disconnected' });
+      mode = 'stall';
+      await assert.rejects(damageEvents({ ...target, timeout: 60 }), { reason: 'timeout' });
+      const ac = new AbortController();
+      setTimeout(() => ac.abort(), 15);
+      await assert.rejects(damageEvents({ ...target, signal: ac.signal, timeout: 5000 }), { reason: 'canceled' });
+    }
+    mode = 'bad-rect';
+    const stream = await damageEvents({ url });
+    await assert.rejects(async () => { for await (const _ of stream) {} }, { reason: 'protocol_error' });
+  });
 });
