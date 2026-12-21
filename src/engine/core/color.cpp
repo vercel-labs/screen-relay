@@ -34,18 +34,30 @@ uint8x8_t luma8(uint8x8_t b, uint8x8_t g, uint8x8_t r) {
 uint8x8_t box8(uint8x16_t top, uint8x16_t bottom) {
   return vmovn_u16(vrshrq_n_u16(vaddq_u16(vpaddlq_u8(top), vpaddlq_u8(bottom)), 2));
 }
+/// BT.709 limited-range luma for 16 interleaved pixels, reading the blue, green, and red byte of each one.
+uint8x16_t luma16(uint8x16x4_t pixels, int blue, int green, int red) {
+  return vcombine_u8(
+      luma8(vget_low_u8(pixels.val[blue]), vget_low_u8(pixels.val[green]), vget_low_u8(pixels.val[red])),
+      luma8(vget_high_u8(pixels.val[blue]), vget_high_u8(pixels.val[green]), vget_high_u8(pixels.val[red])));
+}
 #endif
 
 #if defined(__SSE2__)
-void splitBgra8(const uint8_t* src, __m128i& b, __m128i& g, __m128i& r) {
+/// Extracts 8 blue, green, and red bytes from BGRA or ARGB pixels and widens them into 16-bit lanes.
+template <bool argb>
+void splitColor8(const uint8_t* src, __m128i& b, __m128i& g, __m128i& r) {
+  constexpr int blue_shift = argb ? 24 : 0;
+  constexpr int green_shift = argb ? 16 : 8;
+  constexpr int red_shift = argb ? 8 : 16;
   const auto mask = _mm_set1_epi32(0xFF);
   const auto lo = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src));
   const auto hi = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + 16));
-  b = _mm_packs_epi32(_mm_and_si128(lo, mask), _mm_and_si128(hi, mask));
-  g = _mm_packs_epi32(_mm_and_si128(_mm_srli_epi32(lo, 8), mask),
-                      _mm_and_si128(_mm_srli_epi32(hi, 8), mask));
-  r = _mm_packs_epi32(_mm_and_si128(_mm_srli_epi32(lo, 16), mask),
-                      _mm_and_si128(_mm_srli_epi32(hi, 16), mask));
+  b = _mm_packs_epi32(_mm_and_si128(_mm_srli_epi32(lo, blue_shift), mask),
+                      _mm_and_si128(_mm_srli_epi32(hi, blue_shift), mask));
+  g = _mm_packs_epi32(_mm_and_si128(_mm_srli_epi32(lo, green_shift), mask),
+                      _mm_and_si128(_mm_srli_epi32(hi, green_shift), mask));
+  r = _mm_packs_epi32(_mm_and_si128(_mm_srli_epi32(lo, red_shift), mask),
+                      _mm_and_si128(_mm_srli_epi32(hi, red_shift), mask));
 }
 __m128i lumaBlock8(__m128i b, __m128i g, __m128i r) {
   const auto ones = _mm_set1_epi16(1);
@@ -67,33 +79,32 @@ __m128i boxAverage4(__m128i top, __m128i bottom) {
   const auto pairs = _mm_madd_epi16(_mm_add_epi16(top, bottom), _mm_set1_epi16(1));
   return _mm_srai_epi32(_mm_add_epi32(pairs, _mm_set1_epi32(2)), 2);
 }
-void chromaBlock4(__m128i blue, __m128i green, __m128i red, uint8_t* u, uint8_t* v, int step) {
+void chromaBlock4(__m128i blue, __m128i green, __m128i red, uint8_t* uv) {
   const auto zero = _mm_setzero_si128();
   const auto b = _mm_packs_epi32(blue, blue);
   const auto g = _mm_packs_epi32(green, green);
   const auto r = _mm_packs_epi32(red, red);
   const auto bias = _mm_set1_epi32(128 * 16384 + 8192);
-  const auto cb = _mm_srai_epi32(
-      _mm_add_epi32(bias,
-                    _mm_add_epi32(_mm_madd_epi16(_mm_unpacklo_epi16(b, g),
-                                                 _mm_setr_epi16(7196, -5547, 7196, -5547, 7196, -5547, 7196, -5547)),
-                                  _mm_madd_epi16(_mm_unpacklo_epi16(r, zero),
-                                                 _mm_setr_epi16(-1649, 0, -1649, 0, -1649, 0, -1649, 0)))),
-      14);
-  const auto cr = _mm_srai_epi32(
-      _mm_add_epi32(bias,
-                    _mm_add_epi32(_mm_madd_epi16(_mm_unpacklo_epi16(r, g),
-                                                 _mm_setr_epi16(7196, -6536, 7196, -6536, 7196, -6536, 7196, -6536)),
-                                  _mm_madd_epi16(_mm_unpacklo_epi16(b, zero),
-                                                 _mm_setr_epi16(-660, 0, -660, 0, -660, 0, -660, 0)))),
-      14);
-  const auto packed = _mm_packs_epi32(cb, cr);
-  uint8_t values[16];
-  _mm_storeu_si128(reinterpret_cast<__m128i*>(values), _mm_packus_epi16(packed, packed));
-  for (int k = 0; k < 4; ++k) {
-    u[k * step] = values[k];
-    v[k * step] = values[k + 4];
-  }
+  const auto cb = _mm_packs_epi32(
+      _mm_srai_epi32(
+          _mm_add_epi32(bias,
+                        _mm_add_epi32(_mm_madd_epi16(_mm_unpacklo_epi16(b, g),
+                                                     _mm_setr_epi16(7196, -5547, 7196, -5547, 7196, -5547, 7196, -5547)),
+                                      _mm_madd_epi16(_mm_unpacklo_epi16(r, zero),
+                                                     _mm_setr_epi16(-1649, 0, -1649, 0, -1649, 0, -1649, 0)))),
+          14),
+      zero);
+  const auto cr = _mm_packs_epi32(
+      _mm_srai_epi32(
+          _mm_add_epi32(bias,
+                        _mm_add_epi32(_mm_madd_epi16(_mm_unpacklo_epi16(r, g),
+                                                     _mm_setr_epi16(7196, -6536, 7196, -6536, 7196, -6536, 7196, -6536)),
+                                      _mm_madd_epi16(_mm_unpacklo_epi16(b, zero),
+                                                     _mm_setr_epi16(-660, 0, -660, 0, -660, 0, -660, 0)))),
+          14),
+      zero);
+  const auto uv8 = _mm_unpacklo_epi8(_mm_packus_epi16(cb, cb), _mm_packus_epi16(cr, cr));
+  _mm_storel_epi64(reinterpret_cast<__m128i*>(uv), uv8);
 }
 #endif
 }  // namespace
@@ -114,16 +125,15 @@ bool convertToNv12(const uint8_t* source, int sourceStride,
     auto* uv0 = uv + static_cast<ptrdiff_t>(row / 2) * uvStride;
     int x = 0;
 #if defined(__aarch64__)
-    if constexpr (!argb) for (; x <= width - 16; x += 16) {
+    constexpr int blueChannel = argb ? 3 : 0, greenChannel = argb ? 2 : 1, redChannel = argb ? 1 : 2;
+    for (; x <= width - 16; x += 16) {
       const auto a = vld4q_u8(top + x * 4);
       const auto b = vld4q_u8(bottom + x * 4);
-      vst1q_u8(y0 + x, vcombine_u8(luma8(vget_low_u8(a.val[0]), vget_low_u8(a.val[1]), vget_low_u8(a.val[2])),
-                                   luma8(vget_high_u8(a.val[0]), vget_high_u8(a.val[1]), vget_high_u8(a.val[2]))));
-      vst1q_u8(y1 + x, vcombine_u8(luma8(vget_low_u8(b.val[0]), vget_low_u8(b.val[1]), vget_low_u8(b.val[2])),
-                                   luma8(vget_high_u8(b.val[0]), vget_high_u8(b.val[1]), vget_high_u8(b.val[2]))));
-      const auto blue = box8(a.val[0], b.val[0]);
-      const auto green = box8(a.val[1], b.val[1]);
-      const auto red = box8(a.val[2], b.val[2]);
+      vst1q_u8(y0 + x, luma16(a, blueChannel, greenChannel, redChannel));
+      vst1q_u8(y1 + x, luma16(b, blueChannel, greenChannel, redChannel));
+      const auto blue = box8(a.val[blueChannel], b.val[blueChannel]);
+      const auto green = box8(a.val[greenChannel], b.val[greenChannel]);
+      const auto red = box8(a.val[redChannel], b.val[redChannel]);
       const auto bias = vdupq_n_u16(128 * 256 + 128);
       auto cb = vmlal_u8(bias, blue, vdup_n_u8(112));
       cb = vmlsl_u8(vmlsl_u8(cb, red, vdup_n_u8(26)), green, vdup_n_u8(86));
@@ -134,14 +144,13 @@ bool convertToNv12(const uint8_t* source, int sourceStride,
     }
 #endif
 #if defined(__SSE2__)
-    if constexpr (!argb) for (; x <= width - 8; x += 8) {
+    for (; x <= width - 8; x += 8) {
       __m128i tb, tg, tr, bb, bg, br;
-      splitBgra8(top + x * 4, tb, tg, tr);
-      splitBgra8(bottom + x * 4, bb, bg, br);
+      splitColor8<argb>(top + x * 4, tb, tg, tr);
+      splitColor8<argb>(bottom + x * 4, bb, bg, br);
       _mm_storel_epi64(reinterpret_cast<__m128i*>(y0 + x), lumaBlock8(tb, tg, tr));
       _mm_storel_epi64(reinterpret_cast<__m128i*>(y1 + x), lumaBlock8(bb, bg, br));
-      chromaBlock4(boxAverage4(tb, bb), boxAverage4(tg, bg), boxAverage4(tr, br),
-                   uv0 + x, uv0 + x + 1, 2);
+      chromaBlock4(boxAverage4(tb, bb), boxAverage4(tg, bg), boxAverage4(tr, br), uv0 + x);
     }
 #endif
     for (; x < width; x += 2) {

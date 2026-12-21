@@ -164,6 +164,56 @@ void releasedPeer(relay::StreamHub& hub, std::shared_ptr<FakeSourceState> src, O
   hub.detach(owner.sub->id);
   require(hub.state() == relay::HubState::idle, "the released controller did not release the hub");
 }
+
+/** Runs one flow service pass for sub at now_us and returns its window. */
+unsigned serviceFlow(relay::StreamHub& hub, const Sub& sub, uint64_t now_us) {
+  unsigned window = 1;
+  uint64_t deadline = 0;
+  uint32_t lowat = 0;
+  hub.updateFlow(sub, now_us, std::nullopt, window, deadline, lowat);
+  return window;
+}
+
+/** Starts a hub whose only subscriber has acknowledged its initial IDR, so a byte-budget case begins with an open window. */
+Sub startedPeer(relay::StreamHub& hub, relay::SubscriberRole role, uint32_t generation, bool own_input, const char* message) {
+  std::string err;
+  require(hub.start(err), message);
+  Sub sub = hub.attach(role, generation, false);
+  require(sub != nullptr, message);
+  if (own_input) hub.setInputOwner(sub->id);
+  relay::ViewerPacket first;
+  require(waitPacket(hub, sub, first) && hub.markSent(sub, first.sequence, nowUs()) &&
+              hub.acknowledge(sub, generation, first.sequence, nowUs(), 0),
+          message);
+  require(serviceFlow(hub, sub, nowUs()) > 1, "acknowledging the initial IDR did not open a flow window");
+  return sub;
+}
+
+/** Fills a subscriber's byte budget with sent frames and returns the sequences left inflight. */
+std::vector<uint32_t> fillByteBudget(const Sub& sub) {
+  const size_t chunk = relay::FlowControl::max_bytes / 4;
+  std::vector<uint32_t> inflight;
+  while (sub->flow.frames.size() + 2 < sub->flow.frameLimit() && sub->flow.bytes + chunk <= relay::FlowControl::max_bytes) {
+    const uint32_t sequence = sub->wire_sequence + 1;
+    require(sub->flow.enqueue(sequence, chunk, nowUs(), nowUs()), "an injected frame did not fit the byte budget");
+    require(sub->flow.sent(sequence, nowUs()), "an injected frame could not be marked sent");
+    sub->wire_sequence = sequence;
+    inflight.push_back(sequence);
+  }
+  require(relay::FlowControl::max_bytes - sub->flow.bytes < chunk, "the byte budget did not fill");
+  return inflight;
+}
+
+/** Waits for a subscriber to reach the wanted viewer state. */
+bool reaches(relay::StreamHub& hub, const Sub& sub, relay::ViewerState state, std::chrono::milliseconds timeout) {
+  const auto until = std::chrono::steady_clock::now() + timeout;
+  while (hub.viewerState(sub) != state) {
+    if (std::chrono::steady_clock::now() >= until) return false;
+    std::this_thread::sleep_for(5ms);
+  }
+  return true;
+}
+
 }  // namespace
 
 int main() {
@@ -701,6 +751,102 @@ int main() {
     resize_hub.detach(viewer->id);
     require(resize_hub.state() == HubState::idle, "resize hub did not return to idle");
     resize_hub.stop();
+  }
+
+  {
+    Peer viewer, rtc;
+    viewer.sub = hub.attach(SubscriberRole::watch, 500, false);
+    rtc.sub = hub.attach(SubscriberRole::rtc, 501, false, rtc.rtcSinks());
+    awaitFrame(hub, viewer, "the driver-priority viewer did not receive the initial IDR");
+    hub.setInputOwner(rtc.sub->id);
+    requireDriver(hub, viewer.sub, "a stalled RTC owner must not outrank a healthy streaming viewer");
+    awaitFrame(hub, rtc, "the driver-priority RTC peer did not receive the initial IDR");
+    requireDriver(hub, rtc.sub, "an acknowledged RTC input owner must drive flow control");
+    hub.suspendVideo(viewer.sub);
+    hub.setInputOwner(0);
+    requireDriver(hub, rtc.sub, "the only video-active RTC peer must drive flow control");
+    hub.detach(rtc.sub->id);
+    hub.detach(viewer.sub->id);
+    require(hub.state() == HubState::idle, "the driver-priority cases did not release the hub");
+  }
+
+  {
+    auto budget_src = std::make_shared<FakeSourceState>();
+    StreamHub budget_hub(CaptureSettings{60, 1000000, 8000000, 40000000, "auto"},
+                         [budget_src] { return std::make_unique<FakeSource>(budget_src); }, [] {});
+    auto owner = startedPeer(budget_hub, SubscriberRole::controller, 390, true, "the byte budget owner could not start");
+    const std::vector<uint32_t> inflight = fillByteBudget(owner);
+    budget_src->shade = 44;
+    budget_src->damage();
+    require(reaches(budget_hub, owner, ViewerState::awaiting_idr, 2000ms),
+            "a full byte budget did not move the WebSocket owner into awaiting_idr");
+    require(!owner->failed && budget_hub.state() == HubState::streaming && owner->flow.frames.size() == inflight.size(),
+            "a full byte budget closed the owner or dropped the inflight frames");
+    for (const uint32_t sequence : inflight) {
+      require(budget_hub.acknowledge(owner, owner->generation, sequence, nowUs(), 0), "ack of an injected frame failed");
+    }
+    require(owner->flow.bytes == 0 && owner->flow.frames.empty(), "acking did not release the byte budget");
+    budget_hub.requestKeyframe();
+    ViewerPacket resumed;
+    require(waitPacket(budget_hub, owner, resumed) && resumed.frame && resumed.frame->keyframe,
+            "the recovered owner did not resume on a new IDR");
+    require(budget_hub.viewerState(owner) == ViewerState::streaming && budget_hub.markSent(owner, resumed.sequence, nowUs()),
+            "the recovered owner did not resume streaming");
+    budget_hub.detach(owner->id);
+    require(budget_hub.state() == HubState::idle, "the byte budget hub did not return to idle");
+    budget_hub.stop();
+  }
+
+  {
+    auto owner_src = std::make_shared<FakeSourceState>();
+    StreamHub owner_hub(CaptureSettings{60, 1000000, 8000000, 40000000, "auto"},
+                        [owner_src] { return std::make_unique<FakeSource>(owner_src); }, [] {});
+    auto owner = startedPeer(owner_hub, SubscriberRole::controller, 401, true, "the input owner could not start");
+    auto other = owner_hub.attach(SubscriberRole::watch, 402, false);
+    require(other != nullptr, "the second viewer attach failed");
+    ViewerPacket joined;
+    require(waitPacket(owner_hub, owner, joined) && owner_hub.markSent(owner, joined.sequence, nowUs()) &&
+                owner_hub.acknowledge(owner, owner->generation, joined.sequence, nowUs(), 0),
+            "the input owner did not clear the second viewer's IDR");
+    require(owner->flow.frames.empty(), "the input owner queue must be empty before the byte budget fills");
+    fillByteBudget(owner);
+    const uint64_t request_at = nowUs();
+    other->state = ViewerState::awaiting_idr;
+    other->awaiting_idr_since_us = request_at;
+    other->keyframe_requested_us = 0;
+    serviceFlow(owner_hub, other, request_at);
+    require(other->keyframe_requested_us == request_at, "the second viewer did not take the IDR slot");
+    require(reaches(owner_hub, owner, ViewerState::awaiting_idr, 1000ms),
+            "the owner did not overflow its byte budget on the second viewer's IDR");
+    require(!owner->failed && owner->keyframe_requested_us >= request_at,
+            "the owner closed or its IDR was throttled by another viewer's recent request");
+    owner_hub.detach(other->id);
+    owner_hub.detach(owner->id);
+    require(owner_hub.state() == HubState::idle, "the owner IDR hub did not return to idle");
+    owner_hub.stop();
+  }
+
+  {
+    auto idr_src = std::make_shared<FakeSourceState>();
+    StreamHub idr_hub(CaptureSettings{60, 1000000, 8000000, 40000000, "auto"},
+                      [idr_src] { return std::make_unique<FakeSource>(idr_src); }, [] {});
+    auto stalled = startedPeer(idr_hub, SubscriberRole::watch, 400, false, "the stalled viewer could not start");
+    const uint64_t since = nowUs();
+    stalled->state = ViewerState::awaiting_idr;
+    stalled->awaiting_idr_since_us = since;
+    stalled->keyframe_requested_us = since;
+    serviceFlow(idr_hub, stalled, since + 1000000);
+    require(stalled->keyframe_requested_us == since, "an IDR was requested again inside the 2 s cooldown");
+    const uint64_t retry_at = since + 2000001;
+    serviceFlow(idr_hub, stalled, retry_at);
+    require(stalled->keyframe_requested_us == retry_at, "a stalled initial IDR was never requested again");
+    ViewerPacket retried;
+    require(waitPacket(idr_hub, stalled, retried) && retried.frame && retried.frame->keyframe,
+            "the stalled viewer never received a retried keyframe");
+    require(idr_hub.viewerState(stalled) == ViewerState::streaming, "the stalled viewer did not resume streaming");
+    idr_hub.detach(stalled->id);
+    require(idr_hub.state() == HubState::idle, "the stalled IDR hub did not return to idle");
+    idr_hub.stop();
   }
 
   hub.stop();
