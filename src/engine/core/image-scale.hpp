@@ -515,8 +515,10 @@ inline RgbaScaleTable scaleTableForRect(const RgbaScaleTable& table, const Damag
   slice.src_height = table.src_height;
   slice.dst_width = int(right - left);
   slice.dst_height = int(bottom - top);
+  slice.max_y_span = table.max_y_span;
   slice.x0.assign(table.x0.begin() + ptrdiff_t(left), table.x0.begin() + ptrdiff_t(right));
   slice.x1.assign(table.x1.begin() + ptrdiff_t(left), table.x1.begin() + ptrdiff_t(right));
+  slice.x_span.assign(table.x_span.begin() + ptrdiff_t(left), table.x_span.begin() + ptrdiff_t(right));
   slice.y0.assign(table.y0.begin() + ptrdiff_t(top), table.y0.begin() + ptrdiff_t(bottom));
   slice.y1.assign(table.y1.begin() + ptrdiff_t(top), table.y1.begin() + ptrdiff_t(bottom));
   return slice;
