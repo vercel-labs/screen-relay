@@ -56,7 +56,7 @@ class X11CaptureSource final : public CaptureSource {
   Damage damage = 0;
   XserverRegion parts = 0;
   std::vector<DamageRect> rects;
-  bool rects_valid = false;
+  DamageKind collected = DamageKind::none;
   XImage* image = nullptr;
   XShmSegmentInfo shm{};
   bool attached = false;
@@ -163,7 +163,7 @@ class X11CaptureSource final : public CaptureSource {
     releaseShm();
     allocateShm(next_width, next_height);
     rects.clear();
-    rects_valid = false;
+    collected = DamageKind::none;
     pending_damage = true;
     return SourceChange::rebind;
   }
@@ -196,7 +196,7 @@ class X11CaptureSource final : public CaptureSource {
     return image->byte_order == LSBFirst ? PixelFormat::BGRA : PixelFormat::ARGB;
   }
   bool changedRects(std::vector<DamageRect>& out) override {
-    if (!rects_valid) return false;
+    if (collected != DamageKind::rects) return false;
     out = rects;
     return true;
   }
@@ -206,26 +206,24 @@ class X11CaptureSource final : public CaptureSource {
       return {DamageKind::none, {}};
     }
     collectDamage();
-    if (!rects_valid || rects.empty()) return {DamageKind::none, {}};
-    rects_valid = false;
-    DamageReport report{DamageKind::rects, std::move(rects)};
+    DamageReport report{collected, std::move(rects)};
+    collected = DamageKind::none;
     rects.clear();
     return report;
   }
   DamageReport captureDamage() override {
-    if (!rects_valid || rects.empty()) return {DamageKind::none, {}};
-    return {DamageKind::rects, rects};
+    return {collected, rects};
   }
   void collectDamage() {
     XDamageSubtract(display, damage, None, parts);
-    rects.clear(); rects_valid = false;
+    rects.clear();
     int count = 0;
     std::unique_ptr<XRectangle, decltype(&XFree)> fetched(XFixesFetchRegion(display, parts, &count), &XFree);
-    if (fetched && count > 0 && count <= max_damage_rects) {
-      for (int i = 0; i < count; ++i)
-        rects.push_back({fetched.get()[i].x, fetched.get()[i].y, fetched.get()[i].width, fetched.get()[i].height});
-      rects_valid = true;
-    }
+    collected = !fetched || count > max_damage_rects ? DamageKind::full
+              : count > 0 ? DamageKind::rects : DamageKind::none;
+    if (collected != DamageKind::rects) return;
+    for (int i = 0; i < count; ++i)
+      rects.push_back({fetched.get()[i].x, fetched.get()[i].y, fetched.get()[i].width, fetched.get()[i].height});
   }
   /** Fetches pixels into target, turning a resize race into a thrown error instead of Xlib's fatal exit. */
   bool fetchImage(const Window root, XImage* target, int x, int y) {
@@ -263,7 +261,7 @@ class X11CaptureSource final : public CaptureSource {
   }
   FrameView captureChanged(bool full) override {
     collectDamage();
-    if (full || !rects_valid || rects.empty() || pixelFormat() == PixelFormat::ARGB)
+    if (full || collected != DamageKind::rects || pixelFormat() == PixelFormat::ARGB)
       return grab(0, 0, image->width, image->height);
     int x0 = image->width, y0 = image->height, x1 = 0, y1 = 0;
     for (const auto& r : rects) {
