@@ -257,7 +257,7 @@ int main() {
     require(cap >= 1024u, "grainy UI frame cap must stay a supported size");
     const auto scaled = encodeBoundedPng(view, cap);
     require(scaled.ok() && scaled.state == PngFitState::encoded_scaled && scaled.png.size() <= cap &&
-                scaled.width >= w * 65 / 100 && scaled.height >= h * 65 / 100,
+                scaled.width >= w * 70 / 100 && scaled.height >= h * 70 / 100,
             "grainy UI frame just over the cap must scale but keep most of its detail");
   }
 

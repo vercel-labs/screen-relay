@@ -16,6 +16,7 @@
 #include <vector>
 namespace relay {
 namespace {
+constexpr int max_damage_rects = 64;
 void require(bool ok, const char* message) { if (!ok) throw std::runtime_error(message); }
 std::atomic<Display*> probe_display{nullptr};
 std::atomic<bool> probe_error{false};
@@ -204,7 +205,7 @@ class X11CaptureSource final : public CaptureSource {
     rects.clear(); rects_valid = false;
     int count = 0;
     std::unique_ptr<XRectangle, decltype(&XFree)> fetched(XFixesFetchRegion(display, parts, &count), &XFree);
-    if (fetched && count > 0) {
+    if (fetched && count > 0 && count <= max_damage_rects) {
       for (int i = 0; i < count; ++i)
         rects.push_back({fetched.get()[i].x, fetched.get()[i].y, fetched.get()[i].width, fetched.get()[i].height});
       rects_valid = true;

@@ -2,6 +2,7 @@
 #include "cpu-budget.hpp"
 #include "flow.hpp"
 #include "surface-budget.hpp"
+#include "x264-vbv.hpp"
 #include <x264.h>
 #include <algorithm>
 #include <chrono>
@@ -108,23 +109,20 @@ class X264Encoder final : public VideoEncoder {
     }
     last_pts_us_ = req.pts_us;
 
-    const int want_max_kbit = scaledVbvMaxKbit(rate, fps, ema_dt_us_);
-    const int want_buf_kbit = vbvBufferKbit(rate, fps, config_.width, config_.height, wide_vbv);
-    const bool max_changed = std::abs(want_max_kbit - vbv_max_kbit_) * 10 > std::max(1, vbv_max_kbit_);
-    if (rate != bitrate_ || wide_vbv != wide_vbv_ || want_buf_kbit != vbv_buf_kbit_ || max_changed) {
+    const X264VbvLimits wanted{scaledVbvMaxKbit(rate, fps, ema_dt_us_),
+                               vbvBufferKbit(rate, fps, config_.width, config_.height, wide_vbv), wide_vbv};
+    if (vbv_.needsReconfigure(wanted)) {
       x264_param_t params;
       x264_encoder_parameters(codec_, &params);
-      params.rc.i_vbv_max_bitrate = want_max_kbit;
-      params.rc.i_vbv_buffer_size = want_buf_kbit;
+      params.rc.i_vbv_max_bitrate = wanted.max_kbit;
+      params.rc.i_vbv_buffer_size = wanted.buf_kbit;
       if (x264_encoder_reconfig(codec_, &params) != 0) {
         error = "x264 reconfiguration failed";
         return false;
       }
-      bitrate_ = rate;
-      wide_vbv_ = wide_vbv;
-      vbv_max_kbit_ = want_max_kbit;
-      vbv_buf_kbit_ = want_buf_kbit;
+      vbv_ = wanted;
     }
+    if (req.bitrate_bps) bitrate_ = rate;
     frame_.i_pts = req.pts_us;
     frame_.i_type = req.force_idr ? X264_TYPE_IDR : X264_TYPE_AUTO;
     frame_.prop.mb_info = nullptr;
@@ -203,10 +201,10 @@ class X264Encoder final : public VideoEncoder {
     const unsigned safe_fps = std::max(1u, config_.fps);
     ema_dt_us_ = 1000000.0 / double(std::min(safe_fps, 60u));
     last_pts_us_ = -1;
-    vbv_max_kbit_ = scaledVbvMaxKbit(config_.bitrate_bps, safe_fps, ema_dt_us_);
-    vbv_buf_kbit_ = vbvBufferKbit(config_.bitrate_bps, safe_fps, config_.width, config_.height, true);
-    params.rc.i_vbv_max_bitrate = vbv_max_kbit_;
-    params.rc.i_vbv_buffer_size = vbv_buf_kbit_;
+    vbv_ = X264VbvLimits{scaledVbvMaxKbit(config_.bitrate_bps, safe_fps, ema_dt_us_),
+                         vbvBufferKbit(config_.bitrate_bps, safe_fps, config_.width, config_.height, true), true};
+    params.rc.i_vbv_max_bitrate = vbv_.max_kbit;
+    params.rc.i_vbv_buffer_size = vbv_.buf_kbit;
     params.analyse.b_mb_info = 1;
     params.analyse.b_mb_info_update = 0;
     params.b_annexb = 1;
@@ -222,7 +220,6 @@ class X264Encoder final : public VideoEncoder {
       return false;
     }
     bitrate_ = config_.bitrate_bps;
-    wide_vbv_ = true;
     return true;
   }
 
@@ -233,9 +230,7 @@ class X264Encoder final : public VideoEncoder {
   x264_picture_t frame_{};
   bool frame_allocated_ = false;
   uint64_t bitrate_;
-  bool wide_vbv_ = true;
-  int vbv_max_kbit_ = 0;
-  int vbv_buf_kbit_ = 0;
+  X264VbvLimits vbv_;
   int64_t last_pts_us_ = -1;
   double ema_dt_us_ = 1000000.0 / 60.0;
   std::deque<EncodeResult> ready_;

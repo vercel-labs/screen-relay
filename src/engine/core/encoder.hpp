@@ -148,12 +148,14 @@ class EncoderController {
   /** Handles a submit() failure through the same state machine as a failed EncodeResult. */
   EncoderDecision onSubmitFailure(const std::string& error, bool forced_idr);
 
-  /** Resets encoder state after a non-encoder capture error. */
-  void resetForCaptureError();
+  /** Resets encoder state after a non-encoder capture error; records why a failed reset ended the encoder. */
+  void resetForCaptureError(std::string& error);
 
   /** Clears process-wide hardware cooldowns; intended for tests. */
   static void clearCooldowns();
 
+  /** True while an encoder instance is open; false once a fatal failure leaves none. */
+  bool hasActive() const { return encoder_ != nullptr; }
   VideoEncoder& active() { return *encoder_; }
   const VideoEncoder& active() const { return *encoder_; }
   EncoderState state() const { return state_; }
@@ -168,6 +170,8 @@ class EncoderController {
  private:
   bool probeEncoder(VideoEncoder& encoder, std::string& reason);
   bool switchToSoftware(std::string& error);
+  /** Ends in the failed state with no encoder attached and returns the fatal decision. */
+  EncoderDecision failWith(std::string message);
   EncoderDecision fallBackFromHardware(const std::string& reason, EncoderAction on_success);
   EncoderDecision handleHardwareFailure(const std::string& reason);
   EncoderDecision publishHardwareFrame(uint64_t encode_ns);
