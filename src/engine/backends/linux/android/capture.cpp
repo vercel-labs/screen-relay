@@ -2,6 +2,7 @@
 #define _GNU_SOURCE
 #endif
 #include "backends/linux/android/android.hpp"
+#include "backends/linux/android/damage.hpp"
 #include "core/wait.hpp"
 #include <cerrno>
 #include <fcntl.h>
@@ -255,6 +256,7 @@ class AndroidCaptureSource final : public CaptureSource {
     std::lock_guard<std::mutex> lock(mtx_);
     cur_buf_.reset();
     cache_.clear();
+    damage_tracker_.reset();
     if (tfd_ >= 0) ::close(tfd_);
   }
 
@@ -308,8 +310,22 @@ class AndroidCaptureSource final : public CaptureSource {
       }
     }
     frame_dirty_ = false;
-    std::memcpy(front_buf_.data(), ready_buf_.data(), front_buf_.size());
+    has_pending_rects_ = damage_tracker_.diffAndCopy(front_buf_, ready_buf_, width_, height_, pending_rects_);
     return FrameView{front_buf_.data(), width_ * 4, width_, height_, PixelFormat::BGRA};
+  }
+
+  bool changedRects(std::vector<DamageRect>& out) override {
+    std::lock_guard<std::mutex> lock(mtx_);
+    if (!has_pending_rects_) return false;
+    has_pending_rects_ = false;
+    out = std::move(pending_rects_);
+    pending_rects_.clear();
+    return true;
+  }
+
+  void enableDamageTelemetry() override {
+    std::lock_guard<std::mutex> lock(mtx_);
+    damage_tracker_.enableTelemetry();
   }
 
  private:
@@ -318,6 +334,7 @@ class AndroidCaptureSource final : public CaptureSource {
     if (cur_buf_ == buf) {
       cur_buf_.reset();
       pending_settle_ = false;
+      damage_tracker_.reset();
     }
     for (auto it = cache_.begin(); it != cache_.end(); ++it) {
       if (it->second == buf) {
@@ -500,6 +517,7 @@ class AndroidCaptureSource final : public CaptureSource {
                 if (cache_.size() >= 6) {
                   cache_.clear();
                   cur_buf_.reset();
+                  damage_tracker_.reset();
                 }
                 if (sealed) {
                   void* mapped = ::mmap(nullptr, raw_sz, PROT_READ, MAP_SHARED, fd, 0);
@@ -586,6 +604,9 @@ class AndroidCaptureSource final : public CaptureSource {
   std::vector<uint8_t> settle_scratch_;
   std::vector<uint8_t> settle_rgba_scratch_;
   std::vector<uint8_t> settle_row_scratch_;
+  AndroidDamageTracker damage_tracker_;
+  std::vector<DamageRect> pending_rects_;
+  bool has_pending_rects_ = false;
   std::thread worker_;
 };
 
