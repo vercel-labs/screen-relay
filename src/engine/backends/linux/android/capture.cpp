@@ -12,6 +12,7 @@
 #include <sys/timerfd.h>
 #include <sys/un.h>
 #include <unistd.h>
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -270,10 +271,32 @@ class AndroidCaptureSource final : public CaptureSource {
       frame_dirty_ = false;
       return true;
     }
-    if (pending_settle_ && cur_buf_ && (!has_frame_ || nowMs() - last_present_ms_ >= 35)) {
+    if (pending_settle_ && cur_buf_ && (cur_seq_ > observed_seq_ || settle_retry_) &&
+        (!has_frame_ || nowMs() - last_present_ms_ >= 35)) {
+      settle_retry_ = false;
       return true;
     }
     return false;
+  }
+
+  DamageReport consumeDamage() override {
+    std::lock_guard<std::mutex> lock(mtx_);
+    uint64_t seq = published_seq_;
+    if (pending_settle_ && cur_buf_ && (!has_frame_ || nowMs() - last_present_ms_ >= 35)) {
+      seq = std::max(seq, cur_seq_);
+    }
+    frame_dirty_ = false;
+    if (seq > observed_seq_) {
+      observed_seq_ = seq;
+      return {DamageKind::full, {}};
+    }
+    return {DamageKind::none, {}};
+  }
+  DamageReport captureDamage() override {
+    std::lock_guard<std::mutex> lock(mtx_);
+    if (!last_capture_damaged_) return {DamageKind::none, {}};
+    last_capture_damaged_ = false;
+    return {DamageKind::full, {}};
   }
 
   FrameView capture() override {
@@ -304,9 +327,14 @@ class AndroidCaptureSource final : public CaptureSource {
           if (cur_seq_ == settle_seq) {
             pending_settle_ = false;
           }
+          settle_retry_ = false;
+        } else {
+          settle_retry_ = true;
         }
       }
     }
+    last_capture_damaged_ = published_seq_ > observed_seq_;
+    observed_seq_ = std::max(observed_seq_, published_seq_);
     frame_dirty_ = false;
     std::memcpy(front_buf_.data(), ready_buf_.data(), front_buf_.size());
     return FrameView{front_buf_.data(), width_ * 4, width_, height_, PixelFormat::BGRA};
@@ -517,6 +545,7 @@ class AndroidCaptureSource final : public CaptureSource {
               }
               if (buf) {
                 const uint64_t seq = ++present_seq_;
+                settle_retry_ = false;
                 if (cur_buf_ && cur_buf_ != buf) {
                   to_copy = cur_buf_;
                   copy_present_ms = last_present_ms_;
@@ -576,11 +605,14 @@ class AndroidCaptureSource final : public CaptureSource {
   uint64_t present_seq_ = 0;
   uint64_t cur_seq_ = 0;
   uint64_t published_seq_ = 0;
+  uint64_t observed_seq_ = 0;
   uint64_t last_present_ms_ = 0;
   bool pending_settle_ = false;
   bool has_frame_ = false;
   bool initial_wait_done_ = false;
   bool frame_dirty_ = false;
+  bool last_capture_damaged_ = false;
+  bool settle_retry_ = false;
   std::vector<uint8_t> ready_buf_;
   std::vector<uint8_t> front_buf_;
   std::vector<uint8_t> settle_scratch_;
