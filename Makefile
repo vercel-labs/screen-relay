@@ -224,7 +224,7 @@ build/image-scale-test: tests/unit/image-scale-test.cpp src/engine/core/image-sc
 test-image-scale: build/image-scale-test
 	./build/image-scale-test
 
-build/screenshot-query-test: tests/unit/screenshot-query-test.cpp src/engine/core/screenshot-query.hpp src/engine/core/image-crop.hpp
+build/screenshot-query-test: tests/unit/screenshot-query-test.cpp src/engine/core/screenshot-query.hpp src/engine/core/image-crop.hpp src/engine/core/jpeg-encode.hpp src/engine/core/image-scale.hpp
 	mkdir -p build
 	$(CXX) -Isrc/engine $(CXXFLAGS) tests/unit/screenshot-query-test.cpp -o $@
 
