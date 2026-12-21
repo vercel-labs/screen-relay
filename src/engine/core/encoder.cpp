@@ -273,6 +273,12 @@ EncoderDecision EncoderController::publishHardwareFrame(uint64_t encode_ns) {
   return {EncoderAction::publish, false, {}};
 }
 
+EncoderDecision EncoderController::failWith(std::string message) {
+  state_ = EncoderState::failed;
+  encoder_.reset();
+  return {EncoderAction::fatal, false, std::move(message)};
+}
+
 EncoderDecision EncoderController::evaluate(const EncodeResult& result, bool forced_idr) {
   switch (state_) {
     case EncoderState::hardware_active: {
@@ -308,13 +314,11 @@ EncoderDecision EncoderController::evaluate(const EncodeResult& result, bool for
                            !hasNalUnit(result.annex_b, 7) || !hasNalUnit(result.annex_b, 8))) {
           ++consecutive_sw_failures_;
           if (consecutive_sw_failures_ >= max_software_failures) {
-            state_ = EncoderState::failed;
-            return {EncoderAction::fatal, false, "software encoder omitted IDR/SPS/PPS"};
+            return failWith("software encoder omitted IDR/SPS/PPS");
           }
           std::string err;
           if (!encoder_->reset(err)) {
-            state_ = EncoderState::failed;
-            return {EncoderAction::fatal, false, err.empty() ? "software encoder reset failed" : err};
+            return failWith(err.empty() ? "software encoder reset failed" : err);
           }
           return {EncoderAction::recover_idr, false, "software encoder omitted IDR/SPS/PPS"};
         }
@@ -332,13 +336,11 @@ EncoderDecision EncoderController::evaluate(const EncodeResult& result, bool for
       ++consecutive_sw_failures_;
       const std::string reason = result.error.empty() ? "software encode failed" : result.error;
       if (consecutive_sw_failures_ >= max_software_failures) {
-        state_ = EncoderState::failed;
-        return {EncoderAction::fatal, false, reason};
+        return failWith(reason);
       }
       std::string err;
       if (!encoder_->reset(err)) {
-        state_ = EncoderState::failed;
-        return {EncoderAction::fatal, false, err.empty() ? "software encoder reset failed" : err};
+        return failWith(err.empty() ? "software encoder reset failed" : err);
       }
       return {EncoderAction::recover_idr, false, reason};
     }
@@ -346,11 +348,9 @@ EncoderDecision EncoderController::evaluate(const EncodeResult& result, bool for
     case EncoderState::probing:
     case EncoderState::hardware_degraded:
     case EncoderState::failed:
-      state_ = EncoderState::failed;
-      return {EncoderAction::fatal, false, result.error.empty() ? "encoder not active" : result.error};
+      return failWith(result.error.empty() ? "encoder not active" : result.error);
   }
-  state_ = EncoderState::failed;
-  return {EncoderAction::fatal, false, "invalid encoder state"};
+  return failWith("invalid encoder state");
 }
 
 EncoderDecision EncoderController::onSubmitFailure(const std::string& error, bool forced_idr) {
@@ -360,11 +360,13 @@ EncoderDecision EncoderController::onSubmitFailure(const std::string& error, boo
   return evaluate(failed, forced_idr);
 }
 
-void EncoderController::resetForCaptureError() {
+void EncoderController::resetForCaptureError(std::string& error) {
   if (!encoder_) return;
   std::string err;
   if (state_ == EncoderState::software_active && !encoder_->reset(err)) {
     state_ = EncoderState::failed;
+    error = err.empty() ? "software encoder reset failed" : err;
+    encoder_.reset();
   }
 }
 

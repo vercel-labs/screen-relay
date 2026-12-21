@@ -25,7 +25,8 @@ BACKEND_PKGS_windows = $(if $(AUDIO_ENABLED),libswresample libavutil)
 BACKEND_LIBS_windows = -ld3d11 -ldxgi -lbcrypt $(if $(AUDIO_ENABLED),-lole32 -lmmdevapi -lavrt)
 BACKEND_FLAGS_windows = -DNOMINMAX -D_WIN32_WINNT=0x0A00
 BACKEND_DIR_macos = macos
-BACKEND_FLAGS_macos = -mmacosx-version-min=12.3 -Werror=unguarded-availability-new
+MACOS_MIN_FLAG = -mmacosx-version-min=12.3
+BACKEND_FLAGS_macos = $(MACOS_MIN_FLAG) -Werror=unguarded-availability-new
 BACKEND_LIBS_macos = -framework ScreenCaptureKit -framework VideoToolbox -framework CoreMedia -framework CoreVideo -framework CoreGraphics -framework ApplicationServices -framework AppKit -framework Foundation -framework AVFoundation -framework IOKit
 ifneq ($(filter-out $(AVAILABLE_BACKENDS),$(BACKENDS)),)
 $(error Unknown BACKENDS '$(filter-out $(AVAILABLE_BACKENDS),$(BACKENDS))'; available: $(AVAILABLE_BACKENDS))
@@ -51,6 +52,7 @@ CPPFLAGS += -Isrc/engine $(BACKEND_CPPFLAGS) $(CODEC_CPPFLAGS) $(shell pkg-confi
 CXXFLAGS ?= -O2
 CXXFLAGS += -std=c++17 -Wall -Wextra -Wpedantic -pthread
 BACKEND_LIBS = $(foreach backend,$(BACKENDS),$(BACKEND_LIBS_$(backend)))
+PLATFORM_LDFLAGS = $(if $(HAS_MACOS),$(MACOS_MIN_FLAG))
 LDLIBS += $(shell pkg-config --libs $(PKGS)) $(BACKEND_LIBS) -pthread
 ifeq ($(RTC),1)
 RTC_PKGS := $(shell pkg-config --exists libdatachannel && echo libdatachannel)
@@ -59,18 +61,35 @@ RTC_LDLIBS = $(if $(RTC_PKGS),$(shell pkg-config --libs $(RTC_PKGS)),$(if $(wild
 endif
 CPPFLAGS += $(RTC_CPPFLAGS)
 LDLIBS += $(RTC_LDLIBS)
+CODEC_LDLIBS = $(shell pkg-config --libs $(CODEC_PKGS))
 
 CORE_SRCS = $(wildcard src/engine/core/*.cpp)
 ENCODER_PLATFORM_SRCS = $(if $(HAS_MACOS),src/engine/backends/macos/vt_encoder.mm)
 ENCODER_PLATFORM_FLAGS = $(if $(HAS_MACOS),$(BACKEND_FLAGS_macos) -fobjc-arc) $(if $(filter windows,$(BACKENDS)),$(BACKEND_FLAGS_windows))
 ENCODER_PLATFORM_LIBS = $(if $(HAS_MACOS),-framework VideoToolbox -framework CoreMedia -framework CoreVideo -framework CoreFoundation)
 BACKEND_SRCS = $(filter-out $(if $(AUDIO_ENABLED),,$(AUDIO_SRCS)),$(foreach dir,$(BACKEND_DIRS),$(wildcard src/engine/backends/$(dir)/*.cpp src/engine/backends/$(dir)/*.mm)) $(if $(filter x11 wayland,$(BACKENDS)),src/engine/backends/linux/audio.cpp))
-BACKEND_OBJCXXFLAGS = $(if $(filter %.mm,$(BACKEND_SRCS)),-fobjc-arc)
 ENGINE_SRCS = $(CORE_SRCS) $(wildcard src/engine/server/*.cpp) $(BACKEND_SRCS)
-HEADERS = $(wildcard src/engine/*/*.hpp src/engine/backends/linux/*.hpp) $(foreach dir,$(BACKEND_DIRS),$(wildcard src/engine/backends/$(dir)/*.hpp))
+
+OBJDIR = build/obj
+TEST_OBJDIR = build/test-obj
+CORE_OBJS = $(patsubst %.cpp,$(OBJDIR)/%.o,$(CORE_SRCS))
+BACKEND_OBJS = $(patsubst %.cpp,$(OBJDIR)/%.o,$(patsubst %.mm,$(OBJDIR)/%.o,$(BACKEND_SRCS)))
+ENCODER_PLATFORM_OBJS = $(patsubst %.mm,$(OBJDIR)/%.o,$(ENCODER_PLATFORM_SRCS))
+ENGINE_OBJS = $(patsubst %.cpp,$(OBJDIR)/%.o,$(patsubst %.mm,$(OBJDIR)/%.o,$(ENGINE_SRCS)))
+AUDIO_TEST_SRCS = $(if $(AUDIO_ENABLED),src/engine/backends/windows/mix-converter.cpp)
+AUDIO_TEST_OBJS = $(patsubst %.cpp,$(TEST_OBJDIR)/%.o,$(AUDIO_TEST_SRCS))
+AUDIO_TEST_PKGS = $(if $(AUDIO_ENABLED),libswresample)
+BACKEND_TEST_PKGS = $(CODEC_PKGS) libavcodec libavutil libswscale $(AUDIO_TEST_PKGS)
+BACKEND_TEST_CFLAGS = $(shell pkg-config --cflags $(BACKEND_TEST_PKGS))
+BACKEND_TEST_LIBS = $(shell pkg-config --libs $(BACKEND_TEST_PKGS))
+SERVER_TEST_SRCS = src/engine/server/clipboard.cpp src/engine/server/config.cpp src/engine/server/metrics.cpp src/engine/server/rtc.cpp src/engine/server/wire.cpp src/engine/server/backend.cpp
+SERVER_TEST_OBJS = $(patsubst %.cpp,$(OBJDIR)/%.o,$(SERVER_TEST_SRCS))
+TEST_SRCS = tests/unit/encoder-state-test.cpp tests/unit/stream-hub-test.cpp tests/unit/audio-hub-test.cpp tests/unit/backend-source-test.cpp tests/unit/server-test.cpp
+TEST_OBJS = $(patsubst tests/%.cpp,$(TEST_OBJDIR)/%.o,$(TEST_SRCS))
+OBJECT_DEPS = $(sort $(ENGINE_OBJS) $(AUDIO_TEST_OBJS) $(TEST_OBJS))
 
 WAYLAND_PROTOCOLS = wlr-data-control-unstable-v1 wlr-screencopy-unstable-v1 wlr-virtual-pointer-unstable-v1 virtual-keyboard-unstable-v1
-.PHONY: all deps install test test-color test-flow test-capture-bucket test-cpu-budget test-capture-errors test-capture-telemetry test-recovery-policy test-surface-budget test-image-crop test-screenshot-query test-clip-id test-clip-request test-virtual-display-spec test-png-fit test-jpeg-encode test-input test-encoder-state test-stream-hub test-damage-stream test-audio-hub test-backend test-server test-keymap test-android test-macos-keys clean FORCE
+.PHONY: all deps install test test-color test-flow test-capture-bucket test-cpu-budget test-capture-errors test-capture-telemetry test-recovery-policy test-surface-budget test-image-crop test-image-scale test-screenshot-query test-clip-id test-clip-request test-virtual-display-spec test-png-fit test-jpeg-encode test-input test-encoder-state test-stream-hub test-damage-stream test-audio-hub test-backend test-server test-keymap test-android test-macos-keys clean FORCE
 all: relay-engine
 
 ifeq ($(HAS_WAYLAND),wayland)
@@ -88,10 +107,10 @@ $(WAYLAND_PROTOCOL_SOURCES): build/protocols/%-protocol.c: src/engine/backends/l
 	mkdir -p $(@D)
 	$(WAYLAND_SCANNER) private-code $< $@
 
-$(WAYLAND_PROTOCOL_OBJECTS): build/protocols/%-protocol.o: build/protocols/%-protocol.c build/protocols/%-client-protocol.h
+$(WAYLAND_PROTOCOL_OBJECTS): build/protocols/%-protocol.o: build/protocols/%-protocol.c build/protocols/%-client-protocol.h build/options
 	$(CC) $(CPPFLAGS) $(CFLAGS) -c $< -o $@
 
-$(ENGINE_SRCS): $(WAYLAND_PROTOCOL_HEADERS)
+$(OBJECT_DEPS): $(WAYLAND_PROTOCOL_HEADERS)
 endif
 
 deps:
@@ -107,16 +126,33 @@ install: relay-engine
 	install -m 0644 dist/viewer/index.html dist/viewer/viewer.js "$(DESTDIR)$(PREFIX)/lib/relay/viewer/"
 	ln -sfn ../lib/relay/relay-engine "$(DESTDIR)$(PREFIX)/bin/relay-engine"
 
-BUILD_OPTIONS = $(strip $(BACKENDS)) HWENC=$(if $(filter 1,$(HWENC)),1,0) RTC=$(if $(filter 1,$(RTC)),1,0) AUDIO=$(if $(AUDIO_ENABLED),1,0)
-
+build/options: export BUILD_OPTIONS = $(CC) $(CFLAGS) $(CXX) $(CPPFLAGS) $(CXXFLAGS)
 build/options: FORCE
 	mkdir -p build
-	@printf '%s\n' '$(BUILD_OPTIONS)' | cmp -s - $@ || printf '%s\n' '$(BUILD_OPTIONS)' > $@
+	@printf '%s\n' "$$BUILD_OPTIONS" | cmp -s - $@ || printf '%s\n' "$$BUILD_OPTIONS" > $@
 
 FORCE:
 
-relay-engine: $(ENGINE_SRCS) $(HEADERS) $(WAYLAND_PROTOCOL_OBJECTS) build/options
-	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(BACKEND_OBJCXXFLAGS) $(ENGINE_SRCS) $(WAYLAND_PROTOCOL_OBJECTS) -o $@ $(LDLIBS)
+$(OBJDIR)/%.o: %.cpp build/options
+	@mkdir -p $(dir $@)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -MMD -MP -c $< -o $@
+
+$(OBJDIR)/%.o: %.mm build/options
+	@mkdir -p $(dir $@)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(ENCODER_PLATFORM_FLAGS) -MMD -MP -c $< -o $@
+
+$(TEST_OBJDIR)/%.o: tests/%.cpp build/options
+	@mkdir -p $(dir $@)
+	$(CXX) $(CPPFLAGS) -Itests/unit $(TEST_CPPFLAGS) $(CXXFLAGS) -MMD -MP -c $< -o $@
+
+$(TEST_OBJDIR)/unit/backend-source-test.o: TEST_CPPFLAGS = $(BACKEND_TEST_CFLAGS)
+
+$(TEST_OBJDIR)/src/engine/backends/windows/mix-converter.o: src/engine/backends/windows/mix-converter.cpp build/options
+	@mkdir -p $(dir $@)
+	$(CXX) $(CPPFLAGS) $(BACKEND_TEST_CFLAGS) $(CXXFLAGS) -MMD -MP -c $< -o $@
+
+relay-engine: $(ENGINE_OBJS) $(WAYLAND_PROTOCOL_OBJECTS) build/options
+	$(CXX) $(CXXFLAGS) $(PLATFORM_LDFLAGS) $(ENGINE_OBJS) $(WAYLAND_PROTOCOL_OBJECTS) -o $@ $(LDLIBS)
 
 build/color-test: tests/unit/color-test.cpp src/engine/core/color.cpp src/engine/core/color.hpp
 	mkdir -p build
@@ -181,6 +217,13 @@ build/image-crop-test: tests/unit/image-crop-test.cpp src/engine/core/image-crop
 test-image-crop: build/image-crop-test
 	./build/image-crop-test
 
+build/image-scale-test: tests/unit/image-scale-test.cpp src/engine/core/image-scale.hpp src/engine/core/capture-source.hpp
+	mkdir -p build
+	$(CXX) -Isrc/engine $(CXXFLAGS) tests/unit/image-scale-test.cpp -o $@
+
+test-image-scale: build/image-scale-test
+	./build/image-scale-test
+
 build/screenshot-query-test: tests/unit/screenshot-query-test.cpp src/engine/core/screenshot-query.hpp src/engine/core/image-crop.hpp src/engine/core/jpeg-encode.hpp src/engine/core/image-scale.hpp
 	mkdir -p build
 	$(CXX) -Isrc/engine $(CXXFLAGS) tests/unit/screenshot-query-test.cpp -o $@
@@ -230,16 +273,14 @@ build/input-test: tests/unit/input-test.cpp src/engine/core/input.cpp src/engine
 test-input: build/input-test
 	./build/input-test
 
-build/encoder-state-test: tests/unit/encoder-state-test.cpp $(CORE_SRCS) $(ENCODER_PLATFORM_SRCS) $(wildcard src/engine/core/*.hpp) build/options
-	mkdir -p build
-	$(CXX) -Isrc/engine $(CODEC_CPPFLAGS) $(ENCODER_PLATFORM_FLAGS) $(CXXFLAGS) tests/unit/encoder-state-test.cpp $(CORE_SRCS) $(ENCODER_PLATFORM_SRCS) -o $@ $(shell pkg-config --cflags --libs $(CODEC_PKGS)) $(ENCODER_PLATFORM_LIBS)
+build/encoder-state-test: $(TEST_OBJDIR)/unit/encoder-state-test.o $(CORE_OBJS) $(ENCODER_PLATFORM_OBJS)
+	$(CXX) $(CXXFLAGS) $(PLATFORM_LDFLAGS) $^ -o $@ $(CODEC_LDLIBS) $(ENCODER_PLATFORM_LIBS)
 
 test-encoder-state: build/encoder-state-test
 	./build/encoder-state-test
 
-build/stream-hub-test: tests/unit/stream-hub-test.cpp src/engine/server/stream-hub.cpp src/engine/server/stream-hub.hpp $(CORE_SRCS) $(ENCODER_PLATFORM_SRCS) $(wildcard src/engine/core/*.hpp) tests/unit/hub-fixtures.hpp build/options
-	mkdir -p build
-	$(CXX) -Isrc/engine -Itests/unit $(CODEC_CPPFLAGS) $(ENCODER_PLATFORM_FLAGS) $(CXXFLAGS) tests/unit/stream-hub-test.cpp src/engine/server/stream-hub.cpp $(CORE_SRCS) $(ENCODER_PLATFORM_SRCS) -o $@ $(shell pkg-config --cflags --libs $(CODEC_PKGS)) $(ENCODER_PLATFORM_LIBS)
+build/stream-hub-test: $(TEST_OBJDIR)/unit/stream-hub-test.o $(OBJDIR)/src/engine/server/stream-hub.o $(CORE_OBJS) $(ENCODER_PLATFORM_OBJS)
+	$(CXX) $(CXXFLAGS) $(PLATFORM_LDFLAGS) $^ -o $@ $(CODEC_LDLIBS) $(ENCODER_PLATFORM_LIBS)
 
 test-stream-hub: build/stream-hub-test
 	./build/stream-hub-test
@@ -251,34 +292,25 @@ build/damage-stream-test: tests/unit/damage-stream-test.cpp src/engine/server/da
 test-damage-stream: build/damage-stream-test
 	./build/damage-stream-test
 
-build/audio-hub-test: tests/unit/audio-hub-test.cpp src/engine/server/stream-hub.cpp src/engine/server/stream-hub.hpp $(CORE_SRCS) $(ENCODER_PLATFORM_SRCS) $(wildcard src/engine/core/*.hpp) tests/unit/hub-fixtures.hpp build/options
-	mkdir -p build
-	$(CXX) -Isrc/engine -Itests/unit $(CODEC_CPPFLAGS) $(ENCODER_PLATFORM_FLAGS) $(CXXFLAGS) tests/unit/audio-hub-test.cpp src/engine/server/stream-hub.cpp $(CORE_SRCS) $(ENCODER_PLATFORM_SRCS) -o $@ $(shell pkg-config --cflags --libs $(CODEC_PKGS)) $(ENCODER_PLATFORM_LIBS)
+build/audio-hub-test: $(TEST_OBJDIR)/unit/audio-hub-test.o $(OBJDIR)/src/engine/server/stream-hub.o $(CORE_OBJS) $(ENCODER_PLATFORM_OBJS)
+	$(CXX) $(CXXFLAGS) $(PLATFORM_LDFLAGS) $^ -o $@ $(CODEC_LDLIBS) $(ENCODER_PLATFORM_LIBS)
 
 test-audio-hub: build/audio-hub-test
 	./build/audio-hub-test
 
-AUDIO_TEST_SRCS = $(if $(AUDIO_ENABLED),src/engine/backends/windows/mix-converter.cpp)
-AUDIO_TEST_HEADERS = src/engine/backends/linux/audio.hpp src/engine/backends/macos/audio-sink.hpp $(AUDIO_TEST_SRCS:.cpp=.hpp)
-AUDIO_TEST_PKGS = $(if $(AUDIO_ENABLED),libswresample)
-
-build/backend-source-test: tests/unit/backend-source-test.cpp $(CORE_SRCS) $(ENCODER_PLATFORM_SRCS) $(AUDIO_TEST_SRCS) $(AUDIO_TEST_HEADERS) $(wildcard src/engine/core/*.hpp) build/options
-	mkdir -p build
-	$(CXX) -Isrc/engine $(CODEC_CPPFLAGS) $(ENCODER_PLATFORM_FLAGS) $(CXXFLAGS) tests/unit/backend-source-test.cpp $(CORE_SRCS) $(ENCODER_PLATFORM_SRCS) $(AUDIO_TEST_SRCS) -o $@ $(shell pkg-config --cflags --libs $(CODEC_PKGS) libavcodec libavutil libswscale $(AUDIO_TEST_PKGS)) $(ENCODER_PLATFORM_LIBS)
+build/backend-source-test: $(TEST_OBJDIR)/unit/backend-source-test.o $(CORE_OBJS) $(ENCODER_PLATFORM_OBJS) $(AUDIO_TEST_OBJS)
+	$(CXX) $(CXXFLAGS) $(PLATFORM_LDFLAGS) $^ -o $@ $(BACKEND_TEST_LIBS) $(ENCODER_PLATFORM_LIBS)
 
 test-backend: build/backend-source-test
 	./build/backend-source-test
-
-SERVER_TEST_SRCS = src/engine/server/clipboard.cpp src/engine/server/config.cpp src/engine/server/metrics.cpp src/engine/server/rtc.cpp src/engine/server/wire.cpp src/engine/server/backend.cpp src/engine/core/input.cpp src/engine/core/wait.cpp $(filter-out src/engine/backends/macos/vt_encoder.mm,$(BACKEND_SRCS))
 
 build/test-viewer/viewer.js:
 	mkdir -p build/test-viewer
 	: > build/test-viewer/index.html
 	: > build/test-viewer/viewer.js
 
-build/server-test: tests/unit/server-test.cpp $(SERVER_TEST_SRCS) $(HEADERS) $(WAYLAND_PROTOCOL_HEADERS) $(WAYLAND_PROTOCOL_OBJECTS) build/test-viewer/viewer.js build/options
-	mkdir -p build
-	$(CXX) -Isrc/engine $(BACKEND_CPPFLAGS) $(if $(HAS_WAYLAND),-Ibuild/protocols) $(RTC_CPPFLAGS) $(shell pkg-config --cflags $(BACKEND_PKGS) $(PLATFORM_PKGS) libwebsockets) $(CXXFLAGS) $(BACKEND_OBJCXXFLAGS) tests/unit/server-test.cpp $(SERVER_TEST_SRCS) $(WAYLAND_PROTOCOL_OBJECTS) -o $@ $(shell pkg-config --libs $(BACKEND_PKGS) $(PLATFORM_PKGS) libwebsockets) $(BACKEND_LIBS) $(RTC_LDLIBS)
+build/server-test: $(TEST_OBJDIR)/unit/server-test.o $(SERVER_TEST_OBJS) $(CORE_OBJS) $(BACKEND_OBJS) $(WAYLAND_PROTOCOL_OBJECTS) build/test-viewer/viewer.js
+	$(CXX) $(CXXFLAGS) $(PLATFORM_LDFLAGS) $(filter %.o,$^) -o $@ $(shell pkg-config --libs $(BACKEND_PKGS) $(PLATFORM_PKGS) libwebsockets) $(BACKEND_LIBS) $(RTC_LDLIBS) $(CODEC_LDLIBS) $(ENCODER_PLATFORM_LIBS)
 
 test-server: build/server-test
 	./build/server-test
@@ -304,7 +336,9 @@ build/macos-keys-test: tests/unit/macos-keys-test.cpp src/engine/backends/macos/
 test-macos-keys: build/macos-keys-test
 	./build/macos-keys-test
 
-test: test-color test-flow test-capture-bucket test-cpu-budget test-capture-errors test-capture-telemetry test-recovery-policy test-surface-budget test-image-crop test-screenshot-query test-clip-id test-clip-request test-virtual-display-spec test-png-fit test-jpeg-encode test-input test-encoder-state test-stream-hub test-damage-stream test-audio-hub test-backend test-server $(if $(HAS_WAYLAND),test-keymap) $(if $(HAS_ANDROID),test-android) $(if $(filter macos,$(BACKENDS)),test-macos-keys)
+test: test-color test-flow test-capture-bucket test-cpu-budget test-capture-errors test-capture-telemetry test-recovery-policy test-surface-budget test-image-crop test-image-scale test-screenshot-query test-clip-id test-clip-request test-virtual-display-spec test-png-fit test-jpeg-encode test-input test-encoder-state test-stream-hub test-damage-stream test-audio-hub test-backend test-server $(if $(HAS_WAYLAND),test-keymap) $(if $(HAS_ANDROID),test-android) $(if $(filter macos,$(BACKENDS)),test-macos-keys)
 
 clean:
 	rm -rf build relay-engine
+
+-include $(OBJECT_DEPS:.o=.d)

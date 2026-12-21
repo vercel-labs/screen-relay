@@ -79,7 +79,7 @@ struct Resources {
     int dst_w = 0, dst_h = 0;
     if (scaledScreenshotSize(view.width, view.height, request.options.max_width, dst_w, dst_h)) {
       scaled.resize(size_t(dst_w) * size_t(dst_h) * 4u);
-      scaleRgbaFrame(view.data, view.stride, view.width, view.height, scaled.data(), dst_w * 4, dst_w, dst_h);
+      scaleWeightedRgbaFrame(view.data, view.stride, view.width, view.height, scaled.data(), dst_w * 4, dst_w, dst_h);
       view = FrameView{scaled.data(), dst_w * 4, dst_w, dst_h, view.format};
     }
     if (request.options.format == ScreenshotFormat::jpeg) {

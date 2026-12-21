@@ -24,12 +24,6 @@ enum class ViewerState : uint8_t { disconnected, awaiting_idr, streaming, suspen
 /** Explicit lifecycle of the engine virtual microphone. */
 enum class MicState : uint8_t { unavailable, idle, demanded, live };
 
-/** Returns a stable lowercase name for a HubState value. */
-const char* hubStateName(HubState state);
-
-/** Returns a stable lowercase name for a ViewerState value. */
-const char* viewerStateName(ViewerState state);
-
 /** Role of a subscriber attached to StreamHub. */
 enum class SubscriberRole : uint8_t { controller, watch, rtc };
 
@@ -230,23 +224,25 @@ class StreamHub {
   bool healthyRtcOwnerLocked(const Subscriber& sub, uint64_t now_us) const;
   uint64_t driverIdLocked(uint64_t now_us) const;
   void dropUnsentLocked(Subscriber& sub);
-  void pushDriverFlowLocked(uint64_t now_us, uint64_t driver_id, uint32_t& enc_gen, unsigned& window,
-                            uint64_t& bitrate, bool& paused, uint64_t& admit_until, bool& should_push) const;
 
-  /** Post-exit video decision carried out after the caller releases the lock. */
-  struct VideoExit {
-    bool end_session = false;
+  /** Encoder session change decided under the hub lock and carried out once the caller releases it. */
+  struct EncoderDirective {
+    uint32_t start_generation = 0;
     uint32_t end_generation = 0;
     uint32_t ack_generation = 0, ack_sequence = 0;
     uint32_t flow_generation = 0;
     unsigned window = 1;
     uint64_t bitrate = 0, admit_until = 0;
     bool paused = false, push_flow = false;
+    bool request_idr = false;
   };
+  void pushDriverFlowLocked(uint64_t now_us, uint64_t driver_id, EncoderDirective& directive) const;
+  /** Applies one directive to the encoder, outside the lock, in the order a session, an acknowledgement, flow limits and an IDR request must run. */
+  void applyDirective(const EncoderDirective& directive);
   /** Decides under the lock whether a subscriber exit ends video or hands the driver to the remaining video subscribers. */
-  VideoExit videoExitLocked(uint64_t now_us, uint64_t prev_driver);
-  /** Applies a VideoExit after the lock is released: endSession, or acknowledge plus setFlowControl. */
-  void applyVideoExit(const VideoExit& exit);
+  EncoderDirective videoExitLocked(uint64_t now_us, uint64_t prev_driver);
+  /** Asks the encoder for an IDR on behalf of one stalled subscriber, rate-limiting the driver by its own last request and other viewers globally. */
+  bool requestStalledIdrLocked(Subscriber& sub, uint64_t driver_id, uint64_t now_us);
 
   bool recoverableFailureLocked(const std::string& error) const;
   CaptureSettings settings_;

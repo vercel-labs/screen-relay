@@ -120,8 +120,10 @@ class ScaledCaptureSource final : public CaptureSource {
     last_capture_damage_ = mapDamageReport(std::move(inner_damage));
     has_capture_damage_ = true;
     std::vector<DamageRect> extra_rects;
-    if (inner_->changedRects(extra_rects)) src_rects.insert(src_rects.end(), extra_rects.begin(), extra_rects.end());
+    const bool extra_known = inner_->changedRects(extra_rects);
     scaleInto(src_shadow_.data(), src_width_ * 4, {0, 0, dst_width_, dst_height_});
+    if (!extra_known) return streamView();
+    src_rects.insert(src_rects.end(), extra_rects.begin(), extra_rects.end());
     report_ = mapToStream(src_rects);
     return streamView();
   }
