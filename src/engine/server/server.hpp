@@ -4,6 +4,7 @@
 #include "config.hpp"
 #include "core/input.hpp"
 #include "core/recovery-policy.hpp"
+#include "damage-stream.hpp"
 #include "screenshot.hpp"
 #include "stream-hub.hpp"
 #include "wire.hpp"
@@ -30,9 +31,12 @@ struct HttpResponse {
   size_t length, input_length, input_expected, auth_len;
   std::vector<uint8_t>* image;
   std::string* upload;
+  std::string* damage_payload;
   size_t offset;
   Target target;
   uint64_t upload_expected, grant_id, auth_epoch, rtc_session_id;
+  uint64_t damage_subscriber;
+  bool damage_write_waiting;
   bool image_headers, input_reply, input_headers, clip_request, closing, rtc_offer, guest, awaiting_auth, origin_allowed, local_preauth, admin_only, saw_first_message;
   unsigned reply_status, image_status;
   const char* image_type;
@@ -75,6 +79,8 @@ struct Server {
   lws_context* context = nullptr;
   lws_vhost* admin_vhost = nullptr;
   std::shared_ptr<InputWake> wake = std::make_shared<InputWake>();
+  DamageStream damage;
+  std::vector<lws*> damage_clients;
   StreamHub hub;
   std::array<ViewerSlot, max_viewers> viewers;
   lws* input_viewer = nullptr;
@@ -176,6 +182,7 @@ struct Server {
   void expireGrants();
   /** Reloads the host token file, revokes owner (or all) grants, and closes master-token connections. */
   bool rotateToken(bool revoke_all_grants, size_t& revoked_count);
+  void dropDamageClients();
   /** Sends a close code from the timer callback; defaults to the takeover code. */
   void evict(lws* wsi, uint16_t code = close_taken, const char* reason = "taken");
   bool holdsInput() const;

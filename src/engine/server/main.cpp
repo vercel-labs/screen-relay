@@ -184,6 +184,7 @@ int main(int argc, char** argv) {
         }
         failure.clear();
       }
+      s.dropDamageClients();
       const bool restarted = s.hub.restart(failure);
       if (!restarted && !failure.empty()) std::cerr << "Capture restart failed: " << failure << '\n';
       if (decision.tier == 1 && restarted) ++s.stream_recreates;
