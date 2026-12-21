@@ -70,6 +70,7 @@ struct Server {
     uint32_t last_sent_sequence = 0;
     uint32_t audio_generation = 0;
     AudioStatus audio_status{};
+    std::vector<uint8_t> wire;
   };
 
   Config config;

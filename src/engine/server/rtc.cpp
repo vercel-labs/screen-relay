@@ -80,73 +80,50 @@ constexpr size_t max_queued_rtc_audio = 5;
 constexpr size_t max_queued_rtc_mic = 50;
 constexpr size_t max_queued_rtc_track_masks = 32;
 constexpr size_t max_rtc_mic_frame = 1275 * 3;
-constexpr size_t event_header_size = 20;
-constexpr uint32_t event_magic = 0x4e534c31;
-enum class EventType : uint8_t { frame = 1, ack = 2, cursor = 6, clipboard = 7, audio_state = 10, track_mask = 11 };
 constexpr auto rtc_disconnect_grace = std::chrono::seconds(4);
 constexpr auto rtc_overrun_idr_interval = std::chrono::seconds(1);
 
-uint32_t readBigEndian(const std::byte* src, size_t size) {
-  uint32_t value = 0;
-  for (size_t i = 0; i < size; ++i) value = (value << 8) | std::to_integer<uint32_t>(src[i]);
-  return value;
-}
-
-void writeBigEndian(std::byte* dest, uint32_t value, size_t size) {
-  while (size) {
-    dest[--size] = std::byte(value & 0xff);
-    value >>= 8;
-  }
-}
-
-rtc::binary eventMessage(EventType type, uint32_t generation, uint32_t sequence = 0, uint32_t size = 0) {
-  rtc::binary message(event_header_size + size);
-  writeBigEndian(message.data(), event_magic, 4);
-  message[4] = std::byte{1};
-  message[5] = std::byte(type);
-  writeBigEndian(message.data() + 8, generation, 4);
-  writeBigEndian(message.data() + 12, sequence, 4);
-  writeBigEndian(message.data() + 16, size, 4);
+/** Builds one NSL1 message for the events channel: a header, then a payload of size zeroed bytes. */
+rtc::binary eventMessage(MessageType type, uint32_t generation, uint32_t sequence = 0, uint32_t size = 0) {
+  rtc::binary message(nsl1_header_size + size);
+  writeNsl1Header(reinterpret_cast<uint8_t*>(message.data()), type, 0, generation, sequence, size);
   return message;
 }
 
-bool validEventHeader(const rtc::binary& message, EventType type, size_t payload) {
-  return message.size() == event_header_size + payload && readBigEndian(message.data(), 4) == event_magic &&
-         message[4] == std::byte{1} && message[5] == std::byte(type) && readBigEndian(message.data() + 6, 2) == 0 &&
-         readBigEndian(message.data() + 16, 4) == payload;
+/** Parses a message received on the events channel, requiring one type and no flags. */
+bool eventHeader(const rtc::binary& message, MessageType type, Nsl1Header& header) {
+  return parseNsl1Header(reinterpret_cast<const uint8_t*>(message.data()), message.size(), header) &&
+         header.type == type && !header.flags;
 }
 
 std::optional<RtcAck> parseAck(const rtc::binary& message) {
-  if ((message.size() != event_header_size && message.size() != event_header_size + 4) ||
-      !validEventHeader(message, EventType::ack, message.size() - event_header_size)) return std::nullopt;
-  RtcAck ack{readBigEndian(message.data() + 8, 4), readBigEndian(message.data() + 12, 4),
-             message.size() == event_header_size + 4 ? readBigEndian(message.data() + event_header_size, 4) : 0};
-  if (!ack.generation || !ack.sequence) return std::nullopt;
-  return ack;
+  Nsl1Header header;
+  if (!eventHeader(message, MessageType::ack, header) || !header.sequence || (header.length && header.length != 4)) {
+    return std::nullopt;
+  }
+  const uint32_t wait_us = header.length ? u32(reinterpret_cast<const uint8_t*>(message.data()) + nsl1_header_size) : 0;
+  return RtcAck{header.generation, header.sequence, wait_us};
 }
 
 std::optional<RtcSession::RtcTrackMask> parseTrackMask(const rtc::binary& message) {
-  if (!validEventHeader(message, EventType::track_mask, 1) || readBigEndian(message.data() + 12, 4) != 0) {
+  Nsl1Header header;
+  if (!eventHeader(message, MessageType::track_mask, header) || header.length != 1 || header.sequence) {
     return std::nullopt;
   }
-  const uint32_t generation = readBigEndian(message.data() + 8, 4);
-  const uint8_t mask = std::to_integer<uint8_t>(message[event_header_size]);
+  const uint8_t mask = std::to_integer<uint8_t>(message[nsl1_header_size]);
   const uint8_t known = track_video | track_audio | track_release_input;
-  if (!generation || (mask & ~known)) return std::nullopt;
-  return RtcSession::RtcTrackMask{generation, mask};
+  if (mask & ~known) return std::nullopt;
+  return RtcSession::RtcTrackMask{header.generation, mask};
 }
 
 std::optional<rtc::binary> cursorEvent(uint32_t generation, const CursorImage& cursor) {
-  if (cursor.width > CursorImage::max_extent || cursor.height > CursorImage::max_extent ||
-      cursor.rgba.size() != size_t(cursor.width) * cursor.height * 4 ||
-      (cursor.width && cursor.height ? cursor.xhot >= cursor.width || cursor.yhot >= cursor.height
-                                     : cursor.width || cursor.height || cursor.xhot || cursor.yhot)) return std::nullopt;
-  auto message = eventMessage(EventType::cursor, generation, 0, uint32_t(8 + cursor.rgba.size()));
-  auto* payload = message.data() + event_header_size;
-  writeBigEndian(payload, cursor.width, 2);
-  writeBigEndian(payload + 2, cursor.height, 2);
-  writeBigEndian(payload + 4, cursor.xhot, 2);
-  writeBigEndian(payload + 6, cursor.yhot, 2);
+  if (!validCursor(cursor)) return std::nullopt;
+  auto message = eventMessage(MessageType::cursor, generation, 0, uint32_t(8 + cursor.rgba.size()));
+  auto* payload = reinterpret_cast<uint8_t*>(message.data()) + nsl1_header_size;
+  put(payload, cursor.width, 2);
+  put(payload + 2, cursor.height, 2);
+  put(payload + 4, cursor.xhot, 2);
+  put(payload + 6, cursor.yhot, 2);
   if (!cursor.rgba.empty()) std::memcpy(payload + 8, cursor.rgba.data(), cursor.rgba.size());
   return message;
 }
@@ -422,7 +399,7 @@ struct RtcSession::Impl : public std::enable_shared_from_this<Impl> {
           const auto& frame = *pending.frame;
           tr->sendFrame(reinterpret_cast<const std::byte*>(frame.annex_b.data()), frame.annex_b.size(),
                         rtc::FrameInfo(std::chrono::duration<double, std::micro>(double(frame.pts_us))));
-          if (events && events->isOpen()) events->send(eventMessage(EventType::frame, pending.generation, pending.sequence));
+          if (events && events->isOpen()) events->send(eventMessage(MessageType::frame, pending.generation, pending.sequence));
         }
       } catch (const std::exception& ex) {
         std::cerr << "RTC send failed: " << ex.what() << '\n';
@@ -430,15 +407,16 @@ struct RtcSession::Impl : public std::enable_shared_from_this<Impl> {
       if (!events || !events->isOpen()) continue;
       try {
         if (audio_state) {
-          auto message = eventMessage(EventType::audio_state, audio_state->first, 0, 3);
-          message[event_header_size] = std::byte(audio_state->second.flags);
-          writeBigEndian(message.data() + event_header_size + 1, audio_state->second.revision, 2);
+          auto message = eventMessage(MessageType::audio_state, audio_state->first, 0, 3);
+          auto* payload = reinterpret_cast<uint8_t*>(message.data()) + nsl1_header_size;
+          payload[0] = audio_state->second.flags;
+          put(payload + 1, audio_state->second.revision, 2);
           events->send(std::move(message));
         }
         if (cursor) {
           if (auto message = cursorEvent(cursor->first, cursor->second)) events->send(std::move(*message));
         }
-        if (clipboard_gen) events->send(eventMessage(EventType::clipboard, *clipboard_gen));
+        if (clipboard_gen) events->send(eventMessage(MessageType::clipboard, *clipboard_gen));
       } catch (const std::exception& ex) {
         std::cerr << "RTC send failed: " << ex.what() << '\n';
       }
