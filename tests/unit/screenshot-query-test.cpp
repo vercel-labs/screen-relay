@@ -38,7 +38,7 @@ std::vector<uint8_t> stripedBgra(int width, int height) {
 
 std::vector<uint8_t> scaleBgra(const std::vector<uint8_t>& src, int src_w, int src_h, int dst_w, int dst_h) {
   std::vector<uint8_t> dst(size_t(dst_w) * size_t(dst_h) * 4u, 0);
-  relay::scaleRgbaFrame(src.data(), src_w * 4, src_w, src_h, dst.data(), dst_w * 4, dst_w, dst_h);
+  relay::scaleWeightedRgbaFrame(src.data(), src_w * 4, src_w, src_h, dst.data(), dst_w * 4, dst_w, dst_h);
   return dst;
 }
 }  // namespace

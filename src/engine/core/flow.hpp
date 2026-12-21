@@ -19,6 +19,8 @@ struct FlowControl {
   static constexpr uint64_t delivery_window_us = 1000000;
   static constexpr uint64_t bitrate_smoothing_us = 500000;
   static constexpr uint64_t sample_interval_us = 10000, idle_sample_interval_us = 100000;
+  /** Microseconds from `since` to `now`, and zero when the sample predates it because another thread read the clock first. */
+  static constexpr uint64_t elapsedUs(uint64_t now, uint64_t since) { return now > since ? now - since : 0; }
   struct TransportSample {
     uint64_t min_rtt_us = 0, rtt_us = 0, delivery_rate_bps = 0;
     uint64_t notsent_bytes = 0, bytes_acked = 0, application_queued_bytes = 0;
@@ -32,17 +34,17 @@ struct FlowControl {
     std::deque<Sample> samples;
     bool smallest = true;
     void push(uint64_t now, uint64_t value, uint64_t span_us) {
-      while (!samples.empty() && now - std::min(now, samples.front().time_us) >= span_us) samples.pop_front();
+      while (!samples.empty() && elapsedUs(now, samples.front().time_us) >= span_us) samples.pop_front();
       while (!samples.empty() && (smallest ? samples.back().value >= value : samples.back().value <= value)) samples.pop_back();
       samples.push_back({now, value});
     }
     bool empty() const { return samples.empty(); }
     uint64_t overall(uint64_t none) const { return samples.empty() ? none : samples.front().value; }
     /** Makes later reads over a window ignore anything older than `window_us` before `now`, even if a longer window is read later. */
-    void forget(uint64_t now, uint64_t window_us) { forgotten_us = std::max(forgotten_us, now - std::min(now, window_us)); }
+    void forget(uint64_t now, uint64_t window_us) { forgotten_us = std::max(forgotten_us, elapsedUs(now, window_us)); }
     uint64_t over(uint64_t now, uint64_t window_us, uint64_t none, uint64_t floor_us = 0) const {
       for (const auto& sample : samples) {
-        if (sample.time_us > std::max(forgotten_us, floor_us) && now - std::min(now, sample.time_us) < window_us) return sample.value;
+        if (sample.time_us > std::max(forgotten_us, floor_us) && elapsedUs(now, sample.time_us) < window_us) return sample.value;
       }
       return none;
     }
@@ -78,9 +80,13 @@ struct FlowControl {
   double goodput_bps = 0;
   unsigned frame_rate = 60;
 
-  /** Applies the configured bitrate limits and starts at the configured initial rate. */
+  /** Applies the configured bitrate limits and starts at the configured initial rate, keeping the limits ordered and the initial rate inside them. */
   void configure(uint64_t minimum, uint64_t initial, uint64_t maximum, unsigned fps = 60) {
-    min_bitrate = minimum; initial_bitrate = initial; max_bitrate = maximum; target_bitrate = initial; frame_rate = std::max(1u, fps);
+    min_bitrate = std::min(minimum, maximum);
+    max_bitrate = std::max(minimum, maximum);
+    initial_bitrate = std::clamp(initial, min_bitrate, max_bitrate);
+    target_bitrate = initial_bitrate;
+    frame_rate = std::max(1u, fps);
   }
   /** Restores the idle transport state while keeping the configured bitrate limits. */
   void reset() {
@@ -94,7 +100,7 @@ struct FlowControl {
     return size == 4 ? (uint64_t(payload[0]) << 24) | (uint64_t(payload[1]) << 16) | (uint64_t(payload[2]) << 8) | payload[3] : 0;
   }
   uint64_t oldestAge(uint64_t now) const {
-    return frames.empty() ? 0 : now - std::min(now, frames.front().captured_us);
+    return frames.empty() ? 0 : elapsedUs(now, frames.front().captured_us);
   }
   uint64_t frameIntervalUs() const { return (1000000ULL + frame_rate - 1) / frame_rate; }
   uint64_t serviceDeadlineUs(uint64_t now, uint64_t pending) const {
@@ -182,7 +188,7 @@ struct FlowControl {
     return bytes + largest_frame > max_bytes || (transport_available ? pausedWithTransport(now) : pausedWithoutTransport(now));
   }
   bool timedOut(uint64_t now) const {
-    return !frames.empty() && (now - std::min(now, last_progress_us) >= timeout_us ||
+    return !frames.empty() && (elapsedUs(now, last_progress_us) >= timeout_us ||
                                oldestAge(now) >= timeout_us);
   }
   bool enqueue(uint32_t seq, size_t size, uint64_t captured, uint64_t now) {
@@ -190,6 +196,20 @@ struct FlowControl {
         !size || size > max_bytes || size > max_bytes - bytes) return false;
     if (frames.empty()) last_progress_us = now;
     frames.push_back({seq, size, captured}); bytes += size; largest_frame = std::max(largest_frame, size); last_encoded = seq; ++encoded;
+    return true;
+  }
+  /** Drops the oldest queued frame and returns its bytes to the budget, so the queue always accounts for what it holds. */
+  void dropOldest() {
+    if (frames.empty()) return;
+    bytes -= frames.front().bytes;
+    frames.pop_front();
+  }
+  /** Drops the newest frame when it is still unsent and carries `seq`, rewinding the encode cursor so that sequence can be enqueued again. */
+  bool dropBackIfUnsent(uint32_t seq) {
+    if (frames.empty() || frames.back().sent || frames.back().sequence != seq) return false;
+    bytes -= frames.back().bytes;
+    frames.pop_back();
+    if (last_encoded == seq) last_encoded = seq - 1;
     return true;
   }
   bool sent(uint32_t seq, uint64_t now) {
@@ -204,12 +224,12 @@ struct FlowControl {
   bool ack(uint32_t seq, uint64_t now, uint64_t viewer_wait_us = 0) {
     if (frames.empty() || !frames.front().sent || frames.front().sequence != seq) return false;
     const auto frame = frames.front();
-    const double rtt = double(now - std::min(now, frame.sent_us));
+    const double rtt = double(elapsedUs(now, frame.sent_us));
     ack_rtt_us = acknowledged ? ack_rtt_us * 0.875 + rtt * 0.125 : rtt;
     recordDepth(frame.captured_us, now, viewer_wait_us);
     // Sample continuous demand only: idle gaps and tiny updates are not capacity evidence.
     if (!transport_available) {
-      if (previous_sent_us && frame.sent_us - previous_sent_us > 3 * frameIntervalUs()) {
+      if (previous_sent_us && elapsedUs(frame.sent_us, previous_sent_us) > 3 * frameIntervalUs()) {
         sample_start_us = sample_first_ack_us = sample_last_ack_us = sample_bytes = sample_acks = 0;
         sample_app_limited = false;
       }
@@ -225,7 +245,7 @@ struct FlowControl {
     return true;
   }
   void recordDepth(uint64_t captured, uint64_t now, uint64_t viewer_wait_us) {
-    const uint64_t total = now - std::min(now, captured);
+    const uint64_t total = elapsedUs(now, captured);
     const uint64_t wait = viewer_wait_us <= total ? viewer_wait_us : 0;
     const uint64_t kept_before = transport_available ? 2 * frameIntervalUs() : standingWindowUs();
     network.forget(now, kept_before);
@@ -237,7 +257,7 @@ struct FlowControl {
   }
   void expireDelivery(uint64_t now) {
     while (!delivery_samples.empty() &&
-           now - std::min(now, delivery_samples.front().time_us) >= delivery_window_us) {
+           elapsedUs(now, delivery_samples.front().time_us) >= delivery_window_us) {
       delivery_samples.pop_front();
     }
     delivery_rate_bps = delivery_samples.empty() ? 0 : delivery_samples.front().rate_bps;
@@ -279,7 +299,7 @@ struct FlowControl {
   void updateWindow() { transport_available ? windowWithTransport() : windowWithoutTransport(); }
   void bitrateWithTransport(uint64_t now) {
     expireDelivery(now);
-    const uint64_t elapsed = now - std::min(now, last_transport_update_us);
+    const uint64_t elapsed = elapsedUs(now, last_transport_update_us);
     last_transport_update_us = now;
     const uint64_t probe = transport.app_limited || !delivery_rate_bps ?
         headroomBitrate(target_bitrate, max_bitrate, elapsed, senderQueueUs(), frameIntervalUs(),
@@ -303,25 +323,25 @@ struct FlowControl {
     }
     const bool busy = sample_start_us && sample_acks >= 8 && sample_bytes >= 65536;
     const uint64_t send_span = sample_start_us
-        ? previous_sent_us - std::min(previous_sent_us, sample_start_us) + frameIntervalUs()
+        ? elapsedUs(previous_sent_us, sample_start_us) + frameIntervalUs()
         : 0;
     const uint64_t ack_span = sample_first_ack_us
-        ? sample_last_ack_us - std::min(sample_last_ack_us, sample_first_ack_us) + frameIntervalUs()
+        ? elapsedUs(sample_last_ack_us, sample_first_ack_us) + frameIntervalUs()
         : 0;
     const uint64_t delivery_span = std::max(send_span, ack_span);
-    const uint64_t idle_span = sample_last_ack_us ? now - std::min(now, sample_last_ack_us) : 0;
+    const uint64_t idle_span = sample_last_ack_us ? elapsedUs(now, sample_last_ack_us) : 0;
     if (busy && delivery_span >= 500000) goodput_bps = double(sample_bytes) * 8000000.0 / double(delivery_span);
     const Pressure state = networkPressure(now);
     if (frames.size() >= 2 && bytes >= std::min<uint64_t>(target_bitrate / 80, 65536) &&
         state >= Pressure::congested &&
-        now - last_decrease_us >= 500000) {
+        elapsedUs(now, last_decrease_us) >= 500000) {
       uint64_t next = target_bitrate * 3 / 4;
       if (!sample_app_limited && busy && delivery_span >= 500000) next = std::min(next, uint64_t(goodput_bps * 0.9));
       recovery_bitrate = recovery_bitrate ? std::min<uint64_t>(recovery_bitrate, target_bitrate) : target_bitrate;
       target_bitrate = std::max<uint64_t>(min_bitrate, next); last_decrease_us = now;
       last_increase_us = now;
     } else if (busy && delivery_span >= 1000000 && state == Pressure::clear &&
-               now - last_increase_us >= 1000000 && now - last_decrease_us >= 2000000) {
+               elapsedUs(now, last_increase_us) >= 1000000 && elapsedUs(now, last_decrease_us) >= 2000000) {
       // CRF can emit far below its cap; prompt ACKs of sustained demand permit a probe.
       if (recovery_bitrate && target_bitrate < recovery_bitrate) {
         const uint64_t step = std::max<uint64_t>(target_bitrate / 4, (recovery_bitrate - target_bitrate) / 2);

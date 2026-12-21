@@ -14,7 +14,7 @@ function memoryStorage(initial = {}) {
 }
 
 function viewer({ devicePixelRatio = 1, storage, sessionStorage, embed, decode = true, deferDecode = false, fetch = async () => ({ ok: false, status: 401 }), navigator, hash = '', rtc, audio } = {}) {
-  const listeners = {}, windowListeners = {}, elements = {}, sockets = [], trace = [], historyCalls = [], animationFrames = new Map(), timers = [], intervals = new Map();
+  const listeners = {}, windowListeners = {}, windowListenerOptions = {}, elements = {}, sockets = [], trace = [], historyCalls = [], animationFrames = new Map(), timers = [], intervals = new Map();
   const session = sessionStorage === undefined ? memoryStorage() : sessionStorage;
   const decodeQueue = [];
   let now = 0, nextAnimationFrame = 1, nextInterval = 1;
@@ -63,7 +63,9 @@ function viewer({ devicePixelRatio = 1, storage, sessionStorage, embed, decode =
       if (type === 9) this.mic.push(length - 20);
       if (type === 3) {
         const event = view.getUint8(20);
-        this.inputs.push(event === 6 ? { event, axis: view.getUint16(22), delta: view.getInt32(24) } : { event, code: view.getUint16(22), modifiers: view.getUint16(34) });
+        this.inputs.push(event === 6 ? { event, axis: view.getUint16(22), delta: view.getInt32(24) }
+          : event === 3 ? { event, code: view.getUint16(22), modifiers: view.getUint16(34), x: view.getUint16(28), y: view.getUint16(30) }
+            : { event, code: view.getUint16(22), modifiers: view.getUint16(34) });
       }
     }
     close() { this.events.push('close'); this.readyState = Socket.CLOSING; }
@@ -87,7 +89,7 @@ function viewer({ devicePixelRatio = 1, storage, sessionStorage, embed, decode =
   };
   document.activeElement = document.body;
   const context = createContext({
-    document, window: { devicePixelRatio, VideoDecoder: Decoder, EncodedVideoChunk: true, __RELAY_EMBED__: embed, addEventListener: (name, callback) => { windowListeners[name] = callback; } },
+    document, window: { devicePixelRatio, VideoDecoder: Decoder, EncodedVideoChunk: true, __RELAY_EMBED__: embed, addEventListener: (name, callback, options) => { windowListeners[name] = callback; windowListenerOptions[name] = options; } },
     location: { protocol: 'http:', hostname: 'localhost', host: 'localhost', href: 'http://localhost/', hash, pathname: '/', search: '' },
     history: { replaceState: (state, title, url) => { historyCalls.push(url); } },
     sessionStorage: session,
@@ -133,7 +135,7 @@ function viewer({ devicePixelRatio = 1, storage, sessionStorage, embed, decode =
     callback?.();
   };
   const timersAfter = (mark) => { const end = timers.length; for (let index = mark; index < end; index++) runTimer(index); };
-  return { context, document, listeners, windowListeners, sockets, trace, historyCalls, sessionStorage: session, frame, tick, refresh, hudTick: async () => { for (const callback of [...intervals.values()]) await callback(); }, intervalCount: () => intervals.size, timerCount: () => timers.length, timersAfter, runTimer, setTime: (time) => { now = time; }, decodeAll: () => { while (decodeQueue.length) decodeQueue.shift()(); } };
+  return { context, document, listeners, windowListeners, windowListenerOptions, sockets, trace, historyCalls, sessionStorage: session, frame, tick, refresh, hudTick: async () => { for (const callback of [...intervals.values()]) await callback(); }, intervalCount: () => intervals.size, timerCount: () => timers.length, timersAfter, runTimer, setTime: (time) => { now = time; }, decodeAll: () => { while (decodeQueue.length) decodeQueue.shift()(); } };
 }
 
 const traced = (app, type) => app.trace.filter((event) => event[0] === type).map((event) => event[1]);
@@ -432,6 +434,48 @@ test('line and page deltas from Firefox become notches', () => {
   assert.deepEqual(wheelSteps(app), [[0, 120]]);
   wheel(app, { deltaY: 2, deltaMode: 2 });
   assert.deepEqual(wheelSteps(app), [[0, 120], [0, 240]]);
+});
+
+test('a pointer move reuses the measured canvas box until the layout moves it', () => {
+  const app = viewer();
+  takeControl(app);
+  const canvas = app.document.querySelector('#screen'), stage = app.document.querySelector('#stage');
+  let measured = 0, left = 0, top = 0;
+  const box = canvas.getBoundingClientRect;
+  canvas.getBoundingClientRect = () => { measured++; const rect = box(); return { ...rect, left, top, right: left + rect.width, bottom: top + rect.height }; };
+  app.windowListeners.resize();
+  const writes = [];
+  canvas.style = new Proxy(canvas.style, { set(target, name, value) { writes.push(name); target[name] = value; return true; } });
+  const move = (clientX, clientY) => canvas.handlers.pointermove({ clientX, clientY, pointerType: 'mouse' });
+  const latest = () => app.sockets.at(-1).inputs.filter(({ event }) => event === 3).at(-1);
+
+  for (let step = 1; step <= 10; step++) move(40 * step, 20 * step);
+  assert.equal(measured, 1, `ten pointer moves measured the canvas box ${measured} times`);
+  assert.deepEqual(writes, []);
+  assert.deepEqual([latest().x, latest().y], [Math.round(400 / 1279 * 65535), Math.round(200 / 719 * 65535)]);
+
+  assert.deepEqual({ ...app.windowListenerOptions.scroll }, { capture: true, passive: true });
+  left = -320; top = -180;
+  app.windowListeners.scroll({ target: stage });
+  move(420, 300);
+  assert.equal(measured, 2, 'a scroll inside the stage did not measure the moved canvas');
+  assert.deepEqual([latest().x, latest().y], [Math.round(740 / 1279 * 65535), Math.round(480 / 719 * 65535)]);
+
+  measured = 0;
+  runInContext('relayViewer.setScale("actual")', app.context);
+  assert.equal(measured, 1);
+  move(10, 10);
+  assert.equal(measured, 1, 'the canvas box measured after a scale change was not reused');
+
+  let width = 0, height = 0;
+  canvas.getBoundingClientRect = () => { measured++; return { left: 0, top: 0, right: width, bottom: height, width, height }; };
+  app.windowListeners.scroll({ target: stage });
+  measured = 0;
+  move(10, 10); move(20, 20);
+  assert.equal(measured, 2, 'an empty canvas box was cached');
+  width = 1280; height = 720;
+  move(30, 30); move(40, 40);
+  assert.equal(measured, 3, 'the measured canvas box was not reused');
 });
 
 test('a latched modifier stays down through a matching shortcut', () => {
@@ -1906,7 +1950,7 @@ test('falling back from WebRTC waits for the session delete before opening the W
   assert.match(app.document.querySelector('#hud').textContent, /Stream Mbps: 0\.80/);
 });
 
-function fakeAudio({ opus = true, decodeThrows = false } = {}) {
+function fakeAudio({ opus = true, decodeThrows = false, workletFailures = 0 } = {}) {
   const nodes = [], contexts = [], decoders = [], encoders = [];
   class Param {
     constructor() { this.value = 0; }
@@ -1917,14 +1961,20 @@ function fakeAudio({ opus = true, decodeThrows = false } = {}) {
   class Context {
     constructor(options) {
       this.options = options; this.state = 'running'; this.currentTime = 0; this.sampleRate = 48000; this.destination = {};
-      this.audioWorklet = { addModule: async (url) => { this.module = url; } };
+      this.audioWorklet = {
+        addModule: async (url) => {
+          if (workletFailures > 0) { workletFailures--; throw new Error('the worklet module failed'); }
+          this.module = url;
+        },
+      };
       contexts.push(this);
     }
     createGain() { return { gain: new Param(), connect() {} }; }
     resume() { this.state = 'running'; return Promise.resolve(); }
+    close() { this.state = 'closed'; return Promise.resolve(); }
   }
   class WorkletNode {
-    constructor(context, name) { this.name = name; this.port = { messages: [], postMessage(message) { this.messages.push(message); }, onmessage: null }; nodes.push(this); }
+    constructor(context, name) { this.context = context; this.name = name; this.port = { messages: [], postMessage(message) { this.messages.push(message); }, onmessage: null }; nodes.push(this); }
     connect() {}
     disconnect() {}
   }
@@ -2030,6 +2080,28 @@ test('a tab playing desktop audio suspends video with a type 11 mask on hide and
   app.frame(1);
   assert.deepEqual(audioSnapshot(app).model.video, { state: 'active' });
   assert.equal(app.document.querySelector('#status').textContent, 'Live · you have control');
+});
+
+test('a worklet that failed to load closes its context and recovers on the next generation', async () => {
+  const { app, media } = await audioViewer({ media: { workletFailures: 1 } });
+  const ws = app.sockets[0];
+  ws.onopen();
+  ws.onmessage({ data: audioState(app, AUDIO.output | AUDIO.background) });
+  await settle();
+  assert.equal(audioSnapshot(app).worklet, 'failed');
+  assert.deepEqual(audioSnapshot(app).model.out, { state: 'failed', reason: 'the audio worklet did not load' });
+  assert.equal(app.document.querySelector('#audio-reason').textContent, 'Audio failed: the audio worklet did not load');
+  assert.deepEqual(media.contexts.map(({ state }) => state), ['closed']);
+  assert.equal(media.contexts[0].module, undefined);
+
+  ws.onmessage({ data: audioState(app, AUDIO.output | AUDIO.background, 4) });
+  await settle();
+  assert.equal(audioSnapshot(app).worklet, 'ready');
+  assert.deepEqual(audioSnapshot(app).model.out, { state: 'buffering' });
+  assert.deepEqual(media.contexts.map(({ state }) => state), ['closed', 'running']);
+  const playout = media.nodes.find((node) => node.name === 'relay-playout' && node.context === media.contexts[1]);
+  playout.port.onmessage({ data: { type: 'level', level: 'playing' } });
+  assert.deepEqual(audioSnapshot(app).model.out, { state: 'playing' });
 });
 
 test('a hidden tab with desktop audio off on the host still closes the stream', async () => {

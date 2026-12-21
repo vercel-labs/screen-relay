@@ -20,6 +20,7 @@ extern "C" {
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <mutex>
 #include <stdexcept>
 #include <thread>
@@ -236,7 +237,9 @@ class StripeSource final : public relay::CaptureSource {
     return {pixels.data(), width * 4, width, height, relay::PixelFormat::BGRA};
   }
 };
-static void decodedStripes(const std::vector<relay::EncodedFrame>& sequence, int width, int height) {
+/** Decodes a whole frame sequence and hands the last decoded frame to inspect. */
+template <typename Inspect>
+static void decodeSequence(const std::vector<relay::EncodedFrame>& sequence, int width, int height, Inspect inspect) {
   const AVCodec* codec = avcodec_find_decoder(AV_CODEC_ID_H264);
   require(codec, "H264 decoder unavailable");
   AVCodecContext* decoder = avcodec_alloc_context3(codec);
@@ -252,15 +255,20 @@ static void decodedStripes(const std::vector<relay::EncodedFrame>& sequence, int
       av_packet_unref(packet);
     }
     require(frame->width == width && frame->height == height, "decoded dimensions differ");
-    for (int y = 8; y < height; y += 16) {
-      const int luma = frame->data[0][size_t(y) * frame->linesize[0] + width / 2];
-      const int expected = 16 + 219 * StripeSource::shade(y) / 255;
-      require(std::abs(luma - expected) <= 6, "a band of the damaged frame decoded to the wrong shade");
-    }
+    inspect(*frame);
   } catch (...) {
     av_packet_free(&packet); av_frame_free(&frame); avcodec_free_context(&decoder); throw;
   }
   av_packet_free(&packet); av_frame_free(&frame); avcodec_free_context(&decoder);
+}
+static void decodedStripes(const std::vector<relay::EncodedFrame>& sequence, int width, int height) {
+  decodeSequence(sequence, width, height, [&](const AVFrame& frame) {
+    for (int y = 8; y < height; y += 16) {
+      const int luma = frame.data[0][size_t(y) * size_t(frame.linesize[0]) + size_t(width / 2)];
+      const int expected = 16 + 219 * StripeSource::shade(y) / 255;
+      require(std::abs(luma - expected) <= 6, "a band of the damaged frame decoded to the wrong shade");
+    }
+  });
 }
 static void fullScreenDamage(int width, int height) {
   auto state = std::make_shared<SourceState>(); Frames frames;
@@ -871,6 +879,178 @@ static void beginSessionWhileFailedThenRestartResumes() {
           "viewer attaching while capture is failed must receive a keyframe after restart");
   encoder.stop();
 }
+
+/** Encoder that passes its probe, then reports a failed frame or rejects every reset. */
+class DyingEncoder final : public relay::VideoEncoder {
+ public:
+  explicit DyingEncoder(bool probe) : probe_(probe) {}
+
+  const std::string& name() const override { return name_; }
+  bool hardware() const override { return probe_; }
+  relay::EncoderInput inputFormat() const override { return relay::EncoderInput::nv12; }
+  relay::EncoderPlanes planes() override { return {{planes_.data(), planes_.data() + 640 * 360}, {640, 640}}; }
+
+  bool submit(const relay::EncodeRequest& req, std::string&) override {
+    relay::EncodeResult result;
+    result.pts_us = req.pts_us;
+    result.tag = req.tag;
+    result.keyframe = probe_ && !probed_;
+    result.status = result.keyframe ? relay::EncodeStatus::encoded : relay::EncodeStatus::failed;
+    if (result.keyframe) {
+      probed_ = true;
+      result.annex_b = {0, 0, 0, 1, 0x67, 0x42, 0xc0, 0x20, 0, 0, 0, 1, 0x68, 0xce, 0x3c, 0x80,
+                        0, 0, 0, 1, 0x65, 0x88, 0x84, 0x21};
+    } else {
+      result.error = "encoder failed";
+    }
+    ready_.push_back(std::move(result));
+    return true;
+  }
+
+  bool poll(std::vector<relay::EncodeResult>& out, bool) override {
+    const bool any = !ready_.empty();
+    for (auto& result : ready_) out.push_back(std::move(result));
+    ready_.clear();
+    return any;
+  }
+
+  void flush(std::vector<relay::EncodeResult>& out) override { poll(out, false); }
+
+  /** Succeeds only for a probe reset, so hardware opens and every later reset fails. */
+  bool reset(std::string& error) override {
+    if (++resets_ > 1 || !probe_) error = "encoder reset rejected";
+    return resets_ == 1 && probe_;
+  }
+
+ private:
+  std::string name_ = "dying";
+  bool probe_, probed_ = false;
+  unsigned resets_ = 0;
+  std::vector<uint8_t> planes_ = std::vector<uint8_t>(640 * 540, 16);
+  std::deque<relay::EncodeResult> ready_;
+};
+
+/** Runs capture until a fatal encoder error stops it, then proves no frame was published. */
+static void expectFatalStop(bool capture_error) {
+  auto state = std::make_shared<SourceState>();
+  std::atomic<unsigned> published{0};
+  relay::CaptureSettings settings = capture_settings;
+  if (capture_error) {
+    settings.encoder = "x264";
+    state->invalid = 1;
+  }
+  const std::string expected = capture_error ? "encoder reset rejected" : "software encoder unavailable";
+  relay::EncoderFactories factories;
+  factories.hardware = [&](const relay::EncoderConfig&, relay::EncoderReadyCallback, std::string&) {
+    return std::make_unique<DyingEncoder>(true);
+  };
+  factories.software = [&](const relay::EncoderConfig&, relay::EncoderReadyCallback, std::string& error)
+      -> std::unique_ptr<relay::VideoEncoder> {
+    if (!capture_error) {
+      error = expected;
+      return nullptr;
+    }
+    return std::make_unique<DyingEncoder>(false);
+  };
+  relay::CaptureEncoder encoder([&](std::shared_ptr<const relay::EncodedFrame>) { ++published; return true; },
+      settings, [state] { return std::make_unique<CpuSource>(state, 640, 360); }, {}, factories);
+  std::string error;
+  require(encoder.start(error), error.c_str());
+  encoder.beginSession(31);
+  const auto deadline = std::chrono::steady_clock::now() + 4s;
+  while (encoder.error().empty() && std::chrono::steady_clock::now() < deadline)
+    std::this_thread::sleep_for(20ms);
+  require(encoder.error().find(expected) != std::string::npos, "capture did not stop on the fatal encoder error");
+  require(published == 0, "a fatal encoder failure published a frame");
+  encoder.stop();
+  relay::EncoderController::clearCooldowns();
+}
+
+/** Oversized source whose bootstrap follows a partial capture with a change outside that rect. */
+class ShadowBootstrapSource final : public relay::CaptureSource {
+ public:
+  static constexpr int square = 256;
+  static constexpr uint8_t shade = 192;
+
+  ShadowBootstrapSource(std::shared_ptr<SourceState> s, int w, int h)
+      : state(std::move(s)), width(w), height(h), pixels(size_t(w) * size_t(h) * 4u, 255) {}
+
+  relay::WaitHandle fd() const override { return state->wake.handle(); }
+  std::pair<int, int> dimensions() const override { return {width, height}; }
+  bool drainDamage() override { return state->wake.consume(); }
+  relay::PixelFormat pixelFormat() const override { return relay::PixelFormat::BGRA; }
+
+  /** Paints one square and returns just that square as the partial view. */
+  relay::FrameView captureChanged(bool full) override {
+    if (full) return fullView();
+    paint(0, 0, square, square);
+    pending_damage = true;
+    return {pixels.data(), width * 4, square, square, relay::PixelFormat::BGRA, 0, 0};
+  }
+
+  /** Paints a square outside every reported rect and returns the whole frame. */
+  relay::FrameView capture() override {
+    paint(width - 2 * square, height - 2 * square, square, square);
+    return fullView();
+  }
+
+  /** Reports the partial damage once, then reports damage as unknown. */
+  bool changedRects(std::vector<relay::DamageRect>& out) override {
+    if (!pending_damage) return false;
+    pending_damage = false;
+    out.push_back({0, 0, square, square});
+    return true;
+  }
+
+ private:
+  void paint(int x, int y, int w, int h) {
+    for (int row = y; row < y + h; ++row)
+      for (int col = x; col < x + w; ++col) {
+        uint8_t* p = pixels.data() + (size_t(row) * size_t(width) + size_t(col)) * 4u;
+        p[0] = p[1] = p[2] = shade; p[3] = 255;
+      }
+  }
+
+  relay::FrameView fullView() const {
+    return {pixels.data(), width * 4, width, height, relay::PixelFormat::BGRA, 0, 0};
+  }
+
+  std::shared_ptr<SourceState> state;
+  int width, height;
+  std::vector<uint8_t> pixels;
+  bool pending_damage = false;
+};
+
+static void shadowBootstrapKeepsOffRectChanges() {
+  constexpr int width = 5120, height = 2880;
+  auto state = std::make_shared<SourceState>();
+  Frames frames;
+  relay::CaptureEncoder encoder([&](std::shared_ptr<const relay::EncodedFrame> f) { return frames.publish(std::move(f)); },
+      capture_settings, [state, width, height] { return std::make_unique<ShadowBootstrapSource>(state, width, height); });
+  std::string error;
+  require(encoder.start(error), error.c_str());
+  const auto stream = encoder.dimensions();
+  require(stream.first < width && stream.second < height, "shadow bootstrap test needs a scaled stream");
+  encoder.beginSession(32);
+  require(frames.at(0).keyframe, "shadow bootstrap test initial frame was not an IDR");
+  encoder.acknowledge(32, 1);
+  state->damage();
+  frames.at(1);
+  encoder.stop();
+  constexpr int square = ShadowBootstrapSource::square;
+  decodeSequence(frames.items, stream.first, stream.second, [&](const AVFrame& frame) {
+    const auto luma = [&](int x, int y) {
+      const int px = int(int64_t(x) * stream.first / width), py = int(int64_t(y) * stream.second / height);
+      return int(frame.data[0][size_t(py) * size_t(frame.linesize[0]) + size_t(px)]);
+    };
+    const int fresh = 16 + 219 * ShadowBootstrapSource::shade / 255;
+    const int corner_x = width - 2 * square + square / 2, corner_y = height - 2 * square + square / 2;
+    require(std::abs(luma(square / 2, square / 2) - fresh) <= 8, "the damaged sub-rect was lost from the bootstrap frame");
+    require(std::abs(luma(corner_x, corner_y) - fresh) <= 8,
+            "a change outside the first partial rect was dropped from the bootstrap frame");
+  });
+}
+
 int main() {
   try {
     healthySource(); runtimeSize(1920, 1080); runtimeSize(1366, 768); runtimeSize(3840, 2160);
@@ -882,6 +1062,8 @@ int main() {
     resizeRaceDuringCaptureRebindsImmediately();
     identicalDamageRefines(); invalidSource(1); invalidSource(2);
     restartKeepsSession(); restartAfterFailedStartKeepsSession(); beginSessionWhileFailedThenRestartResumes();
+    expectFatalStop(false); expectFatalStop(true);
+    shadowBootstrapKeepsOffRectChanges();
     bufferedDamageDrainedWithoutWake();
     watcherCatchesStreamAddedDuringSnapshot(); watcherIgnoresRemovedSnapshotEntry();
     watcherDropsLateReplyForRemovedStream(); watcherClearsMissingStreams();
