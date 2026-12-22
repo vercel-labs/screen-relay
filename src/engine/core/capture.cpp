@@ -309,13 +309,17 @@ struct CaptureEncoder::Impl {
     try {
       require(wake_event.valid(), "creating capture wake handle failed");
       std::unique_ptr<CaptureSource> source = source_factory();
+      if (source) source->enableDamageTelemetry();
       std::unique_ptr<Pipeline> p;
       PixelFormat format = PixelFormat::BGRA;
       WaitHandle damage_fd = WaitHandle{};
       int width = 0, height = 0;
 
       auto open_pipeline = [&](bool replace_source) {
-        if (replace_source) source = source_factory();
+        if (replace_source) {
+          source = source_factory();
+          if (source) source->enableDamageTelemetry();
+        }
         require(bool(source), "creating capture source failed");
         SurfacePlan plan;
         source = fitCaptureSourceToBudget(std::move(source), settings.fps, settings.stream_scale, &plan);

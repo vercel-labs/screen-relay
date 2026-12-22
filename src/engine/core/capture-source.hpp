@@ -90,6 +90,8 @@ class CaptureSource {
   virtual void releaseNative(void* /*handle*/) {}
   /** Fills the pixel rectangles changed since the previous capture(); false means treat the whole frame as changed. */
   virtual bool changedRects(std::vector<DamageRect>& /*rects*/) { return false; }
+  /** Opts a telemetry-owning source into publishing its stats; only the live capture stream enables it. */
+  virtual void enableDamageTelemetry() {}
   virtual bool cursorSupported() const { return false; }
   /** Reports whether this source's geometry changed (rebind) or it was retired (replace). */
   virtual SourceChange pollChange() { return SourceChange::none; }

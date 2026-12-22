@@ -89,7 +89,7 @@ TEST_OBJS = $(patsubst tests/%.cpp,$(TEST_OBJDIR)/%.o,$(TEST_SRCS))
 OBJECT_DEPS = $(sort $(ENGINE_OBJS) $(AUDIO_TEST_OBJS) $(TEST_OBJS))
 
 WAYLAND_PROTOCOLS = wlr-data-control-unstable-v1 wlr-screencopy-unstable-v1 wlr-virtual-pointer-unstable-v1 virtual-keyboard-unstable-v1
-.PHONY: all deps install test test-color test-flow test-capture-bucket test-cpu-budget test-capture-errors test-capture-telemetry test-recovery-policy test-surface-budget test-image-crop test-image-scale test-screenshot-query test-clip-id test-clip-request test-virtual-display-spec test-png-fit test-jpeg-encode test-input test-encoder-state test-stream-hub test-damage-stream test-audio-hub test-backend test-server test-keymap test-android test-macos-keys clean FORCE
+.PHONY: all deps install test test-color test-flow test-capture-bucket test-cpu-budget test-capture-errors test-capture-telemetry test-recovery-policy test-surface-budget test-image-crop test-image-scale test-screenshot-query test-clip-id test-clip-request test-virtual-display-spec test-png-fit test-jpeg-encode test-input test-encoder-state test-stream-hub test-damage-stream test-audio-hub test-backend test-server test-keymap test-android test-android-damage test-macos-keys clean FORCE
 all: relay-engine
 
 ifeq ($(HAS_WAYLAND),wayland)
@@ -322,12 +322,19 @@ build/keymap-test: tests/unit/keymap-test.cpp src/engine/backends/linux/wayland/
 test-keymap: build/keymap-test
 	./build/keymap-test
 
-build/android-test: tests/unit/android-test.cpp src/engine/backends/linux/android/android.hpp src/engine/backends/linux/android/capture.cpp src/engine/backends/linux/android/input.cpp src/engine/core/input.cpp src/engine/core/input.hpp src/engine/core/capture-source.hpp src/engine/core/native-options.hpp src/engine/core/virtual-display-spec.hpp src/engine/core/surface-budget.hpp src/engine/core/wait.hpp src/engine/core/wait.cpp
+build/android-test: tests/unit/android-test.cpp src/engine/backends/linux/android/android.hpp src/engine/backends/linux/android/capture.cpp src/engine/backends/linux/android/damage.cpp src/engine/backends/linux/android/damage.hpp src/engine/backends/linux/android/input.cpp src/engine/core/input.cpp src/engine/core/input.hpp src/engine/core/capture-source.hpp src/engine/core/native-options.hpp src/engine/core/virtual-display-spec.hpp src/engine/core/surface-budget.hpp src/engine/core/wait.hpp src/engine/core/wait.cpp
 	mkdir -p build
-	$(CXX) -Isrc/engine $(CXXFLAGS) tests/unit/android-test.cpp src/engine/backends/linux/android/capture.cpp src/engine/backends/linux/android/input.cpp src/engine/core/input.cpp src/engine/core/wait.cpp -o $@
+	$(CXX) -Isrc/engine $(CXXFLAGS) tests/unit/android-test.cpp src/engine/backends/linux/android/capture.cpp src/engine/backends/linux/android/damage.cpp src/engine/backends/linux/android/input.cpp src/engine/core/input.cpp src/engine/core/wait.cpp -o $@
 
 test-android: build/android-test
 	./build/android-test
+
+build/android-damage-test: tests/unit/android-damage-test.cpp src/engine/backends/linux/android/damage.cpp src/engine/backends/linux/android/damage.hpp src/engine/core/capture-source.hpp
+	mkdir -p build
+	$(CXX) -Isrc/engine $(CXXFLAGS) tests/unit/android-damage-test.cpp src/engine/backends/linux/android/damage.cpp -o $@
+
+test-android-damage: build/android-damage-test
+	./build/android-damage-test
 
 build/macos-keys-test: tests/unit/macos-keys-test.cpp src/engine/backends/macos/keys.hpp src/engine/backends/linux/keycodes.hpp
 	mkdir -p build
@@ -336,7 +343,7 @@ build/macos-keys-test: tests/unit/macos-keys-test.cpp src/engine/backends/macos/
 test-macos-keys: build/macos-keys-test
 	./build/macos-keys-test
 
-test: test-color test-flow test-capture-bucket test-cpu-budget test-capture-errors test-capture-telemetry test-recovery-policy test-surface-budget test-image-crop test-image-scale test-screenshot-query test-clip-id test-clip-request test-virtual-display-spec test-png-fit test-jpeg-encode test-input test-encoder-state test-stream-hub test-damage-stream test-audio-hub test-backend test-server $(if $(HAS_WAYLAND),test-keymap) $(if $(HAS_ANDROID),test-android) $(if $(filter macos,$(BACKENDS)),test-macos-keys)
+test: test-color test-flow test-capture-bucket test-cpu-budget test-capture-errors test-capture-telemetry test-recovery-policy test-surface-budget test-image-crop test-image-scale test-screenshot-query test-clip-id test-clip-request test-virtual-display-spec test-png-fit test-jpeg-encode test-input test-encoder-state test-stream-hub test-damage-stream test-audio-hub test-backend test-server test-android-damage $(if $(HAS_WAYLAND),test-keymap) $(if $(HAS_ANDROID),test-android) $(if $(filter macos,$(BACKENDS)),test-macos-keys)
 
 clean:
 	rm -rf build relay-engine

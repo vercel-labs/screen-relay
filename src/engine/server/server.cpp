@@ -8,6 +8,9 @@
 #include "backends/macos/display.hpp"
 #include "backends/macos/health.hpp"
 #endif
+#ifdef RELAY_BACKEND_android
+#include "backends/linux/android/damage.hpp"
+#endif
 #include <algorithm>
 #include <cstddef>
 #include <cstdio>
@@ -1067,6 +1070,27 @@ std::string Server::captureMetrics() {
          ",\"capture_screen_locked\":" + (macos::screenLocked() ? "true" : "false") +
          ",\"display_refresh_hz\":60.0,\"recovery_tier\":" + std::to_string(recovery_tier) +
          ",\"reboot_recommended\":" + (reboot_recommended ? "true" : "false");
+#elif defined(RELAY_BACKEND_android)
+  const android::DamageStats damage = android::androidDamageTelemetry();
+  if (damage.frames_total == 0) return {};
+  std::string rects = "[";
+  for (size_t i = 0; i < damage.last_rects.size(); ++i) {
+    if (i != 0) rects += ',';
+    rects += "[" + std::to_string(damage.last_rects[i].x) + "," + std::to_string(damage.last_rects[i].y) + "," +
+             std::to_string(damage.last_rects[i].width) + "," + std::to_string(damage.last_rects[i].height) + "]";
+  }
+  rects += "]";
+  return ",\"android_damage\":{\"kernel_mode\":\"" + damage.kernel_mode +
+         "\",\"kernel_bytes\":" + std::to_string(damage.kernel_bytes) +
+         ",\"kernel_sha256\":\"" + damage.kernel_sha256 +
+         "\",\"frames_total\":" + std::to_string(damage.frames_total) +
+         ",\"frames_partial\":" + std::to_string(damage.frames_partial) +
+         ",\"frames_full\":" + std::to_string(damage.frames_full) +
+         ",\"frames_since_dirty\":" + std::to_string(damage.frames_since_dirty) +
+         ",\"last_dirty_mbs\":" + std::to_string(damage.last_dirty_mbs) +
+         ",\"total_mbs\":" + std::to_string(damage.total_mbs) +
+         ",\"last_dirty_pct\":" + jsonDouble(damage.last_dirty_pct) +
+         ",\"last_diff_ns\":" + std::to_string(damage.last_diff_ns) + ",\"last_rects\":" + rects + "}";
 #else
   return {};
 #endif
