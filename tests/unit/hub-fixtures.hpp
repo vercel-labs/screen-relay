@@ -4,8 +4,9 @@
 #include "server/stream-hub.hpp"
 #include <atomic>
 #include <chrono>
+#include <deque>
 #include <memory>
-#include <optional>
+#include <mutex>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -15,8 +16,22 @@ namespace hub_test {
 struct FakeSourceState {
   relay::Wake wake;
   std::atomic<unsigned> captures{0};
+  std::atomic<unsigned> consume_damage_calls{0};
+  std::atomic<bool> damage_observe_enabled{false};
   std::atomic<uint8_t> shade{64};
+  std::mutex damage_mutex;
+  std::deque<relay::DamageReport> damage_reports;
+  std::vector<relay::DamageRect> changed_rects;
+  relay::DamageReport last_capture_damage;
   void damage() { wake.signal(); }
+  void pushDamage(relay::DamageKind kind, std::vector<relay::DamageRect> rects = {}) {
+    std::lock_guard<std::mutex> lock(damage_mutex);
+    damage_reports.push_back({kind, std::move(rects)});
+  }
+  void setChangedRects(std::vector<relay::DamageRect> rects) {
+    std::lock_guard<std::mutex> lock(damage_mutex);
+    changed_rects = std::move(rects);
+  }
 };
 
 class FakeSource final : public relay::CaptureSource {
@@ -31,8 +46,56 @@ class FakeSource final : public relay::CaptureSource {
     if (!force) return std::nullopt;
     return relay::CursorImage{1, 1, 0, 0, {0x12, 0x34, 0x56, 0xff}};
   }
+  bool changedRects(std::vector<relay::DamageRect>& rects) override {
+    std::lock_guard<std::mutex> lock(state_->damage_mutex);
+    if (state_->changed_rects.empty()) return false;
+    rects = state_->changed_rects;
+    return true;
+  }
+  void setDamageObserve(bool enabled) override { state_->damage_observe_enabled = enabled; }
+  relay::DamageReport consumeDamage() override {
+    ++state_->consume_damage_calls;
+    std::lock_guard<std::mutex> lock(state_->damage_mutex);
+    if (state_->damage_reports.empty()) return {};
+    relay::DamageReport report = std::move(state_->damage_reports.front());
+    state_->damage_reports.pop_front();
+    return report;
+  }
+  relay::FrameView captureChanged(bool) override {
+    {
+      std::lock_guard<std::mutex> lock(state_->damage_mutex);
+      state_->last_capture_damage = {};
+      bool pending_full = false;
+      for (const auto& report : state_->damage_reports) {
+        if (report.kind == relay::DamageKind::full) { pending_full = true; break; }
+      }
+      if (pending_full) {
+        state_->last_capture_damage = {relay::DamageKind::full, {}};
+      } else if (!state_->changed_rects.empty()) {
+        state_->last_capture_damage = {relay::DamageKind::rects, state_->changed_rects};
+      } else {
+        for (const auto& report : state_->damage_reports) {
+          if (report.kind == relay::DamageKind::rects && !report.rects.empty()) {
+            state_->last_capture_damage = report;
+            break;
+          }
+        }
+      }
+    }
+    return capture();
+  }
+  relay::DamageReport captureDamage() override {
+    std::lock_guard<std::mutex> lock(state_->damage_mutex);
+    relay::DamageReport report = std::move(state_->last_capture_damage);
+    state_->last_capture_damage = {};
+    return report;
+  }
   relay::FrameView capture() override {
     ++state_->captures;
+    {
+      std::lock_guard<std::mutex> lock(state_->damage_mutex);
+      state_->damage_reports.clear();
+    }
     const uint8_t value = state_->shade.load();
     for (size_t i = 0; i < pixels_.size(); i += 4) {
       pixels_[i] = value;

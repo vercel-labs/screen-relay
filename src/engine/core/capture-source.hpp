@@ -47,6 +47,28 @@ struct CursorImage {
 /** What changed on a capture source since the caller last polled it. */
 enum class SourceChange : uint8_t { none, rebind, replace };
 
+/// Whether a capture source reported no change, specific dirty rectangles, or a full-surface change.
+enum class DamageKind : uint8_t { none, rects, full };
+
+/// Metadata-only damage consumed from a capture source without reading pixels.
+struct DamageReport {
+  DamageKind kind = DamageKind::none;
+  std::vector<DamageRect> rects;
+};
+
+/// Frame-change event emitted when damage observation is active.
+struct DamageEvent {
+  uint64_t sequence = 0;
+  int64_t timestamp_us = 0;
+  int width = 0;
+  int height = 0;
+  DamageKind kind = DamageKind::none;
+  std::vector<DamageRect> rects;
+};
+
+using DamageCallback = std::function<void(DamageEvent)>;
+using DamageReadyCallback = std::function<void(uint64_t generation, int width, int height)>;
+
 /** Platform capture source providing damage wakeups, pixels or native GPU surfaces, and optional cursor images. */
 class CaptureSource {
  public:
@@ -75,6 +97,12 @@ class CaptureSource {
   virtual SourceChange pollChange() { return SourceChange::none; }
   /** Returns the latest cursor image when changed or forced; called on the capture owner thread. */
   virtual std::optional<CursorImage> cursor(bool /*force*/) { return std::nullopt; }
+  /// Prepares the source to emit damage notifications without an active pixel capture session.
+  virtual void setDamageObserve(bool /*enabled*/) {}
+  /// Consumes pending damage metadata without reading pixels when observing without encoding.
+  virtual DamageReport consumeDamage() { return {DamageKind::full, {}}; }
+  /// Returns real source damage consumed by the most recent capture call, separate from forced full-frame requests.
+  virtual DamageReport captureDamage() { return {DamageKind::none, {}}; }
 };
 
 using CaptureSourceFactory = std::function<std::unique_ptr<CaptureSource>()>;

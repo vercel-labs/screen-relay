@@ -69,6 +69,14 @@ class CaptureEncoder {
   void setFlowControl(uint32_t generation, unsigned window, uint64_t bitrate, bool paused, uint64_t admit_until_us);
   /** Forces the next encoded frame to be an IDR and republishes the cursor for a joining or recovering viewer. */
   void requestKeyframe();
+  /// Installs the callback that receives metadata-only damage events while damage observation is active.
+  /// Runs on the capture thread, must not call stop(), restart(), or setter methods, and replacing or clearing it waits for any in-flight call to finish.
+  void setDamageCallback(DamageCallback on_damage);
+  /// Installs the callback that fires with the committed stream size when damage observation arms and stale damage has been discarded.
+  /// Runs on the capture thread, must not call stop(), restart(), or setter methods, and replacing or clearing it waits for any in-flight call to finish.
+  void setDamageReadyCallback(DamageReadyCallback on_ready);
+  /// Enables or disables metadata-only damage observation when no video session is encoding; a nonzero generation identifies the observation epoch.
+  void setDamageObserver(bool enabled, uint64_t generation = 0);
   CaptureStats stats() const;
   /** Returns the stream width and height after fitting the capture surface to the H.264 budget. */
   std::pair<int, int> dimensions() const;

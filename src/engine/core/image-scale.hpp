@@ -532,6 +532,49 @@ inline void scaleRgbaFrame(const uint8_t* src, int src_stride, int src_w, int sr
   scaleRgbaRect(src, src_stride, table, dst, dst_stride, {0, 0, dst_w, dst_h});
 }
 
+inline void scaleWeightedRgbaFrame(const uint8_t* src, int src_stride, int sw, int sh,
+                                   uint8_t* dst, int dst_stride, int dw, int dh) {
+  if (sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0) return;
+  RgbaScaleTable table;
+  table.build(sw, sh, dw, dh);
+  const uint64_t total = uint64_t(sw) * uint64_t(sh);
+  for (int dy = 0; dy < dh; ++dy) {
+    const int sy0 = table.y0[size_t(dy)];
+    const int sy1 = table.y1[size_t(dy)];
+    const int64_t full_y = dy;
+    uint8_t* out_row = dst + size_t(dy) * size_t(dst_stride);
+    for (int dx = 0; dx < dw; ++dx) {
+      const int sx0 = table.x0[size_t(dx)];
+      const int sx1 = table.x1[size_t(dx)];
+      const int64_t full_x = dx;
+      uint64_t c0 = 0, c1 = 0, c2 = 0, c3 = 0;
+      for (int sy = sy0; sy < sy1; ++sy) {
+        const int64_t wy = std::min((full_y + 1) * sh, int64_t(sy + 1) * dh) -
+                           std::max(full_y * sh, int64_t(sy) * dh);
+        uint32_t r0 = 0, r1 = 0, r2 = 0, r3 = 0;
+        const uint8_t* in_row = src + size_t(sy) * size_t(src_stride) + size_t(sx0) * 4u;
+        for (int sx = sx0; sx < sx1; ++sx, in_row += 4) {
+          const int64_t wx = std::min((full_x + 1) * sw, int64_t(sx + 1) * dw) -
+                             std::max(full_x * sw, int64_t(sx) * dw);
+          r0 += uint32_t(wx) * in_row[0];
+          r1 += uint32_t(wx) * in_row[1];
+          r2 += uint32_t(wx) * in_row[2];
+          r3 += uint32_t(wx) * in_row[3];
+        }
+        c0 += uint64_t(r0) * uint64_t(wy);
+        c1 += uint64_t(r1) * uint64_t(wy);
+        c2 += uint64_t(r2) * uint64_t(wy);
+        c3 += uint64_t(r3) * uint64_t(wy);
+      }
+      uint8_t* out = out_row + size_t(dx) * 4u;
+      out[0] = uint8_t((c0 + total / 2u) / total);
+      out[1] = uint8_t((c1 + total / 2u) / total);
+      out[2] = uint8_t((c2 + total / 2u) / total);
+      out[3] = uint8_t((c3 + total / 2u) / total);
+    }
+  }
+}
+
 /** Area-averages a tightly packed straight-alpha RGBA image, weighting color by alpha so transparent pixels do not darken edges. */
 inline void scaleStraightAlphaRgba(const uint8_t* src, int src_w, int src_h, uint8_t* dst, int dst_w, int dst_h) {
   if (src_w <= 0 || src_h <= 0 || dst_w <= 0 || dst_h <= 0) return;

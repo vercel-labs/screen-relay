@@ -26,6 +26,12 @@
 #include <netinet/in.h>
 #include <linux/tcp.h>
 #endif
+#if LWS_LIBRARY_VERSION_NUMBER < 4003002 && !defined(_WIN32)
+#include <cerrno>
+#ifndef __linux__
+#include <sys/socket.h>
+#endif
+#endif
 
 namespace relay {
 namespace {
@@ -83,6 +89,12 @@ Server::Server(Config settings)
           backendFor(config.backend).capture,
           [w = wake] { w->cancel(); }) {
   hub.setAudioPolicy(config.audio_policy);
+  hub.setDamageSink([this](DamageEvent event) {
+    if (damage.publish(std::move(event))) wake->cancel();
+  });
+  hub.setDamageReadySink([this](uint64_t epoch, int width, int height) {
+    if (damage.markArmed(epoch, width, height)) wake->cancel();
+  });
 }
 
 Server::ViewerSlot* Server::slotFor(lws* wsi) {
@@ -357,6 +369,26 @@ void Server::end() {
   endRtc();
   endControl();
   for (auto& slot : viewers) if (slot.viewer) endStream(slot.viewer);
+  hub.setDamageObserved(false);
+  hub.setDamageReadySink({});
+  hub.setDamageSink({});
+  damage.closeAll();
+  damage_clients.clear();
+}
+
+namespace {
+/** Marks an /events client closed; its timer callback then ends the stream. */
+void evictDamageClient(lws* client) {
+  if (auto* response = static_cast<HttpResponse*>(lws_wsi_user(client))) response->closing = true;
+  lws_set_timer_usecs(client, 1);
+}
+}  // namespace
+
+void Server::dropDamageClients() {
+  if (damage_clients.empty()) return;
+  damage.closeAll();
+  hub.setDamageObserved(false);
+  for (lws* client : damage_clients) evictDamageClient(client);
 }
 
 void Server::expireGrants() {
@@ -370,6 +402,7 @@ void Server::expireGrants() {
     evict(slot.viewer, LWS_CLOSE_STATUS_POLICY_VIOLATION, "grant ended");
     endStream(slot.viewer);
   }
+  for (lws* client : damage_clients) if (expired(client)) evictDamageClient(client);
 #ifdef RELAY_RTC
   if (rtc.hasOffer() && rtc.offer.grant_id && !grants.active(rtc.offer.grant_id, now)) {
     abortPendingRtc(true, LWS_CLOSE_STATUS_POLICY_VIOLATION, "grant ended");
@@ -389,6 +422,24 @@ void Server::expireGrants() {
   }
   assignRtcInput();
 #endif
+  if (!damage_clients.empty() && !hub.error().empty()) {
+    dropDamageClients();
+  }
+#if LWS_LIBRARY_VERSION_NUMBER < 4003002 && !defined(_WIN32)
+  for (lws* client : damage_clients) {
+    auto* response = static_cast<HttpResponse*>(lws_wsi_user(client));
+    if (!response || response->closing) continue;
+    const int fd = lws_get_socket_fd(client);
+    if (fd < 0) continue;
+    char peek = 0;
+    const ssize_t n = ::recv(fd, &peek, 1, MSG_PEEK | MSG_DONTWAIT);
+    if (n >= 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
+      response->closing = true;
+      lws_callback_on_writable(client);
+      lws_set_timer_usecs(client, 1);
+    }
+  }
+#endif
 }
 
 bool Server::rotateToken(bool revoke_all_grants, size_t& revoked_count) {
@@ -406,6 +457,7 @@ bool Server::rotateToken(bool revoke_all_grants, size_t& revoked_count) {
     evict(slot.viewer, LWS_CLOSE_STATUS_POLICY_VIOLATION, "token rotated");
     endStream(slot.viewer);
   }
+  for (lws* client : damage_clients) if (is_master(client)) evictDamageClient(client);
 #ifdef RELAY_RTC
   if (rtc.hasOffer() && !rtc.offer.grant_id) {
     abortPendingRtc(true, LWS_CLOSE_STATUS_POLICY_VIOLATION, "token rotated");
@@ -812,9 +864,13 @@ bool backendCall(Fn&& call) {
 /// Reads the URI's query into name/value pairs; false when a fragment is too long to be valid.
 bool queryArguments(lws* wsi, std::vector<std::pair<std::string, std::string>>& args) {
   char fragment[256];
-  for (int index = 0; lws_hdr_fragment_length(wsi, WSI_TOKEN_HTTP_URI_ARGS, index) > 0; ++index) {
+  for (int index = 0;; ++index) {
+    const int frag_len = lws_hdr_fragment_length(wsi, WSI_TOKEN_HTTP_URI_ARGS, index);
+    if (frag_len >= int(sizeof(fragment))) return false;
     const int length = lws_hdr_copy_fragment(wsi, fragment, sizeof(fragment), WSI_TOKEN_HTTP_URI_ARGS, index);
-    if (length < 0) return false;
+    if (length == -2) return false;
+    if (length < 0) break;
+    if (length == 0) continue;
     const std::string pair(fragment, size_t(length));
     const auto equals = pair.find('=');
     if (equals == std::string::npos) args.emplace_back(pair, std::string{});
@@ -844,6 +900,23 @@ void closeScreenshot(Server* server, lws* wsi, HttpResponse* response) {
     if (response && response->image) server->screenshot.finish();
   }
   if (response) { delete response->image; response->image = nullptr; response->offset = 0; }
+}
+/// Releases an SSE client's subscription and turns damage observation off when it was the last one.
+void closeDamageClient(Server* s, lws* wsi, HttpResponse* response) {
+  if (!response || !response->damage_subscriber) return;
+  const uint64_t id = response->damage_subscriber;
+  response->damage_subscriber = 0;
+  response->damage_write_waiting = false;
+  response->closing = false;
+  delete response->damage_payload;
+  response->damage_payload = nullptr;
+  response->offset = 0;
+  lws_set_timer_usecs(wsi, -1);
+  s->damage_clients.erase(std::remove(s->damage_clients.begin(), s->damage_clients.end(), wsi),
+                          s->damage_clients.end());
+  bool last = false;
+  s->damage.unsubscribe(id, last);
+  if (last) s->hub.setDamageObserved(false);
 }
 int inputResponse(lws* wsi, HttpResponse* response, Server* s) {
   const bool complete = response->input_length == response->input_expected;
@@ -1066,7 +1139,7 @@ int serve(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t le
     case LWS_CALLBACK_HTTP: {
       const std::string path(static_cast<const char*>(in), len);
       auto* response = static_cast<HttpResponse*>(user);
-      if (response) { response->input_reply = false; response->input_headers = false; response->clip_request = false; response->reply_status = 0; response->rtc_offer = false; response->rtc_session_id = 0; response->grant_id = 0; response->auth_epoch = 0; response->guest = false; }
+      if (response) { response->input_reply = false; response->input_headers = false; response->clip_request = false; response->reply_status = 0; response->rtc_offer = false; response->rtc_session_id = 0; response->grant_id = 0; response->auth_epoch = 0; response->guest = false; response->damage_write_waiting = false; }
       const bool admin_vhost = onAdminVhost(*s, wsi);
       if (admin_vhost && path != "/token" && path != "/grants" && path.rfind("/grants/", 0) != 0 &&
           path != "/health" && path != "/capabilities") {
@@ -1399,7 +1472,7 @@ int serve(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t le
         s->expireGrants();
         return jsonResponse(wsi, response, HTTP_STATUS_OK, "{\"revoked\":true}");
       }
-      if (path == "/metrics" || path == "/capabilities" || path == "/screenshot.png" || path == "/windows" || path == "/health") {
+      if (path == "/metrics" || path == "/capabilities" || path == "/screenshot.png" || path == "/screenshot" || path == "/windows" || path == "/health" || path == "/events") {
         if (lws_hdr_total_length(wsi, WSI_TOKEN_GET_URI) <= 0) {
           return errorResponse(wsi, response, HTTP_STATUS_METHOD_NOT_ALLOWED, "method_not_allowed");
         }
@@ -1417,9 +1490,11 @@ int serve(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t le
             return errorResponse(wsi, response, HTTP_STATUS_SERVICE_UNAVAILABLE, "backend_unavailable");
           return jsonResponse(wsi, response, HTTP_STATUS_OK, json);
         }
-        if (path == "/screenshot.png") {
+        if (path == "/screenshot.png" || path == "/screenshot") {
           std::vector<std::pair<std::string, std::string>> args;
           if (!queryArguments(wsi, args)) return errorResponse(wsi, response, HTTP_STATUS_BAD_REQUEST, "invalid_query");
+          ScreenshotOptions options;
+          if (!parseScreenshotOptions(args, options)) return errorResponse(wsi, response, HTTP_STATUS_BAD_REQUEST, "invalid_query");
           CropRect rect;
           std::string regionError;
           const std::string* window = nullptr;
@@ -1446,11 +1521,43 @@ int serve(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t le
                                        int(s->height), rect, regionError)) {
             return errorResponse(wsi, response, HTTP_STATUS_BAD_REQUEST, "invalid_region");
           }
-          if (s->screenshot_client || !s->screenshot.request(rect)) {
+          if (s->screenshot_client || !s->screenshot.request(ScreenshotRequest{rect, options})) {
             return errorResponse(wsi, response, HTTP_STATUS_SERVICE_UNAVAILABLE, "busy");
           }
           s->screenshot_client = wsi; response->image_headers = false; response->offset = 0;
           lws_set_timer_usecs(wsi, 5000000); return 0;
+        }
+        if (path == "/events") {
+          if (!response) return -1;
+          if (!s->hub.error().empty()) {
+            return errorResponse(wsi, response, HTTP_STATUS_SERVICE_UNAVAILABLE, "capture_unavailable");
+          }
+          uint64_t first_epoch = 0;
+          const uint64_t id = s->damage.subscribe(int(s->width), int(s->height), first_epoch);
+          if (id == 0) return errorResponse(wsi, response, HTTP_STATUS_SERVICE_UNAVAILABLE, "busy");
+          unsigned char header[LWS_PRE + 512], *start = header + LWS_PRE, *next = start,
+              *end = header + sizeof(header) - 1;
+          if (lws_add_http_common_headers(wsi, HTTP_STATUS_OK, "text/event-stream",
+                                          LWS_ILLEGAL_HTTP_CONTENT_LEN, &next, end) ||
+              lws_add_http_header_by_name(wsi, reinterpret_cast<const unsigned char*>("cache-control:"),
+                                          reinterpret_cast<const unsigned char*>("no-store"), 8, &next, end) ||
+              lws_add_http_header_by_name(wsi, reinterpret_cast<const unsigned char*>("x-accel-buffering:"),
+                                          reinterpret_cast<const unsigned char*>("no"), 2, &next, end) ||
+              lws_finalize_write_http_header(wsi, start, &next, end)) {
+            bool last = false;
+            s->damage.unsubscribe(id, last);
+            return -1;
+          }
+          lws_http_mark_sse(wsi);
+          response->damage_subscriber = id;
+          response->damage_payload = nullptr;
+          response->offset = 0;
+          s->damage_clients.push_back(wsi);
+          if (first_epoch) s->hub.setDamageObserved(true, first_epoch);
+          response->damage_write_waiting = true;
+          lws_set_timer_usecs(wsi, DamageStream::keepalive_interval_us);
+          if (s->damage.hasPending(id)) lws_callback_on_writable(wsi);
+          return 0;
         }
         const std::string backend_name = s->input->name();
         const auto stats = s->hub.stats();
@@ -1467,10 +1574,10 @@ int serve(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t le
             "\",\"width\":" + std::to_string(s->width) + ",\"height\":" + std::to_string(s->height) +
             ",\"fps\":" + std::to_string(s->config.fps) +
             ",\"input\":{\"keyboard\":true,\"pointer\":true,\"buttons\":true,\"wheel\":true}," +
-            "\"screenshot\":\"/screenshot.png\",\"screenshot_region\":true" +
+            "\"screenshot\":\"/screenshot.png\",\"screenshot_region\":true,\"screenshot_formats\":[\"png\",\"jpeg\"]" +
             (backend.windows ? ",\"windows\":\"/windows\"" : "") +
             (backend.clips ? ",\"clips\":\"/clips\"" : "") +
-            ",\"health\":\"/health\",\"control\":\"/control\",\"wayland\":" +
+            ",\"health\":\"/health\",\"events\":\"/events\",\"control\":\"/control\",\"wayland\":" +
             (backend_name == "wayland" ? "true" : "false") +
             ",\"max_input_pending\":32,\"cursor\":" + (stats.cursor_supported ? "true" : "false") +
             ",\"encoder\":" + jsonString(stats.encoder) +
@@ -1512,6 +1619,50 @@ int serve(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t le
     case LWS_CALLBACK_HTTP_WRITEABLE: {
       auto* response = static_cast<HttpResponse*>(user);
       if (!response) return -1;
+      if (response->damage_subscriber) {
+        if (response->closing || !s->hub.error().empty()) {
+          closeDamageClient(s, wsi, response);
+          return -1;
+        }
+        const lws_filepos_t allowance = lws_get_peer_write_allowance(wsi);
+        if (allowance == 0) {
+          response->damage_write_waiting = response->damage_payload != nullptr ||
+                                           s->damage.hasPending(response->damage_subscriber) ||
+                                           s->damage.awaitingReady(response->damage_subscriber);
+          return 0;
+        }
+        bool more = false;
+        if (!response->damage_payload) {
+          std::string payload;
+          if (!s->damage.nextPayload(response->damage_subscriber, payload, more)) {
+            response->damage_write_waiting = s->damage.awaitingReady(response->damage_subscriber);
+            return 0;
+          }
+          response->damage_payload = new std::string(std::move(payload));
+          response->offset = 0;
+        }
+        const size_t remaining = response->damage_payload->size() - response->offset;
+        const size_t count = allowance > 0 ? std::min<size_t>(remaining, size_t(allowance)) : remaining;
+        std::vector<unsigned char> frame(LWS_PRE + count);
+        std::memcpy(frame.data() + LWS_PRE, response->damage_payload->data() + response->offset, count);
+        if (lws_write(wsi, frame.data() + LWS_PRE, count, LWS_WRITE_HTTP) != int(count)) {
+          closeDamageClient(s, wsi, response);
+          return -1;
+        }
+        response->offset += count;
+        if (response->offset >= response->damage_payload->size()) {
+          delete response->damage_payload;
+          response->damage_payload = nullptr;
+          response->offset = 0;
+        }
+        const bool pending_chunk = response->damage_payload != nullptr;
+        const bool partial = lws_partial_buffered(wsi) != 0;
+        if (!pending_chunk && !more) more = s->damage.hasPending(response->damage_subscriber);
+        lws_set_timer_usecs(wsi, DamageStream::keepalive_interval_us);
+        response->damage_write_waiting = pending_chunk || more || partial;
+        if (pending_chunk || more || partial) lws_callback_on_writable(wsi);
+        return 0;
+      }
       if (response->closing) return completeResponse(wsi, response);
       if (response->input_reply) {
         if (!response->input_headers) {
@@ -1582,7 +1733,8 @@ int serve(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t le
     }
     case LWS_CALLBACK_CLOSED_HTTP: {
       auto* response = static_cast<HttpResponse*>(user);
-      closeScreenshot(s, wsi, response); s->forgetInput(wsi); s->clipboard.forget(wsi);
+      closeScreenshot(s, wsi, response); closeDamageClient(s, wsi, response);
+      s->forgetInput(wsi); s->clipboard.forget(wsi);
 #ifdef RELAY_RTC
       if (response && response->rtc_offer) {
         s->rtc.offer_uploads.erase(response->guest ? response->grant_id : 0);
@@ -1758,6 +1910,15 @@ int serve(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t le
         lws_callback_on_writable(slot.viewer);
       }
       if (s->control) lws_callback_on_writable(s->control);
+      for (lws* client : s->damage_clients) {
+        auto* response = static_cast<HttpResponse*>(lws_wsi_user(client));
+        if (!response || !response->damage_subscriber || !s->damage.hasPending(response->damage_subscriber)) continue;
+        if (!response->damage_write_waiting) {
+          response->damage_write_waiting = true;
+          lws_set_timer_usecs(client, DamageStream::keepalive_interval_us);
+        }
+        lws_callback_on_writable(client);
+      }
 #ifdef RELAY_RTC
       if (s->rtc.offer.stage == Server::RtcOfferStage::gathering && s->rtc.offer.session) {
         std::string answer, error;
@@ -1947,7 +2108,8 @@ int serve(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t le
         lws_callback_on_writable(reply.client);
       }
       std::vector<uint8_t> image; std::string error;
-      if (s->screenshot.take(image, error)) {
+      ScreenshotFormat format = ScreenshotFormat::png;
+      if (s->screenshot.take(image, format, error)) {
         if (!s->screenshot_client) { s->screenshot.finish(); return 0; }
         auto* response = static_cast<HttpResponse*>(lws_wsi_user(s->screenshot_client));
         if (!response) { s->screenshot_client = nullptr; s->screenshot.finish(); return 0; }
@@ -1958,7 +2120,7 @@ int serve(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t le
           response->image_type = "application/json";
         } else {
           response->image_status = error.empty() ? HTTP_STATUS_OK : HTTP_STATUS_SERVICE_UNAVAILABLE;
-          response->image_type = error.empty() ? "image/png" : "application/json";
+          response->image_type = error.empty() ? screenshotContentType(format) : "application/json";
           if (!error.empty()) {
             std::cerr << "Screenshot failed: " << error << '\n';
             const std::string body = "{\"error\":\"screenshot_unavailable\"}";
@@ -2002,7 +2164,26 @@ int serve(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t le
         return 0;
       }
       if (s->control == wsi) return 0;
+      if (auto* response = static_cast<HttpResponse*>(user); response && response->damage_subscriber) {
+        if (response->closing || !s->hub.error().empty() || response->damage_write_waiting || lws_partial_buffered(wsi)) {
+          closeDamageClient(s, wsi, response);
+          return -1;
+        }
+        if (s->damage.markKeepalive(response->damage_subscriber)) {
+          response->damage_write_waiting = true;
+          lws_callback_on_writable(wsi);
+        }
+        lws_set_timer_usecs(wsi, DamageStream::keepalive_interval_us);
+        return 0;
+      }
       return -1;
+    case LWS_CALLBACK_HTTP_CONFIRM_UPGRADE: {
+      char upgrade[32];
+      const int n = lws_hdr_copy(wsi, upgrade, sizeof(upgrade), WSI_TOKEN_UPGRADE);
+      if (n <= 0 || n >= int(sizeof(upgrade))) return -1;
+      for (int i = 0; i < n; ++i) upgrade[i] = char(std::tolower(static_cast<unsigned char>(upgrade[i])));
+      return std::strcmp(upgrade, "websocket") == 0 ? 0 : -1;
+    }
     case LWS_CALLBACK_CLOSED:
       s->closing.erase(wsi);
       clearPreauth(s, wsi, static_cast<HttpResponse*>(user));

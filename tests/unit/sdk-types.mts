@@ -1,10 +1,21 @@
 // Compile-only consumer: this never connects to a desktop.
-import { connect, screenshot, capabilities, createClient, RelayError, type PcmChunk } from 'screen-relay';
+import {
+  connect, screenshot, capabilities, createClient, damageEvents, RelayError,
+  type PcmChunk, type ScreenshotFormat, type ScreenshotOptions, type DamageEvent, type DamageRect, type DamageEventStream,
+} from 'screen-relay';
 
 const checkTypes = async () => {
   const desktop = await connect({ url: 'http://127.0.0.1:18094', timeout: 5000 });
   const legacySurface: { width: number; height: number } = desktop.surface;
   const pixels: Uint8Array = await screenshot({ url: 'http://127.0.0.1:18094' });
+  const screenshotOptions: ScreenshotOptions = { width: 1024, format: 'jpeg', quality: 55 };
+  const jpeg: Uint8Array = await screenshot({ url: 'http://127.0.0.1:18094', ...screenshotOptions });
+  const clientShot: Uint8Array = await createClient().screenshot({ width: 1024, format: 'jpeg', quality: 55 });
+  const sessionShot: Uint8Array = await desktop.screenshot(undefined, { format: 'jpeg', quality: 70 });
+  // @ts-expect-error Only png and jpeg screenshot formats are accepted.
+  await screenshot({ format: 'webp' });
+  // @ts-expect-error Screenshot width is a number.
+  await screenshot({ width: '1024' });
   const width: number = (await capabilities()).width;
   const encoder: string | undefined = (await capabilities()).encoder;
   const hardwareEncoder: boolean | undefined = (await capabilities()).hardware_encoder;
@@ -12,6 +23,8 @@ const checkTypes = async () => {
   const rtc: boolean | undefined = (await capabilities()).rtc;
   const iceServers: number | undefined = (await capabilities()).ice_servers;
   const transferTier: string | undefined = (await capabilities()).transfer_tier;
+  const screenshotFormats: ScreenshotFormat[] | undefined = (await capabilities()).screenshot_formats;
+  const eventsEndpoint: string | undefined = (await capabilities()).events;
   // @ts-expect-error The encoder name is a string when present, not a number.
   const numericEncoder: number | undefined = (await capabilities()).encoder;
   await capabilities({ url: 'https://127.0.0.1:18094', ca: 'ca.pem' });
@@ -59,12 +72,31 @@ const checkTypes = async () => {
   await grantsClient.grants.create('watch', { ttl: '600' });
   // @ts-expect-error Grant ids are strings.
   await grantsClient.grants.revoke(1);
+  const stream: DamageEventStream = await damageEvents({ url: 'http://127.0.0.1:18094' });
+  const clientStream: DamageEventStream = await createClient().damageEvents({ signal: new AbortController().signal });
+  const streamSurface: { width: number; height: number } = stream.surface;
+  const streamIterable: AsyncIterable<DamageEvent> = stream;
+  for await (const event of stream) {
+    const sequence: number = event.sequence;
+    const eventTimestampUs: number = event.timestampUs;
+    const eventWidth: number = event.width;
+    const eventHeight: number = event.height;
+    const full: boolean = event.full;
+    const rects: DamageRect[] = event.rects;
+    // @ts-expect-error DamageEvent exposes timestampUs, not timestamp_us.
+    const wrongTimestamp = event.timestamp_us;
+    void sequence; void eventTimestampUs; void eventWidth; void eventHeight; void full; void rects; void wrongTimestamp;
+  }
+  stream.close();
+  clientStream.close();
   const error: Error = new RelayError('NETWORK_ERROR', 'Unavailable');
   desktop.close();
   audioSession.close();
   return {
-    pixels, width, encoder, hardwareEncoder, encoderState, rtc, iceServers, transferTier, numericEncoder, error,
-    legacySurface, output, written, unsubscribe, microphoneDemanded, microphoneInfo, audioSurface, recorded, injected,
+    pixels, jpeg, clientShot, sessionShot, width, encoder, hardwareEncoder, encoderState, rtc, iceServers, transferTier,
+    screenshotFormats, eventsEndpoint, numericEncoder, error, legacySurface, output, written, unsubscribe,
+    microphoneDemanded, microphoneInfo, audioSurface, recorded, injected, stream, clientStream, streamSurface,
+    streamIterable,
     grantId, grantScope, grantTicket, grantTicketExpires, grantExpires, grantToken, firstGrantId, firstGrantRedeemed, revokedGrants,
   };
 };

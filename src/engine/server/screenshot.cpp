@@ -3,6 +3,7 @@
 #include "server.hpp"
 #include "core/capture-source.hpp"
 #include "core/image-scale.hpp"
+#include "core/jpeg-encode.hpp"
 #include "core/png-fit.hpp"
 #include "core/surface-budget.hpp"
 #include <libwebsockets.h>
@@ -12,7 +13,7 @@
 
 namespace relay {
 namespace {
-constexpr size_t max_png_bytes = 8u * 1024u * 1024u;
+constexpr size_t max_screenshot_bytes = 8u * 1024u * 1024u;
 
 void require(bool ok, const char* error) {
   if (!ok) throw std::runtime_error(error);
@@ -58,7 +59,8 @@ struct Resources {
     return scaledRegion(image, scaleTableForRect(table, {rect.x, rect.y, rect.width, rect.height}));
   }
 
-  std::vector<uint8_t> capture(const CropRect& rect) {
+  std::vector<uint8_t> capture(const ScreenshotRequest& request) {
+    const CropRect& rect = request.region;
     source->drainDamage();
     const FrameView image = source->capture();
     require(image.data && image.x == 0 && image.y == 0 && image.width == plan.source_width &&
@@ -72,14 +74,30 @@ struct Resources {
     if (!whole_frame) {
       require(validCrop(rect, plan.stream_width, plan.stream_height), "region is outside the captured frame");
     }
-    const FrameView view = region(image, rect, whole_frame);
-    auto encoded = encodeBoundedPng(view, max_png_bytes);
-    if (!encoded.ok()) throw std::runtime_error(encoded.error);
-    if (encoded.state == PngFitState::encoded_scaled) {
-      std::fprintf(stderr, "screenshot: scaled %dx%d to %dx%d to fit 8 MiB PNG limit\n",
-                   view.width, view.height, encoded.width, encoded.height);
+    FrameView view = region(image, rect, whole_frame);
+    std::vector<uint8_t> scaled;
+    int dst_w = 0, dst_h = 0;
+    if (scaledScreenshotSize(view.width, view.height, request.options.max_width, dst_w, dst_h)) {
+      scaled.resize(size_t(dst_w) * size_t(dst_h) * 4u);
+      scaleWeightedRgbaFrame(view.data, view.stride, view.width, view.height, scaled.data(), dst_w * 4, dst_w, dst_h);
+      view = FrameView{scaled.data(), dst_w * 4, dst_w, dst_h, view.format};
     }
-    return std::move(encoded.png);
+    if (request.options.format == ScreenshotFormat::jpeg) {
+      auto jpeg = encodeBoundedJpeg(view, request.options.quality, max_screenshot_bytes);
+      if (!jpeg.ok()) throw std::runtime_error(jpeg.error);
+      if (jpeg.state == JpegEncodeState::encoded_scaled) {
+        std::fprintf(stderr, "screenshot: scaled %dx%d to %dx%d to fit 8 MiB JPEG limit\n",
+                     view.width, view.height, jpeg.width, jpeg.height);
+      }
+      return std::move(jpeg.jpeg);
+    }
+    auto png = encodeBoundedPng(view, max_screenshot_bytes);
+    if (!png.ok()) throw std::runtime_error(png.error);
+    if (png.state == PngFitState::encoded_scaled) {
+      std::fprintf(stderr, "screenshot: scaled %dx%d to %dx%d to fit 8 MiB PNG limit\n",
+                   view.width, view.height, png.width, png.height);
+    }
+    return std::move(png.png);
   }
 };
 }  // namespace
@@ -88,19 +106,20 @@ void Screenshot::start(lws_context* context) {
   worker_ = std::thread([this, context] { run(context); });
 }
 
-bool Screenshot::request(const CropRect& rect) {
+bool Screenshot::request(const ScreenshotRequest& request) {
   std::lock_guard<std::mutex> lock(mutex_);
   if (busy_ || stopping_) return false;
   busy_ = requested_ = true;
-  rect_ = rect;
+  pending_request_ = request;
   ready_.notify_one();
   return true;
 }
 
-bool Screenshot::take(std::vector<uint8_t>& bytes, std::string& error) {
+bool Screenshot::take(std::vector<uint8_t>& image, ScreenshotFormat& format, std::string& error) {
   std::lock_guard<std::mutex> lock(mutex_);
   if (!complete_) return false;
-  bytes = std::move(bytes_);
+  image = std::move(bytes_);
+  format = ready_format_;
   error = std::move(error_);
   complete_ = false;
   return true;
@@ -127,13 +146,13 @@ void Screenshot::run(lws_context* context) {
   const double stream_scale = server->config.stream_scale;
   std::unique_ptr<Resources> resources;
   for (;;) {
-    CropRect rect;
+    ScreenshotRequest request;
     {
       std::unique_lock<std::mutex> lock(mutex_);
       ready_.wait(lock, [this] { return stopping_ || requested_; });
       if (stopping_) return;
       requested_ = false;
-      rect = rect_;
+      request = pending_request_;
     }
     std::vector<uint8_t> result;
     std::string error;
@@ -143,7 +162,7 @@ void Screenshot::run(lws_context* context) {
         resources = std::make_unique<Resources>();
         resources->init(backend, fps, stream_scale);
       }
-      result = resources->capture(rect);
+      result = resources->capture(request);
     } catch (const std::exception& failure) {
       error = failure.what();
       resources.reset();
@@ -152,6 +171,7 @@ void Screenshot::run(lws_context* context) {
       std::lock_guard<std::mutex> lock(mutex_);
       bytes_ = std::move(result);
       error_ = std::move(error);
+      ready_format_ = request.options.format;
       complete_ = true;
     }
     lws_cancel_service(context);

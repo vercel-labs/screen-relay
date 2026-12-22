@@ -561,16 +561,33 @@ class MacCapture final : public CaptureSource {
     ready.consume();
     return pendingFull || !pending.empty();
   }
+  DamageReport consumeDamage() override {
+    std::lock_guard<std::mutex> stateLock(state->mutex);
+    if (!state->failure.empty()) throw std::runtime_error(state->failure);
+    if (state->resize_epoch != seen_epoch) return {DamageKind::none, {}};
+    std::lock_guard<std::mutex> lock(mutex);
+    if (pendingFull) {
+      pendingFull = false;
+      pending.clear();
+      return {DamageKind::full, {}};
+    }
+    if (!pending.empty()) {
+      DamageReport report{DamageKind::rects, std::move(pending)};
+      pending.clear();
+      return report;
+    }
+    return {DamageKind::none, {}};
+  }
+  DamageReport captureDamage() override {
+    std::lock_guard<std::mutex> lock(mutex);
+    DamageReport report = std::move(last_capture_damage);
+    last_capture_damage = {};
+    return report;
+  }
   FrameView capture() override { return captureChanged(true); }
   FrameView captureNative(bool full) override {
     std::vector<DamageRect> rects;
-    {
-      std::lock_guard<std::mutex> lock(mutex);
-      lastFull = full || pendingFull;
-      rects.swap(pending);
-      pendingFull = false;
-      last = lastFull ? std::vector<DamageRect>{} : rects;
-    }
+    takeCapturePending(full, rects);
     CVPixelBufferRef buffer = acquireLatestBuffer();
     return {nullptr, width * 4, width, height, PixelFormat::BGRA, 0, 0, buffer};
   }
@@ -579,13 +596,7 @@ class MacCapture final : public CaptureSource {
   }
   FrameView captureChanged(bool full) override {
     std::vector<DamageRect> rects;
-    {
-      std::lock_guard<std::mutex> lock(mutex);
-      lastFull = full || pendingFull || front.empty();
-      rects.swap(pending);
-      pendingFull = false;
-      last = lastFull ? std::vector<DamageRect>{} : rects;
-    }
+    takeCapturePending(full || front.empty(), rects);
     CVPixelBufferRef buffer = acquireLatestBuffer();
     struct BufferGuard {
       CVPixelBufferRef ref;
@@ -628,6 +639,17 @@ class MacCapture final : public CaptureSource {
     ready.signal();
   }
  private:
+  void takeCapturePending(bool full, std::vector<DamageRect>& rects) {
+    std::lock_guard<std::mutex> lock(mutex);
+    const bool had_full = pendingFull;
+    lastFull = full || pendingFull;
+    rects.swap(pending);
+    pendingFull = false;
+    last = lastFull ? std::vector<DamageRect>{} : rects;
+    if (had_full) last_capture_damage = {DamageKind::full, {}};
+    else if (!rects.empty()) last_capture_damage = {DamageKind::rects, rects};
+    else last_capture_damage = {DamageKind::none, {}};
+  }
   CVPixelBufferRef acquireLatestBuffer() {
     std::lock_guard<std::mutex> lock(state->mutex);
     if (!state->failure.empty()) throw std::runtime_error(state->failure);
@@ -647,6 +669,7 @@ class MacCapture final : public CaptureSource {
   std::vector<uint8_t> front;
   std::vector<DamageRect> pending, last;
   bool pendingFull = true, lastFull = true;
+  DamageReport last_capture_damage;
 };
 
 /** Converts ScreenCaptureKit dirty rectangles to clipped pixel damage, or returns false when unavailable. */
