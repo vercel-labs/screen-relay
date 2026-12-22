@@ -39,6 +39,7 @@ setClipboard(text): Promise<void>                  // UTF-8, up to 256 KiB; '' c
 recordAudio({ durationMs }): Promise<Uint8Array>   // 48 kHz stereo 16-bit WAV, 1 to 600000 ms
 injectAudio(data, { format? }): Promise<{ durationMs }>  // plays into the microphone; WAV or raw pcm-s16le
 damageEvents({ signal }?): Promise<DamageEventStream>  // desktop damage events from GET /events
+frames(options?): AsyncGenerator<ScreenFrame>      // screenshots when the screen changes
 ```
 
 `ScreenshotOptions` is `{ width?: number; format?: 'png' | 'jpeg'; quality?: number }`. `width` is 1 to 16384, keeps the aspect ratio, and never upscales. `quality` is 1 to 100, defaults to 75, and requires `format: 'jpeg'`. Invalid values reject with `invalid_option`.
@@ -142,6 +143,24 @@ AsyncIterable<DamageEvent>       // sequence, timestampUs, width, height, full, 
 - The SDK buffers up to 64 unread events locally; further overflow coalesces into a single `full: true` tail event, so consumers do not silently miss screen changes.
 - The engine sends a `: keepalive` comment every 15 seconds on an idle connection.
 - Breaking out of iteration also closes the stream. Damage events do not need input control.
+
+## Frames on change
+
+`client.frames(options)` yields a screenshot at the start (`reason: 'initial'`), after each settled change (`'change'`), and every `maxIdleMs` while too little changes (`'idle'`). Use it instead of polling `screenshot()`, and skip `idle` frames to save vision tokens.
+
+```ts
+for await (const frame of client.frames({ width: 1280 })) {
+  if (frame.reason === 'idle') continue;
+  // frame.image, changedPct, rects, width, height, sequence
+}
+```
+
+- Options: `minChangedPct` (0.01), `debounceMs` (80), `maxWaitMs` (250), `maxIdleMs` (5000), `signal`, and the `ScreenshotOptions` fields, with `format` defaulting to `jpeg`.
+- `rects` uses desktop pixels (`width` by `height`), even when `image` is scaled down.
+- Each image is taken when the loop asks for it, so a slow loop gets the current screen.
+- An `idle` frame after an input means little or nothing changed. It does not prove that the app froze.
+- On Android, every change is reported as the whole screen, so `minChangedPct` does not filter small changes.
+- Break out of the loop to stop, or abort `signal` to stop while it waits.
 
 ## Errors
 
