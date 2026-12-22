@@ -118,7 +118,7 @@ try {
   cdpPort = Number(new URL(cdpUrl).port);
   assert.ok(Number.isInteger(cdpPort) && cdpPort > 0, `could not read a CDP port from "${cdpUrl}"`);
 
-  function viewer() {
+  function readViewer() {
     return evalJs(`({
       drawn: window.nativeStats?.drawn ?? 0,
       decodeerrors: window.nativeStats?.decodeerrors ?? -1,
@@ -129,7 +129,7 @@ try {
     })`);
   }
   try {
-    await poll(() => viewer(), (view) => view.drawn > 0, 30000, 'the viewer drew no frames');
+    await poll(() => readViewer(), (view) => view.drawn > 0, 30000, 'the viewer drew no frames');
   } catch {
     let statusText = null;
     try {
@@ -137,7 +137,7 @@ try {
     } catch {}
     assert.fail(`the viewer drew no frames: ${statusText || 'no status text'}`);
   }
-  const view = viewer();
+  const view = readViewer();
   assert.ok(view.drawn > 0, `the viewer drew ${view.drawn} frames`);
   assert.equal(view.decodeerrors, 0, `the viewer reported ${view.decodeerrors} decode errors`);
   assert.equal(view.width, 1920, `the canvas is ${view.width} pixels wide, expected 1920`);
@@ -154,14 +154,14 @@ try {
       watcher.addEventListener('message', () => { clearTimeout(timer); resolve(); }, { once: true });
       watcher.addEventListener('error', () => { clearTimeout(timer); reject(new Error('the second viewer could not connect')); }, { once: true });
     });
-    assert.equal(viewer().status, 'Live · you have control');
+    assert.equal(readViewer().status, 'Live · you have control');
   } finally {
     watcher.close();
   }
 
   browser(['click', '#toolbar-toggle']);
   browser(['click', '[data-action="control"]']);
-  await poll(() => viewer(), (view) => view.status === 'Live · view only' && view.control === 'false', 15000,
+  await poll(() => readViewer(), (view) => view.status === 'Live · view only' && view.control === 'false', 15000,
     'the first viewer did not release control');
 
   const box = evalJs(`(() => {
@@ -224,7 +224,7 @@ try {
 
   browser(['click', '[data-action="control"]']);
   await poll(
-    () => viewer(),
+    () => readViewer(),
     (state) => state.status === 'Live · you have control' && state.control === 'true',
     15000,
     'the viewer did not take control',
@@ -280,7 +280,7 @@ try {
 
   browser(['click', '[data-action="control"]']);
   await poll(
-    () => viewer(),
+    () => readViewer(),
     (state) => state.status === 'Live · view only' && state.control === 'false',
     15000,
     'the viewer did not release control',
