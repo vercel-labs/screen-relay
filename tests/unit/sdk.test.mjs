@@ -958,6 +958,17 @@ test('frames cap constant motion at maxWaitMs, keep damage from a capture, and s
     };
     assert.equal((await frames.next()).value.changedPct, 100);
     assert.equal(engine.shots.length, taken + 4);
+
+    engine.onShot = undefined;
+    const size = 1024;
+    const bands = Array.from({ length: 256 }, (_, i) => rect(i * 4, 0, 2, size));
+    engine.damage([], { full: true, size });
+    await frames.next();
+    const sentAt = performance.now();
+    for (let i = 0; i < 256; i += 64) engine.damage(bands.slice(i, i + 64), { size });
+    engine.damage(Array.from({ length: 64 }, (_, i) => rect(0, i * 8, size, 4)), { size });
+    assert.equal((await frames.next()).value.rects.length, 1);
+    assert.ok(performance.now() - sentAt < 1500, 'crossing bands do not stall the client');
     await frames.return();
   });
 });

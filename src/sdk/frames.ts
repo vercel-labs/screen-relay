@@ -41,6 +41,13 @@ function uncovered(rect: DamageRect, cover: DamageRect): DamageRect[] {
   ].filter(part => part.width > 0 && part.height > 0);
 }
 
+/** Returns the smallest rectangle that contains every one of `rects`. */
+function bounds(rects: DamageRect[]): DamageRect {
+  const x = Math.min(...rects.map(rect => rect.x)), y = Math.min(...rects.map(rect => rect.y));
+  const right = Math.max(...rects.map(rect => rect.x + rect.width)), bottom = Math.max(...rects.map(rect => rect.y + rect.height));
+  return { x, y, width: right - x, height: bottom - y };
+}
+
 /** The screen area changed since a frame, held as rectangles that never overlap so that no pixel counts twice. */
 class Change {
   rects: DamageRect[] = [];
@@ -58,21 +65,14 @@ class Change {
     return this;
   }
 
+  /** Adds each rectangle's new area, and falls back to one bounding box above `MAX_RECTS`. */
   add(rects: DamageRect[]): void {
     for (const rect of rects) {
       let parts = [rect];
       for (const known of this.rects) parts = parts.flatMap(part => uncovered(part, known));
       this.rects.push(...parts);
+      if (this.rects.length > MAX_RECTS) this.rects = [bounds(this.rects)];
     }
-    if (this.rects.length <= MAX_RECTS) return;
-    let left = this.width, top = this.height, right = 0, bottom = 0;
-    for (const rect of this.rects) {
-      left = Math.min(left, rect.x);
-      top = Math.min(top, rect.y);
-      right = Math.max(right, rect.x + rect.width);
-      bottom = Math.max(bottom, rect.y + rect.height);
-    }
-    this.rects = [{ x: left, y: top, width: right - left, height: bottom - top }];
   }
 }
 
