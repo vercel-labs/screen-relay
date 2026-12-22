@@ -1,8 +1,55 @@
 # screen-relay
 
-## 0.2.0
+## 0.3.0
 
 <!-- release:start -->
+
+### Breaking Changes
+
+- **First-frame WebSocket authentication** replaces the `bearer.<token>` WebSocket subprotocol: clients must connect with the `nsl1` subprotocol only and send a 52-byte binary NSL1 type 12 authentication frame within 2 seconds, or the engine closes the connection with `1008 unauthorized` (#146)
+- **Viewer response headers** now set `Content-Security-Policy` with `script-src 'self' blob:`, blocking inline `<script>` elements and inline `on*` event attributes in custom viewer pages (#144)
+- **One-time redemption tickets** replace single-connection grants (`connections=1`): exchange a ticket once at `POST /redeem` for a scoped session token (#145)
+
+### New Features
+
+- Added the **Linux Android backend** (`--backend android`) for streaming and controlling native Android runtimes over a Unix socket and input FIFO, with opt-in ARM64 NEON damage tracking (#109, #179)
+- Added **one-time join links, grant commands, and live token rotation** across the engine, viewer, CLI, and Node SDK (`screen-relay link`, `screen-relay grants`, and `screen-relay token rotate`) (#145, #147, #148)
+- Added **JPEG screenshots and resize options**: `/screenshot`, the CLI, and the Node SDK accept `format`, `quality`, and `width` parameters (#171, #172, #175)
+- Added **desktop damage events**: subscribe to opt-in `GET /events` server-sent events from HTTP, the CLI, or the Node SDK to observe changed regions across capture backends (#173, #174, #175)
+- Added **display scaling** via `stream.scale` to stream a display at a fraction of its native resolution (#157)
+- Added **dynamic display resize** via XRandR on X11 and continuous streaming across display size changes on macOS (#158, #159)
+- Added **region and window screenshots, window listing, and clip recording** (#113)
+- Added **capture health reporting and stalled capture recovery**, keeping the display awake while streaming (#114)
+
+### Bug Fixes
+
+- Fixed **crashes when cropping scaled screenshots** (#180)
+- Fixed **fatal encoder crashes** and preserved scaled shadow damage across frames (#162)
+- Fixed **proxy bitrate drops**, high-DPI VBV floor calculations, and invalid input logging (#155)
+- Fixed **macOS mouse wheel scrolling** to send 100 pixels per notch (#156)
+- Fixed **view-only WebRTC clipboard access** by disabling clipboard subscriptions and gating host writes for view-only viewers (#151)
+- Fixed **Android frame reads** by guarding shared-memory reads with shrink-seal checks and bounded reads (#153)
+
+### Improvements
+
+- **Virtual display lifecycle** owns one virtual display per session and stops screen capture synchronously on shutdown (#112)
+- **Viewer and SDK performance** reuses frame buffers across transports, caches viewer canvas geometry and SDK capabilities, and lowers timer churn (#161, #166, #167)
+- **Capture and encoding throughput** vectorizes RGBA area scaling with NEON and SSE2, speeds up PNG filtering and compression, adds x264 VBV hysteresis and SIMD NV12 conversion, and elects the flow driver from current input ownership (#152, #163, #164, #165, #168)
+- **Engine builds and releases** compile object files in parallel with header dependency tracking and publish npm, PyPI, and GitHub releases from one approval (#139, #169)
+
+### Documentation
+
+- Added **authentication, grant, screenshot, and event guides** covering one-time join links, token rotation, first-frame WebSocket authentication, JPEG screenshots, and `/events` SSE (#149, #175)
+
+### Contributors
+
+- @ctate
+- @lahfir
+- @Railly
+
+<!-- release:end -->
+
+## 0.2.0
 
 ### New Features
 
@@ -32,8 +79,6 @@
 - @erulkey
 - @lahfir
 - @scotttrinh
-
-<!-- release:end -->
 
 ## 0.1.6
 
