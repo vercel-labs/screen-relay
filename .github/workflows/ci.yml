@@ -404,21 +404,68 @@ jobs:
           "${{ matrix.image }}"
           sh -c '${{ matrix.setup }} npm install -g /src/screen-relay.tgz && screen-relay install --yes && screen-relay install --backend wayland --desktop none --yes --json | grep -Eq "x11.{3}wayland" && screen-relay install --backend all --desktop none --yes && SCREEN_RELAY_BACKEND=wayland screen-relay doctor'
 
+  android-pack:
+    name: Android package build (${{ matrix.runner }})
+    strategy:
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .node-version
+          cache: npm
+      - name: Install Android engine build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config \
+            libx264-dev libwebsockets-dev zlib1g-dev
+      - run: npm ci --ignore-scripts
+      - run: npm run build
+      - name: Verify packed tarball builds the Android engine and ships the viewer
+        run: |
+          set -euo pipefail
+          tarball=$(npm pack)
+          work=$(mktemp -d)
+          trap 'rm -rf "$work" "$tarball"' EXIT
+          tar -xzf "$tarball" -C "$work"
+          pkg="$work/package"
+          for path in Makefile src/engine dist/viewer/viewer.js dist/viewer/index.html LICENSE THIRD-PARTY-NOTICES.md LICENSES; do
+            test -e "$pkg/$path" || { echo "Missing $path in packed npm tarball" >&2; exit 1; }
+          done
+          make -C "$pkg" -j"$(nproc)" RELAY_AUDIO=0 BACKENDS=android relay-engine
+          "$pkg/relay-engine" --help >/dev/null
+
   image:
     name: Docker image
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - run: docker build -t screen-relay .
       - run: docker run --rm --entrypoint screen-relay screen-relay doctor
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .node-version
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - run: npm run build
+      - name: Viewer end-to-end test
+        env:
+          SCREEN_RELAY_E2E_IMAGE: screen-relay
+          AGENT_BROWSER_EXECUTABLE_PATH: /usr/bin/google-chrome
+        run: npm run test:e2e
 
   ci:
     name: CI
     if: ${{ !cancelled() }}
-    needs: [version-sync, engine, engine-rtc, windows, windows-host, macos, node, python, python-windows, smoke, smoke-wayland, smoke-wayland-attach, macos-token-acl, install, image]
+    needs: [version-sync, engine, engine-rtc, windows, windows-host, macos, node, python, python-windows, smoke, smoke-wayland, smoke-wayland-attach, macos-token-acl, install, android-pack, image]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
