@@ -76,6 +76,7 @@ int main(int argc, char** argv) {
     relay::requireSurfaceSize(dimensions.first, dimensions.second);
     s.width = uint16_t(dimensions.first); s.height = uint16_t(dimensions.second);
   } catch (const std::exception& error) { std::cerr << error.what() << '\n'; s.hub.stop(); return 1; }
+  lws_set_log_level(LLL_ERR | LLL_USER, nullptr);
   lws_protocols protocols[] = {{"http", relay::callback, sizeof(relay::HttpResponse), 4096, 0, nullptr, 0},
                                {"nsl1", relay::callback, sizeof(relay::HttpResponse), 4096, 0, nullptr, 0},
                                {nullptr, nullptr, 0, 0, 0, nullptr, 0}};
