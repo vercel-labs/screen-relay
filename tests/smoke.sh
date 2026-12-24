@@ -126,7 +126,7 @@ step screenshot
 [ "$(field "$work/screenshot.json" outcome screenshot.width screenshot.height)" = 'saved 1280 720' ] || fail "screenshot is not 1280x720: $(cat "$work/screenshot.json")"
 
 step 'start xterm with mouse reporting'
-xterm -T relay-smoke -geometry 60x8+200+150 \
+LC_ALL=C.UTF-8 xterm -T relay-smoke -geometry 60x8+200+150 \
   -e sh -c "printf '\\033[?1000h'; exec cat > '$work/typed'" > "$work/xterm.log" 2>&1 &
 xterm_pid=$!
 geometry=''
@@ -173,6 +173,15 @@ sleep 1
 check='const d=require("fs").readFileSync(process.argv[1]); process.exit(d.includes(Buffer.from("\x1b[M")) && d.includes(Buffer.from("hello smoke\n")) ? 0 : 1);'
 for _ in $(seq 25); do node -e "$check" "$work/typed" && break; sleep 0.2; done
 node -e "$check" "$work/typed" || fail "xterm did not receive the click and text: $(od -c "$work/typed" | head -5)"
+step 'type text outside the keyboard layout'
+unlaid='가상 피씨에서 한글을 빠르게 입력하면 글자가 씹히는지 확인합니다 다람쥐 헌 쳇바퀴에 타고파'
+for _ in 1 2; do
+  "$relay" type --name "$name" "$unlaid" > "$work/stdout" || fail 'type outside the layout'
+  "$relay" key --name "$name" Enter || fail key
+done
+check='const [file, text] = process.argv.slice(1); process.exit(require("fs").readFileSync(file).includes(Buffer.from(`${text}\n${text}\n`)) ? 0 : 1);'
+for _ in $(seq 25); do node -e "$check" "$work/typed" "$unlaid" && break; sleep 0.2; done
+node -e "$check" "$work/typed" "$unlaid" || fail "xterm did not receive the text outside the layout: $(tail -c 400 "$work/typed")"
 "$relay" screenshot --name "$name" "$work/after.png" > "$work/stdout" || fail 'screenshot after input'
 [ "$(cat "$work/stdout")" = "$work/after.png" ] || fail 'screenshot did not print only its path'
 
