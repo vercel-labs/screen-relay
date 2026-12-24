@@ -1,4 +1,4 @@
-ARG BASE_IMAGE=node:26-trixie-slim@sha256:e6bedef217677b276c591795e169840edd9096dbf13f29df8ef8d1856b8820bc
+ARG BASE_IMAGE=node:26-trixie-slim@sha256:733cc443cf6497f7bbaa3e522c0367f36a806b53713eae68cbc28bfbc5e8849b
 FROM ${BASE_IMAGE}
 
 COPY . /opt/relay-src
