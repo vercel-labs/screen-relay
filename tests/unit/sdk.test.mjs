@@ -855,3 +855,146 @@ test('damage events map HTTP status, protocol, redirect, reset, timeout, and abo
     await assert.rejects(async () => { for await (const _ of stream) {} }, { reason: 'protocol_error' });
   });
 });
+
+const rect = (x, y, width, height) => ({ x, y, width, height });
+const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+/** Runs a scripted 100 by 100 engine whose `damage` sends one event and whose `onShot` can take over a screenshot response. */
+async function withFrameEngine(run) {
+  const engine = { shots: [], sequence: 0, onShot: undefined };
+  await withHttpServer((request, response) => {
+    if (request.url === '/events') {
+      engine.events = response;
+      response.on('close', () => { engine.unsubscribed = true; });
+      response.writeHead(200, { 'content-type': 'text/event-stream' });
+      return response.write('event: ready\ndata: {"width":100,"height":100}\n\n');
+    }
+    engine.shots.push({ url: request.url, at: performance.now() });
+    if (engine.onShot?.(response)) return;
+    response.end(`shot ${engine.shots.length}`);
+  }, async (url) => {
+    engine.damage = (rects, { full = false, size = 100 } = {}) => engine.events.write(`event: damage\ndata: ${JSON.stringify({
+      sequence: ++engine.sequence, timestamp_us: 1, width: size, height: size, full, rects })}\n\n`);
+    await run(engine, createClient({ url }));
+  });
+}
+
+test('frames send the first view, settled changes counted once, resizes, and idle frames', async () => {
+  await withFrameEngine(async (engine, client) => {
+    const frames = client.frames({ minChangedPct: 3, debounceMs: 40, maxWaitMs: 1000, maxIdleMs: 400, width: 50, quality: 60 });
+    const first = (await frames.next()).value;
+    assert.equal(engine.shots[0].url, '/screenshot?width=50&format=jpeg&quality=60');
+    assert.equal(Buffer.from(first.image).toString(), 'shot 1');
+    assert.deepEqual({ ...first, image: undefined }, { image: undefined, reason: 'initial', changedPct: 100, rects: [rect(0, 0, 100, 100)], width: 100, height: 100, sequence: 0 });
+
+    const changed = frames.next();
+    engine.damage([rect(0, 0, 20, 10)]);
+    engine.damage([rect(0, 0, 20, 10)]);
+    await wait(100);
+    assert.equal(engine.shots.length, 1, 'repeated damage to one small area stays below the threshold');
+    const crossedAt = performance.now();
+    engine.damage([rect(10, 0, 20, 10)]);
+    const change = (await changed).value;
+    assert.equal(change.reason, 'change');
+    assert.equal(change.changedPct, 3);
+    assert.deepEqual(change.rects, [rect(0, 0, 20, 10), rect(20, 0, 10, 10)]);
+    assert.equal(change.sequence, 3);
+    assert.ok(engine.shots[1].at - crossedAt >= 38, 'the change settles for debounceMs first');
+
+    engine.damage([], { full: true, size: 200 });
+    const resized = (await frames.next()).value;
+    assert.deepEqual([resized.reason, resized.changedPct, resized.width, resized.rects], ['change', 100, 200, [rect(0, 0, 200, 200)]]);
+
+    engine.damage([rect(0, 0, 1, 1)], { size: 200 });
+    const idle = (await frames.next()).value;
+    assert.deepEqual([idle.reason, idle.rects], ['idle', [rect(0, 0, 1, 1)]]);
+    assert.ok(engine.shots[3].at - engine.shots[2].at >= 395);
+    await frames.return();
+    await wait(30);
+    assert.equal(engine.unsubscribed, true);
+  });
+});
+
+test('frames cap constant motion at maxWaitMs, keep damage from a capture, and stay current for slow readers', async () => {
+  await withFrameEngine(async (engine, client) => {
+    const frames = client.frames({ debounceMs: 60, maxWaitMs: 200, maxIdleMs: 5000 });
+    await frames.next();
+    const startedAt = performance.now();
+    const motion = setInterval(() => engine.damage([rect(0, 0, 10, 10)]), 10);
+    const moving = (await frames.next()).value;
+    clearInterval(motion);
+    assert.equal(moving.reason, 'change');
+    const waited = engine.shots[1].at - startedAt;
+    assert.ok(waited >= 195 && waited < 400, `constant motion was captured after ${waited} ms`);
+
+    engine.damage([rect(0, 0, 10, 10)]);
+    engine.onShot = (response) => {
+      engine.onShot = undefined;
+      engine.damage([rect(50, 50, 10, 10)]);
+      setTimeout(() => response.end('during'), 40);
+      return true;
+    };
+    const during = (await frames.next()).value;
+    assert.deepEqual(during.rects, [rect(0, 0, 10, 10)]);
+    assert.deepEqual((await frames.next()).value.rects, [rect(50, 50, 10, 10)]);
+
+    const taken = engine.shots.length;
+    for (let i = 0; i < 90; i++) {
+      engine.damage([rect(i, 0, 1, 10)]);
+      if (i % 30 === 29) await wait(50);
+    }
+    assert.equal(engine.shots.length, taken, 'nothing is captured until the caller asks');
+    const latest = (await frames.next()).value;
+    assert.equal(latest.changedPct, 9);
+    assert.equal(latest.sequence, engine.sequence);
+    assert.equal(engine.shots.length, taken + 1);
+
+    engine.damage([], { full: true });
+    let refusals = 2;
+    engine.onShot = (response) => {
+      if (!refusals--) return false;
+      response.writeHead(503).end('{"error":"busy"}');
+      return true;
+    };
+    assert.equal((await frames.next()).value.changedPct, 100);
+    assert.equal(engine.shots.length, taken + 4);
+
+    engine.onShot = undefined;
+    const size = 1024;
+    const bands = Array.from({ length: 256 }, (_, i) => rect(i * 4, 0, 2, size));
+    engine.damage([], { full: true, size });
+    await frames.next();
+    const sentAt = performance.now();
+    for (let i = 0; i < 256; i += 64) engine.damage(bands.slice(i, i + 64), { size });
+    engine.damage(Array.from({ length: 64 }, (_, i) => rect(0, i * 8, size, 4)), { size });
+    assert.equal((await frames.next()).value.rects.length, 1);
+    assert.ok(performance.now() - sentAt < 1500, 'crossing bands do not stall the client');
+    await frames.return();
+  });
+});
+
+test('frames report abort, disconnects, capture failures, and invalid options', async () => {
+  await withFrameEngine(async (engine, client) => {
+    const controller = new AbortController();
+    const aborted = client.frames({ signal: controller.signal });
+    await aborted.next();
+    const waiting = aborted.next();
+    controller.abort();
+    await assert.rejects(waiting, { reason: 'canceled' });
+
+    const dropped = client.frames();
+    await dropped.next();
+    engine.events.end();
+    await assert.rejects(dropped.next(), { reason: 'disconnected' });
+
+    engine.unsubscribed = false;
+    engine.onShot = response => response.writeHead(503).end('{"error":"screenshot_unavailable"}');
+    await assert.rejects(client.frames().next(), { reason: 'component_failed' });
+    await wait(30);
+    assert.equal(engine.unsubscribed, true);
+
+    for (const minChangedPct of [-1, 101, NaN, '1']) assert.throws(() => client.frames({ minChangedPct }), { reason: 'invalid_option' });
+    for (const timing of [{ debounceMs: -1 }, { maxWaitMs: 1.5 }, { maxIdleMs: 0 }]) assert.throws(() => client.frames(timing), { reason: 'invalid_input' });
+    assert.throws(() => client.frames({ format: 'png', quality: 50 }), { reason: 'invalid_option' });
+  });
+});

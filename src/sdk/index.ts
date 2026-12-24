@@ -4,6 +4,7 @@ import { request as httpsRequest, type RequestOptions } from 'node:https';
 import { plan, type Plan } from './transport.js';
 import { AudioLink, MAX_RECORD_MS, decodeAudio, monoDurationMs, play, record, type AudioStream } from './audio.js';
 import { openDamageEvents, type DamageEventStream } from './events.js';
+import { watchFrames, type FrameTiming, type ScreenFrame } from './frames.js';
 import { closeError, decodeMessage, openSocket } from './socket.js';
 import {
   RelayError, networkError, responseError, baseUrl, integer, encodeInput, encodeInputBatch, comboEvents, textEvents,
@@ -15,6 +16,7 @@ export { RelayError, ERROR_REASONS } from '../protocol/index.js';
 export type { ErrorClass, ErrorReason, ErrorOptions, NextCommand } from '../protocol/index.js';
 export type { AudioStream, PcmChunk } from './audio.js';
 export type { DamageRect, DamageEvent, DamageEventStream } from './events.js';
+export type { FrameReason, ScreenFrame } from './frames.js';
 export type { InputEvent };
 export type Input = InputEvent;
 /** Screenshot image encoding: PNG by default, JPEG with optional quality. */
@@ -25,6 +27,8 @@ export interface ScreenshotOptions {
   format?: ScreenshotFormat;
   quality?: number;
 }
+/** Frame image settings and timing for `frames()`. The image is JPEG unless `format` is `png`. */
+export interface FrameOptions extends ScreenshotOptions, Partial<FrameTiming> { signal?: AbortSignal }
 /** Connection settings. `url` is the engine origin (default `http://127.0.0.1:8080`), `token` is the 64-character session token that remote hosts require, and `timeout` is in milliseconds (default 10000). `ca` trusts a CA bundle and still checks the URL host name; `certificate` pins one exact server certificate and skips the host name check. WebSocket sessions and the audio helpers reject `ca`, `certificate`, and `connect`. */
 export interface ClientOptions { url?: string; token?: string; timeout?: number; ca?: string; certificate?: string; connect?: string; signal?: AbortSignal }
 export type Options = ClientOptions;
@@ -79,6 +83,8 @@ export interface Client {
   screenshot(options?: ScreenshotOptions): Promise<Uint8Array>;
   /** Opens the desktop damage event stream and resolves after its ready frame; call `close()` or break out of iteration to unsubscribe. */
   damageEvents(options?: { signal?: AbortSignal }): Promise<DamageEventStream>;
+  /** Yields a screenshot at the start, after each settled screen change, and every `maxIdleMs` without one. Break out of iteration to stop, or abort `signal` to stop while waiting. */
+  frames(options?: FrameOptions): AsyncGenerator<ScreenFrame, void, undefined>;
   click(x: number, y: number, options?: { button?: 'left' | 'middle' | 'right' }): Promise<InputResult>;
   move(x: number, y: number): Promise<InputResult>;
   scroll(x: number, y: number, options?: { dx?: number; dy?: number }): Promise<InputResult>;
@@ -378,6 +384,20 @@ export function createClient(options: ClientOptions = {}): Client {
     },
     async damageEvents(options) {
       return openDamageEvents(withSignal(server, options?.signal));
+    },
+    frames({ minChangedPct = 0.01, debounceMs = 80, maxWaitMs = 250, maxIdleMs = 5000, signal, format = 'jpeg', width, quality } = {}) {
+      if (typeof minChangedPct !== 'number' || !(minChangedPct >= 0 && minChangedPct <= 100)) {
+        throw new RelayError('invalid_option', 'minChangedPct must be a number between 0 and 100.');
+      }
+      const timing = {
+        minChangedPct,
+        debounceMs: integer(debounceMs, 0, 60000, 'debounceMs'),
+        maxWaitMs: integer(maxWaitMs, 0, 60000, 'maxWaitMs'),
+        maxIdleMs: integer(maxIdleMs, 1, 2147483647, 'maxIdleMs'),
+      };
+      const path = screenshotPath({ format, width, quality });
+      const source = withSignal(server, signal);
+      return watchFrames(() => openDamageEvents(source), () => request<Uint8Array>(source, path, true), timing, server.timeout);
     },
     async click(x, y, { button = 'left' } = {}) {
       const buttons = { left: 1, middle: 2, right: 3 } as const;

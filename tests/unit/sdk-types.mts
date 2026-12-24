@@ -1,7 +1,7 @@
 // Compile-only consumer: this never connects to a desktop.
 import {
   connect, screenshot, capabilities, createClient, damageEvents, RelayError,
-  type PcmChunk, type ScreenshotFormat, type ScreenshotOptions, type DamageEvent, type DamageRect, type DamageEventStream,
+  type PcmChunk, type ScreenshotFormat, type ScreenshotOptions, type DamageEvent, type DamageRect, type DamageEventStream, type FrameReason, type ScreenFrame,
 } from 'screen-relay';
 
 const checkTypes = async () => {
@@ -86,6 +86,11 @@ const checkTypes = async () => {
     // @ts-expect-error DamageEvent exposes timestampUs, not timestamp_us.
     const wrongTimestamp = event.timestamp_us;
     void sequence; void eventTimestampUs; void eventWidth; void eventHeight; void full; void rects; void wrongTimestamp;
+  }
+  for await (const frame of createClient().frames({ minChangedPct: 0.5, maxIdleMs: 1000, width: 1280, quality: 60 })) {
+    const typedFrame: ScreenFrame = frame;
+    const reason: FrameReason = frame.reason;
+    void typedFrame; void reason;
   }
   stream.close();
   clientStream.close();
