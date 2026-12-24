@@ -8,7 +8,7 @@ import { BACKENDS, backendValue } from '../config.js';
 import { screenResolution } from '../format.js';
 import { Failure, nextFor, sessionCommand } from '../output.js';
 import { engineDirectory, HostArgs, isLinux, LAUNCHER_DIR, run, spawnCleared, which } from './common.js';
-import { cleanupAudioDir, cleanupWaylandRuntime, identity, SessionData, sweep, tail, writePrivateFile, writeSession } from './state.js';
+import { cleanupAudioDir, cleanupWaylandRuntime, identity, readyMessage, SessionData, sweep, tail, writePrivateFile, writeSession } from './state.js';
 import { engineEnvironment, engineWorkingDirectory } from './windows.js';
 
 export const BACKEND_PROGRAMS = {
@@ -502,32 +502,29 @@ export class Session {
   }
 
   async engineReady(pid: number, where: EngineTarget): Promise<boolean> {
-    for (const line of tail(join(this.dir, 'engine.log'), 50).split(/\r?\n/)) {
-      if (!line.startsWith('{')) continue;
-      try {
-        const message = JSON.parse(line);
-        if (message.ready === true && message.pid === pid) {
-          if (typeof message.admin_port === 'number' && message.admin_port > 0) {
-            this.save({ adminPort: message.admin_port });
-          }
-          const client = createClient({
-            url: where.url, token: where.token ?? undefined, certificate: where.certificate ?? undefined, connect: where.connect ?? undefined, timeout: 3000, signal: this.args.signal,
-          });
-          const image = Buffer.from(await client.screenshot());
-          if (!image.subarray(0, 8).equals(PNG)) return false;
-          if (this.args.display || attaches(this.data.backend)) {
-            if (image.length < 24) return false;
-            let resolution = `${image.readUInt32BE(16)}x${image.readUInt32BE(20)}`;
-            try {
-              resolution = screenResolution(await client.capabilities()) ?? resolution;
-            } catch {}
-            this.save({ resolution });
-          }
-          return true;
-        }
-      } catch {}
+    const message = readyMessage(join(this.dir, 'engine.log'), pid);
+    if (!message) return false;
+    try {
+      if (typeof message.admin_port === 'number' && message.admin_port > 0) {
+        this.save({ adminPort: message.admin_port });
+      }
+      const client = createClient({
+        url: where.url, token: where.token ?? undefined, certificate: where.certificate ?? undefined, connect: where.connect ?? undefined, timeout: 3000, signal: this.args.signal,
+      });
+      const image = Buffer.from(await client.screenshot());
+      if (!image.subarray(0, 8).equals(PNG)) return false;
+      if (this.args.display || attaches(this.data.backend)) {
+        if (image.length < 24) return false;
+        let resolution = `${image.readUInt32BE(16)}x${image.readUInt32BE(20)}`;
+        try {
+          resolution = screenResolution(await client.capabilities()) ?? resolution;
+        } catch {}
+        this.save({ resolution });
+      }
+      return true;
+    } catch {
+      return false;
     }
-    return false;
   }
 
   desktopReady(desktop: string): boolean {

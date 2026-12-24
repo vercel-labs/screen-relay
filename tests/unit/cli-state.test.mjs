@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
+import { createServer } from 'node:http';
 import { after, test } from 'node:test';
 import { existsSync, lstatSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -18,7 +19,7 @@ const state = await import(pathToFileURL(bundlePath).href);
 const supervisorBundle = buildSync({ entryPoints: [join(root, 'src/cli/host/supervisor.ts')], bundle: true, platform: 'node', format: 'esm', banner: nodeBanner, write: false });
 const supervisorPath = join(directory, 'supervisor.mjs');
 writeFileSync(supervisorPath, supervisorBundle.outputFiles[0].contents);
-const { resolveBackend, sessionNeeds, splitCommand } = await import(pathToFileURL(supervisorPath).href);
+const { Session, resolveBackend, sessionNeeds, splitCommand } = await import(pathToFileURL(supervisorPath).href);
 const commandsBundle = buildSync({ entryPoints: [join(root, 'src/cli/host/session_commands.ts')], bundle: true, platform: 'node', format: 'esm', banner: nodeBanner, write: false });
 const commandsPath = join(directory, 'session-commands.mjs');
 writeFileSync(commandsPath, commandsBundle.outputFiles[0].contents);
@@ -252,4 +253,72 @@ test('setting the compositor keeps the other saved xfwm4 settings', async () => 
   writeCompositing(home, true);
   saved = readFileSync(file, 'utf8');
   assert.ok(saved.includes(theme) && saved.includes('name="use_compositing" type="bool" value="true"') && !saved.includes(off));
+});
+
+const readyLine = '{"ready":true,"pid":4242,"port":18080}';
+const warning = (index) => `W: _lws_smd_msg_send: rejecting message on queue depth 40 (${index})`;
+
+test('the engine ready line survives a warning flood past the log tail', () => {
+  const log = join(directory, 'engine-flood.log');
+  const flood = Array.from({ length: 200 }, (_, index) => warning(index));
+  writeFileSync(log, `${[readyLine, ...flood].join('\n')}\n`);
+  assert.equal(state.tail(log, 50).includes('"ready":true'), false);
+  assert.deepEqual(state.readyMessage(log, 4242), { ready: true, pid: 4242, port: 18080 });
+});
+
+test('the engine ready line is found behind 120 warnings written before it', () => {
+  const log = join(directory, 'engine-flood-behind.log');
+  const flood = Array.from({ length: 120 }, (_, index) => warning(index));
+  writeFileSync(log, `${[warning('early'), ...flood, readyLine].join('\n')}\n`);
+  assert.equal(state.readyMessage(log, 4242).port, 18080);
+});
+
+test('the engine ready line belongs to the engine pid', () => {
+  const log = join(directory, 'engine-other-pid.log');
+  writeFileSync(log, `${readyLine}\n`);
+  assert.equal(state.readyMessage(log, 1), null);
+  assert.equal(state.readyMessage(join(directory, 'engine-missing.log'), 4242), null);
+});
+
+test('the engine ready line is found across a read chunk boundary', () => {
+  const log = join(directory, 'engine-straddle.log');
+  writeFileSync(log, `${'W: flood\n'.repeat(7279)}${readyLine}\n`);
+  assert.equal(state.readyMessage(log, 4242).port, 18080);
+});
+
+test('the engine ready line stops at the read limit', () => {
+  const log = join(directory, 'engine-limit.log');
+  writeFileSync(log, `${Array.from({ length: 200 }, (_, index) => warning(index)).join('\n')}\n${readyLine}\n`);
+  assert.equal(state.readyMessage(log, 4242, 1024), null);
+  assert.equal(state.readyMessage(log, 4242).port, 18080);
+  const beyond = join(directory, 'engine-beyond-cap.log');
+  writeFileSync(beyond, `${'W: flood\n'.repeat(470000)}${readyLine}\n`);
+  assert.equal(state.readyMessage(beyond, 4242), null);
+});
+
+test('waitReady retries the engine probe after a transient error response', async () => {
+  const dir = mkdtempSync(join(directory, 'wait-ready-'));
+  const pid = 5150;
+  writeFileSync(join(dir, 'engine.log'), `{"ready":true,"pid":${pid},"port":18081}\n`);
+  const png = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
+  const probes = [];
+  const server = createServer((request, response) => {
+    probes.push(request.url);
+    if (probes.length === 1) {
+      response.writeHead(503, { 'content-type': 'application/json' });
+      response.end('{"error":"starting"}');
+      return;
+    }
+    response.writeHead(200, { 'content-type': 'image/png' });
+    response.end(png);
+  });
+  await new Promise((listening) => server.listen(0, '127.0.0.1', listening));
+  const session = new Session({ name: 'wait-ready', port: 18081, resolution: '1280x720', fps: 30, timeout: 5 }, dir);
+  try {
+    await session.waitReady(pid, { url: `http://127.0.0.1:${server.address().port}` }, 'none');
+    assert.deepEqual(probes, ['/screenshot.png', '/screenshot.png']);
+  } finally {
+    server.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
