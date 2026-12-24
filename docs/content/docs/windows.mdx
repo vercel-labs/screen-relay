@@ -97,6 +97,16 @@ Quote the name so the shell keeps its backslashes. An unknown name lists the att
 
 `--display` is not supported on Windows. `display.resolution` is ignored, and screen-relay prints a warning if your configuration sets it.
 
+## Virtual desktops and sessions
+
+Windows virtual desktops, which you switch with **Task View**, share the display of the signed-in Windows session. Each engine streams what Windows shows on the display it captures, so switching virtual desktops changes what every viewer sees. Windows routes keyboard input to the foreground window and pointer input to the window under the pointer on the active desktop. Only the viewer or client that holds input can send it, and its input acts on the desktop that is active at that moment. screen-relay cannot pin a viewer to a virtual desktop or capture a hidden one: windows on a background desktop keep running without being streamed.
+
+One engine serves one signed-in Windows session, the session it runs in. Its capture and clipboard belong to that session, and it cannot attach to another signed-in session's desktop. Switching Windows users can interrupt capture; the engine stays in its original session and does not follow the new user.
+
+Audio and the clipboard cross virtual desktops. The engine captures the default playback device's mix, which is not isolated by Windows session, so a viewer can hear audio that another signed-in session plays through that device. Task View desktops in one session share one text clipboard, so a copy on one desktop replaces the clipboard on the others.
+
+Separate desktops per viewer are not supported in this version.
+
 ## What you will notice
 
 - Text is typed with the keyboard layout of the foreground window. Characters that layout cannot type are sent as Unicode input.
@@ -124,4 +134,5 @@ Remote access works as it does on Linux. See [Remote access](/docs/remote-access
 
 - The engine captures one display at a time: the primary display unless you pass `--output`. A display that exceeds H.264 Level 5.2 at `stream.fps` (or 4096 pixels per axis) is halved on the GPU until it fits. The streamed size must be at least 320 by 240 pixels with even dimensions.
 - Windows refuses input to elevated (administrator) windows, and the engine reports that input as not applied.
+- One engine serves one signed-in Windows session and streams what Windows shows on the captured display. Every viewer shares the active virtual desktop, audio is not isolated by Windows session, and switching Windows users can interrupt capture. See [Virtual desktops and sessions](#virtual-desktops-and-sessions).
 - Not supported in this version: running `up` or `run` over SSH, a PC with nobody signed in, Remote Desktop sessions, Windows on ARM, and MSYS2 at a root other than `C:\msys64`.
