@@ -111,6 +111,48 @@ export function tail(path: string, lines = 20): string {
   }
 }
 
+/**
+ * Finds the engine's ready line from the start of its log, where the engine writes it before warnings can push it away.
+ * Reads forward in chunks and stops at the first match or after `limit` bytes.
+ */
+export function readyMessage(path: string, pid: number, limit = 4 * 1024 * 1024): Record<string, any> | null {
+  const match = (line: string): Record<string, any> | null => {
+    if (!line.startsWith('{')) return null;
+    try {
+      const message = JSON.parse(line);
+      return message.ready === true && message.pid === pid ? message : null;
+    } catch {
+      return null;
+    }
+  };
+  let descriptor: number;
+  try {
+    descriptor = openSync(path, 'r');
+  } catch {
+    return null;
+  }
+  try {
+    const buffer = Buffer.alloc(Math.min(64 * 1024, limit));
+    let rest = '';
+    for (let position = 0; position < limit;) {
+      const read = readSync(descriptor, buffer, 0, Math.min(buffer.length, limit - position), position);
+      if (read === 0) break;
+      position += read;
+      const lines = `${rest}${buffer.subarray(0, read).toString()}`.split(/\r?\n/);
+      rest = lines.pop() ?? '';
+      for (const line of lines) {
+        const message = match(line);
+        if (message) return message;
+      }
+    }
+    return match(rest);
+  } catch {
+    return null;
+  } finally {
+    closeSync(descriptor);
+  }
+}
+
 /** Reads a process start time from ps, the only source macOS has without /proc. */
 function darwinStartTime(pid: number): string | null {
   try {
