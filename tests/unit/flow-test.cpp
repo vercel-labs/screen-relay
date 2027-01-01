@@ -811,5 +811,20 @@ int main() {
     }
   }
 
+  const auto pathCovered = [](uint64_t next_hop_us, uint64_t viewer_ack_us, uint64_t viewer_wait_us) {
+    FlowControl path;
+    FlowControl::TransportSample hop;
+    path.noteNextHop(hop, 1);
+    assert(path.enqueue(1, 100, 1, 1) && path.sent(1, 1));
+    hop.drained = true;
+    if (next_hop_us < viewer_ack_us) path.noteNextHop(hop, next_hop_us);
+    assert(path.transportCoversPath());
+    assert(path.ack(1, viewer_ack_us, viewer_wait_us));
+    return path.transportCoversPath();
+  };
+  assert(pathCovered(1000, 2000, 0) && pathCovered(100000, 101000, 0));
+  assert(pathCovered(900000, 900000, 0) && pathCovered(1000, 60000, 50000));
+  assert(!pathCovered(1000, 50000, 0) && !pathCovered(1000, 200000, 4000));
+
   std::cout << "flow policy checks passed\n";
 }

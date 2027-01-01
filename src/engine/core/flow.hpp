@@ -26,6 +26,8 @@ struct FlowControl {
     uint64_t notsent_bytes = 0, bytes_acked = 0, application_queued_bytes = 0;
     uint32_t snd_cwnd = 0, total_retrans = 0;
     bool app_limited = false;
+    /** Nothing written to the connection is still waiting to be sent or acknowledged by TCP. */
+    bool drained = false;
   };
   struct DeliverySample { uint64_t time_us, rate_bps; };
   /** Sliding-window extreme of timestamped values: keep a span, read the smallest (or largest) value over any shorter trailing window. */
@@ -53,12 +55,14 @@ struct FlowControl {
   WindowExtreme depth, network, peak{{}, false}, held{{}, false};
   /** Age of the oldest unacknowledged frame, sampled on service ticks; lets a stall be seen while no acknowledgements arrive. */
   WindowExtreme waiting;
+  /** Time from the next hop holding a frame to the viewer acknowledging it, without the viewer's wait; zero when the acknowledgement came first. */
+  WindowExtreme beyond_hop;
   TransportSample transport;
   bool transport_available = false;
   uint64_t delivery_rate_bps = 0, last_transport_update_us = 0;
   std::deque<DeliverySample> delivery_samples;
   uint64_t min_bitrate = 1000000, initial_bitrate = 8000000, max_bitrate = 40000000;
-  struct Frame { uint32_t sequence; size_t bytes; uint64_t captured_us; bool sent = false; uint64_t sent_us = 0; };
+  struct Frame { uint32_t sequence; size_t bytes; uint64_t captured_us; bool sent = false; uint64_t sent_us = 0, next_hop_us = 0; };
   std::deque<Frame> frames;
   size_t bytes = 0;
   /** Largest frame this generation; capture pauses while the byte budget left could not hold one, since enqueue rejects a frame that does not fit and the server then closes the stream. */
@@ -226,7 +230,7 @@ struct FlowControl {
     const auto frame = frames.front();
     const double rtt = double(elapsedUs(now, frame.sent_us));
     ack_rtt_us = acknowledged ? ack_rtt_us * 0.875 + rtt * 0.125 : rtt;
-    recordDepth(frame.captured_us, now, viewer_wait_us);
+    recordDepth(frame.captured_us, frame.next_hop_us, now, viewer_wait_us);
     // Sample continuous demand only: idle gaps and tiny updates are not capacity evidence.
     if (!transport_available) {
       if (previous_sent_us && elapsedUs(frame.sent_us, previous_sent_us) > 3 * frameIntervalUs()) {
@@ -244,7 +248,7 @@ struct FlowControl {
     update(now);
     return true;
   }
-  void recordDepth(uint64_t captured, uint64_t now, uint64_t viewer_wait_us) {
+  void recordDepth(uint64_t captured, uint64_t next_hop, uint64_t now, uint64_t viewer_wait_us) {
     const uint64_t total = elapsedUs(now, captured);
     const uint64_t wait = viewer_wait_us <= total ? viewer_wait_us : 0;
     const uint64_t kept_before = transport_available ? 2 * frameIntervalUs() : standingWindowUs();
@@ -253,6 +257,8 @@ struct FlowControl {
     peak.push(now, total, base_window_us);
     held.push(now, wait, base_window_us);
     network.push(now, total - wait, base_window_us);
+    const uint64_t beyond = next_hop ? elapsedUs(now, next_hop) : 0;
+    beyond_hop.push(now, beyond > wait ? beyond - wait : 0, base_window_us);
     depth.forget(now, transport_available ? 2 * frameIntervalUs() : standingWindowUs());
   }
   void expireDelivery(uint64_t now) {
@@ -262,6 +268,13 @@ struct FlowControl {
     }
     delivery_rate_bps = delivery_samples.empty() ? 0 : delivery_samples.front().rate_bps;
   }
+  /** Marks the sent frames the next hop has fully acknowledged, which is the viewer itself unless a tunnel or proxy sits in between. */
+  void noteNextHop(const TransportSample& sample, uint64_t now) {
+    if (!sample.drained) return;
+    for (auto& frame : frames) if (frame.sent && !frame.next_hop_us) frame.next_hop_us = now;
+  }
+  /** Whether TCP statistics describe the whole path to the viewer: false when every recent frame still took more than a frame interval to be acknowledged after the next hop had it. */
+  bool transportCoversPath() const { return beyond_hop.overall(0) <= frameIntervalUs(); }
   void sampleTransport(const TransportSample& sample, uint64_t now) {
     const bool progress = !transport_available || sample.bytes_acked > transport.bytes_acked;
     if (!transport_available) last_transport_update_us = now;

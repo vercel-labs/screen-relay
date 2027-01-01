@@ -93,7 +93,7 @@ Two safety limits apply regardless. At most 3 seconds of frames and 8 MiB can be
 The engine takes the round trip and the bitrate from different sources, depending on the connection:
 
 - **On Linux over a direct connection:** the operating system's TCP statistics.
-- **Behind a proxy, and on macOS and Windows:** the acknowledgements, as described above.
+- **Through a proxy or an SSH tunnel, and on macOS and Windows:** the acknowledgements, as described above. On Linux the engine notices a tunnel or proxy by itself, because TCP then confirms each frame long before the viewer does.
 
 ## Next steps
 

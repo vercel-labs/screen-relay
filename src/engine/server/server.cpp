@@ -78,6 +78,7 @@ std::optional<FlowControl::TransportSample> streamTransportSample(lws* wsi, size
   sample.app_limited = info.tcpi_delivery_rate_app_limited;
   sample.bytes_acked = info.tcpi_bytes_acked;
   sample.application_queued_bytes = buffered_bytes;
+  sample.drained = !info.tcpi_unacked && !info.tcpi_notsent_bytes && !buffered_bytes;
   return sample;
 }
 #endif

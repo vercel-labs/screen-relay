@@ -527,7 +527,8 @@ void StreamHub::updateFlow(const std::shared_ptr<Subscriber>& sub, uint64_t now_
       out_lowat = 0;
       return;
     }
-    if (sample && !sub->sinks.frame) sub->flow.sampleTransport(*sample, now_us);
+    if (sample) sub->flow.noteNextHop(*sample, now_us);
+    if (sample && !sub->sinks.frame && sub->flow.transportCoversPath()) sub->flow.sampleTransport(*sample, now_us);
     else sub->flow.clearTransport();
     sub->flow.update(now_us);
     out_window = sub->flow.window;
