@@ -46,5 +46,5 @@ screen-relay up -d --output 69733382
 ## Limits
 
 - The stream uses the display's native pixel size, halved until it fits the engine's maximum frame size.
-- The pointer is not drawn into the video. The viewer shows its own arrow.
+- The pointer is not drawn into the video. The viewer shows the Mac's current cursor image.
 - If the display's size, position or ID changes, the engine stops the stream. Run `screen-relay down`, then `screen-relay up -d`.

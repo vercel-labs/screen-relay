@@ -8,6 +8,7 @@
 #include "backends/macos/health.hpp"
 #include "core/capture-telemetry.hpp"
 #include "core/image-scale.hpp"
+#import <AppKit/AppKit.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 #import <CoreMedia/CoreMedia.h>
 #import <CoreVideo/CoreVideo.h>
@@ -45,6 +46,9 @@ namespace relay {
 namespace macos {
 namespace {
 constexpr size_t max_pending_rects = 256;
+constexpr int cursor_polls_per_second = 20;
+constexpr int cursor_settle_polls = 2;
+constexpr int cursor_idle_polls = 5;
 
 double nowSeconds() {
   return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -187,12 +191,19 @@ struct CaptureState {
   uint64_t resize_epoch = 0;
   /// Stream size from before the latest change, so late frames that still carry it are dropped.
   int stale_width = 0, stale_height = 0;
+  CursorImage cursor_image;
+  /// Counts cursor image changes so each capture source publishes an image once.
+  uint64_t cursor_epoch = 0;
+  CGPoint cursor_position = CGPointMake(-1, -1);
+  int cursor_still_polls = 0;
   std::mutex reconfigure_mutex;
   std::function<bool(const Display&, bool)> reconfigure_hook;
 
   void fail(const std::string& message);
   void audioStopped(const std::string& message);
   void checkDisplay();
+  /// Reads the system cursor often while it moves and a few times a second at rest, and signals sources when it changes.
+  void pollCursor();
   void frame(CMSampleBufferRef sample);
   void audio(CMSampleBufferRef sample);
   void setAudioRestart(std::function<void()> hook);
@@ -218,6 +229,46 @@ void latchTerminalFailure(const std::string& message) {
 std::string latchedTerminalFailure() {
   std::lock_guard<std::mutex> lock(terminalMutex);
   return terminalFailure;
+}
+
+/** Renders the system cursor at the stream's scale with straight alpha, or returns an empty image when macOS reports none. */
+CursorImage systemCursor(const Display& display) {
+  CursorImage out;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+  NSCursor* cursor = [NSCursor currentSystemCursor];
+#pragma clang diagnostic pop
+  NSImage* image = cursor.image;
+  const NSSize size = image.size;
+  const double points = CGRectGetWidth(display.bounds);
+  if (!image || !(size.width >= 1) || !(size.height >= 1) || !(points >= 1)) return out;
+  const double limit = CursorImage::max_extent;
+  const double scale = std::min({display.width / points, limit / size.width, limit / size.height});
+  const int width = std::max(1, int(std::floor(size.width * scale + 0.001)));
+  const int height = std::max(1, int(std::floor(size.height * scale + 0.001)));
+  NSRect box = NSMakeRect(0, 0, width, height);
+  CGImageRef drawn = [image CGImageForProposedRect:&box context:nil hints:nil];
+  if (!drawn) return out;
+  std::vector<uint8_t> rgba(size_t(width) * size_t(height) * 4);
+  CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+  CGContextRef context = CGBitmapContextCreate(rgba.data(), size_t(width), size_t(height), 8, size_t(width) * 4, space,
+                                               uint32_t(kCGImageAlphaPremultipliedLast));
+  CGColorSpaceRelease(space);
+  if (!context) return out;
+  CGContextDrawImage(context, CGRectMake(0, 0, width, height), drawn);
+  CGContextRelease(context);
+  for (size_t i = 0; i < rgba.size(); i += 4) {
+    const unsigned alpha = rgba[i + 3];
+    if (alpha == 0 || alpha == 255) continue;
+    for (size_t c = i; c < i + 3; ++c) rgba[c] = uint8_t(std::min(255u, (rgba[c] * 255u + alpha / 2) / alpha));
+  }
+  const NSPoint hot = cursor.hotSpot;
+  out.width = uint16_t(width);
+  out.height = uint16_t(height);
+  out.xhot = uint16_t(std::clamp(int(std::lround(hot.x * scale)), 0, width - 1));
+  out.yhot = uint16_t(std::clamp(int(std::lround(hot.y * scale)), 0, height - 1));
+  out.rgba = std::move(rgba);
+  return out;
 }
 
 /** Explicit lifecycle state of one SharedCapture ScreenCaptureKit stream. */
@@ -415,12 +466,22 @@ class SharedCapture final : public std::enable_shared_from_this<SharedCapture> {
       dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), NSEC_PER_SEC, NSEC_PER_SEC / 10);
       dispatch_source_set_event_handler(timer, ^{ if (auto current = weak.lock()) current->checkDisplay(); });
       dispatch_resume(timer);
+      cursor_queue = dispatch_queue_create("relay.macos.cursor", DISPATCH_QUEUE_SERIAL);
+      cursor_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, cursor_queue);
+      dispatch_source_set_timer(cursor_timer, DISPATCH_TIME_NOW, NSEC_PER_SEC / cursor_polls_per_second, NSEC_PER_SEC / 100);
+      dispatch_source_set_event_handler(cursor_timer, ^{
+        @autoreleasepool {
+          if (auto current = weak.lock()) current->pollCursor();
+        }
+      });
+      dispatch_resume(cursor_timer);
     }
   }
   /// Releases the current stream, its queues, and its timer synchronously.
   void stopStream() {
     @autoreleasepool {
       if (timer) { dispatch_source_cancel(timer); timer = nil; }
+      if (cursor_timer) { dispatch_source_cancel(cursor_timer); cursor_timer = nil; }
       if (stream && started) {
         started = false;
         dispatch_semaphore_t completed = dispatch_semaphore_create(0);
@@ -442,10 +503,12 @@ class SharedCapture final : public std::enable_shared_from_this<SharedCapture> {
       }
       if (queue) dispatch_sync(queue, ^{});
       if (audio_queue) dispatch_sync(audio_queue, ^{});
+      if (cursor_queue) dispatch_sync(cursor_queue, ^{});
       stream = nil;
       output = nil;
       queue = nil;
       audio_queue = nil;
+      cursor_queue = nil;
     }
   }
   /// Sends a new filter, when given, and a new configuration to the running stream and waits up to ten seconds for each.
@@ -506,6 +569,8 @@ class SharedCapture final : public std::enable_shared_from_this<SharedCapture> {
   dispatch_queue_t queue = nil;
   dispatch_queue_t audio_queue = nil;
   dispatch_source_t timer = nil;
+  dispatch_source_t cursor_timer = nil;
+  dispatch_queue_t cursor_queue = nil;
   mutable std::mutex stream_mutex;
   CaptureStreamState stream_state = CaptureStreamState::idle;
   bool started = false, outputAdded = false, audioOutputAdded = false;
@@ -583,6 +648,18 @@ class MacCapture final : public CaptureSource {
     DamageReport report = std::move(last_capture_damage);
     last_capture_damage = {};
     return report;
+  }
+  bool cursorSupported() const override { return true; }
+  std::optional<CursorImage> cursor(bool force) override {
+    std::lock_guard<std::mutex> lock(state->mutex);
+    if (state->cursor_epoch == 0 || (!force && seen_cursor == state->cursor_epoch)) return std::nullopt;
+    seen_cursor = state->cursor_epoch;
+    return state->cursor_image;
+  }
+  /// Called by the shared capture when the cursor image changes.
+  void cursorChanged() {
+    std::lock_guard<std::mutex> lock(mutex);
+    ready.signal();
   }
   FrameView capture() override { return captureChanged(true); }
   FrameView captureNative(bool full) override {
@@ -664,6 +741,7 @@ class MacCapture final : public CaptureSource {
   std::shared_ptr<CaptureState> state;
   int width = 0, height = 0;
   uint64_t seen_epoch = 0;
+  uint64_t seen_cursor = 0;
   Wake ready;
   std::mutex mutex;
   std::vector<uint8_t> front;
@@ -845,6 +923,30 @@ CVPixelBufferRef CaptureState::makePlaceholderBuffer(CVPixelBufferRef previous, 
       std::fill_n(reinterpret_cast<uint32_t*>(destination + size_t(y) * stride), size_t(new_w), 0xff202020u);
   CVPixelBufferUnlockBaseAddress(placeholder, 0);
   return placeholder;
+}
+
+void CaptureState::pollCursor() {
+  Display target{};
+  {
+    std::lock_guard<std::mutex> lock(mutex);
+    if (sources.empty() || !failure.empty()) return;
+    target = display;
+  }
+  if (CGEventRef event = CGEventCreate(nullptr)) {
+    const CGPoint position = CGEventGetLocation(event);
+    CFRelease(event);
+    cursor_still_polls = CGPointEqualToPoint(position, cursor_position) ? cursor_still_polls + 1 : 0;
+    cursor_position = position;
+  }
+  if (cursor_still_polls > cursor_settle_polls && cursor_still_polls % cursor_idle_polls != 0) return;
+  CursorImage next = systemCursor(target);
+  std::lock_guard<std::mutex> lock(mutex);
+  if (cursor_epoch != 0 && next.width == cursor_image.width && next.height == cursor_image.height &&
+      next.xhot == cursor_image.xhot && next.yhot == cursor_image.yhot && next.rgba == cursor_image.rgba)
+    return;
+  cursor_image = std::move(next);
+  ++cursor_epoch;
+  for (auto* source : sources) source->cursorChanged();
 }
 
 void CaptureState::checkDisplay() {
