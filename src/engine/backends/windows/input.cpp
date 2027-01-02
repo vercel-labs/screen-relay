@@ -44,16 +44,45 @@ INPUT keyInput(NativeKey key, bool press) {
   if (!press) input.ki.dwFlags |= KEYEVENTF_KEYUP;
   return input;
 }
+/// Integrity level of a process, or nothing when Windows does not let this process read it.
+std::optional<DWORD> integrityLevel(HANDLE process) {
+  HANDLE token = nullptr;
+  if (!OpenProcessToken(process, TOKEN_QUERY, &token)) return std::nullopt;
+  alignas(TOKEN_MANDATORY_LABEL) BYTE buffer[sizeof(TOKEN_MANDATORY_LABEL) + SECURITY_MAX_SID_SIZE];
+  DWORD size = 0;
+  const bool read = GetTokenInformation(token, TokenIntegrityLevel, buffer, sizeof(buffer), &size);
+  CloseHandle(token);
+  if (!read) return std::nullopt;
+  const PSID sid = reinterpret_cast<TOKEN_MANDATORY_LABEL*>(buffer)->Label.Sid;
+  return *GetSidSubAuthority(sid, DWORD(*GetSidSubAuthorityCount(sid) - 1));
+}
+/// Whether window belongs to a process with a higher integrity level than the engine, such as Task Manager.
+bool elevatedWindow(HWND window) {
+  static const std::optional<DWORD> own = integrityLevel(GetCurrentProcess());
+  DWORD pid = 0;
+  if (!own || !window || !GetWindowThreadProcessId(window, &pid)) return false;
+  const HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+  if (!process) return false;
+  const auto level = integrityLevel(process);
+  CloseHandle(process);
+  return level && *level > *own;
+}
 /// Applies queued input with SendInput on one thread attached to the active input desktop.
 class WindowsInput final : public InputBackend {
   RECT bounds{};
   int desktopWidth = 0, desktopHeight = 0;
   uint16_t width = 0, height = 0;
+  POINT pointer{};
   std::set<NativeKey> held;
+  std::set<unsigned> heldButtons;
+  /// Releases of held keys and buttons that an elevated window kept from Windows, sent before the next input.
+  std::vector<INPUT> owedReleases;
   mutable std::mutex mutex;
   std::condition_variable wake;
   InputQueue queue;
   bool stopping = false, rejected = false;
+  /// Whether the last pointer move was withheld; a press that focuses the window under the pointer still sends it.
+  bool moveWithheld = false;
   std::thread worker;
 
  public:
@@ -150,7 +179,7 @@ class WindowsInput final : public InputBackend {
       lock.lock();
     }
     lock.unlock();
-    std::vector<INPUT> releases;
+    std::vector<INPUT> releases = std::move(owedReleases);
     for (const auto key : held) releases.push_back(keyInput(key, false));
     send(releases);
   }
@@ -160,11 +189,36 @@ class WindowsInput final : public InputBackend {
     attach();
     return SendInput(UINT(inputs.size()), inputs.data(), sizeof(INPUT)) == inputs.size();
   }
+  /// Focuses the window under the pointer so it can take input; false when that window is elevated too.
+  bool focusPointerWindow() {
+    const HWND window = GetAncestor(WindowFromPoint(pointer), GA_ROOT);
+    return window && !elevatedWindow(window) && SetForegroundWindow(window) && !elevatedWindow(GetForegroundWindow());
+  }
+  /// Sends input unless an elevated window has focus. Windows discards all input then, even for other windows, and
+  /// SendInput still reports success. A button press on a window that is not elevated focuses that window first.
+  bool deliver(const InputJob& job, std::vector<INPUT>& inputs) {
+    if (inputs.empty()) return true;
+    const bool key = job.kind == InputJob::Kind::key, mouse = job.kind == InputJob::Kind::button;
+    if (elevatedWindow(GetForegroundWindow())) {
+      if (!mouse || !job.press || !focusPointerWindow()) {
+        if (job.kind == InputJob::Kind::motion) { moveWithheld = true; return true; }
+        if (!job.press && ((key && held.erase(job.code)) || (mouse && heldButtons.erase(job.number))))
+          owedReleases.insert(owedReleases.end(), inputs.begin(), inputs.end());
+        return false;
+      }
+      inputs.insert(inputs.begin(), motionTo(pointer));
+    }
+    if (key) { if (job.press) held.insert(job.code); else held.erase(job.code); }
+    if (mouse) { if (job.press) heldButtons.insert(job.number); else heldButtons.erase(job.number); }
+    inputs.insert(inputs.begin(), owedReleases.begin(), owedReleases.end());
+    owedReleases.clear();
+    moveWithheld = false;
+    return send(inputs);
+  }
   void apply(const InputJob& job) {
     std::vector<INPUT> inputs;
     switch (job.kind) {
       case InputJob::Kind::key:
-        if (job.press) held.insert(job.code); else held.erase(job.code);
         inputs.push_back(keyInput(job.code, job.press));
         break;
       case InputJob::Kind::text: type(job.codepoint, inputs); break;
@@ -186,12 +240,12 @@ class WindowsInput final : public InputBackend {
         break;
       case InputJob::Kind::flush: break;
       case InputJob::Kind::fence:
-        if (rejected && job.fence) job.fence->complete(false, job.dropped);
+        if ((rejected || moveWithheld) && job.fence) job.fence->complete(false, job.dropped);
         else job.complete();
-        rejected = false;
+        rejected = moveWithheld = false;
         return;
     }
-    if (!send(inputs)) rejected = true;
+    if (!deliver(job, inputs)) rejected = true;
   }
   void type(uint32_t codepoint, std::vector<INPUT>& inputs) {
     if (codepoint == '\n' || codepoint == '\t') {
@@ -254,15 +308,19 @@ class WindowsInput final : public InputBackend {
     return input;
   }
   INPUT motion(int x, int y) {
+    pointer.x = LONG(bounds.left + (int64_t(2 * x + 1) * desktopWidth) / (2 * width));
+    pointer.y = LONG(bounds.top + (int64_t(2 * y + 1) * desktopHeight) / (2 * height));
+    return motionTo(pointer);
+  }
+  /// Pointer move to a position in desktop pixels.
+  INPUT motionTo(POINT point) {
     const int left = GetSystemMetrics(SM_XVIRTUALSCREEN), top = GetSystemMetrics(SM_YVIRTUALSCREEN);
     const int spanX = std::max(1, GetSystemMetrics(SM_CXVIRTUALSCREEN) - 1);
     const int spanY = std::max(1, GetSystemMetrics(SM_CYVIRTUALSCREEN) - 1);
     INPUT input{};
     input.type = INPUT_MOUSE;
-    const int64_t px = bounds.left + (int64_t(2 * x + 1) * desktopWidth) / (2 * width) - left;
-    const int64_t py = bounds.top + (int64_t(2 * y + 1) * desktopHeight) / (2 * height) - top;
-    input.mi.dx = LONG((px * 65535 + spanX / 2) / spanX);
-    input.mi.dy = LONG((py * 65535 + spanY / 2) / spanY);
+    input.mi.dx = LONG((int64_t(point.x - left) * 65535 + spanX / 2) / spanX);
+    input.mi.dy = LONG((int64_t(point.y - top) * 65535 + spanY / 2) / spanY);
     input.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
     return input;
   }
